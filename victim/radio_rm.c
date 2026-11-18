@@ -5,6 +5,8 @@
  * does the same through devctl().
  * With "ledger" as argv[1], the payload is fetched straight into a
  * Reprieve ledger slot registered with the supervisor by message (libreprieve).
+ * RADIO_DCMD_STATUS reports the pid, open connections, tags parsed and the last
+ * title/artist, for the head unit.
  * Single-threaded dispatch loop.
  */
 #include <errno.h>
@@ -28,6 +30,33 @@ static int use_ledger;
 static resmgr_connect_funcs_t connect_funcs;
 static resmgr_io_funcs_t io_funcs;
 static iofunc_attr_t attr;
+static radio_status_t report;
+
+/* Copy the first string of a text frame (TIT2, TPE1) as Latin-1. When the tag
+ * has no such frame, out keeps the previous value. */
+static void copy_text_frame(struct id3_tag const *tag, char const *id, char *out, size_t outsz) {
+    struct id3_frame const *frame = id3_tag_findframe(tag, id, 0);
+    if (frame == NULL) {
+        return;
+    }
+    id3_ucs4_t const *text = id3_field_getstrings(id3_frame_field(frame, 1), 0);
+    if (text == NULL) {
+        return;
+    }
+    id3_latin1_t *latin1 = id3_ucs4_latin1duplicate(text);
+    if (latin1 == NULL) {
+        return;
+    }
+    snprintf(out, outsz, "%s", (char *)latin1);
+    free(latin1);
+}
+
+/* Runs only after a tag parsed: a request that kills the parser never gets here. */
+static void note_tag(struct id3_tag const *tag) {
+    report.parsed++;
+    copy_text_frame(tag, ID3_FRAME_TITLE, report.title, sizeof(report.title));
+    copy_text_frame(tag, ID3_FRAME_ARTIST, report.artist, sizeof(report.artist));
+}
 
 static int radio_write(resmgr_context_t *ctp, io_write_t *msg, RESMGR_OCB_T *ocb) {
     int status = iofunc_write_verify(ctp, msg, ocb, NULL);
@@ -51,14 +80,25 @@ static int radio_write(resmgr_context_t *ctp, io_write_t *msg, RESMGR_OCB_T *ocb
     }
     struct id3_tag *tag = id3_tag_parse(buf, (id3_length_t)got);
     if (tag != NULL) {
+        note_tag(tag);
         id3_tag_delete(tag);
     }
     _IO_SET_WRITE_NBYTES(ctp, got);
     return EOK;
 }
 
-/* devctl(fd, RADIO_DCMD_PARSE_TAG, tag, len, NULL): the same parse, via devctl. */
+/* devctl(fd, RADIO_DCMD_PARSE_TAG, tag, len, NULL): the same parse, via devctl.
+ * devctl(fd, RADIO_DCMD_STATUS, &st, sizeof(st), NULL): the service status. */
 static int radio_devctl(resmgr_context_t *ctp, io_devctl_t *msg, RESMGR_OCB_T *ocb) {
+    if (msg->i.dcmd == RADIO_DCMD_STATUS) {
+        /* attr.count is the OCB count iofunc keeps on open and close: one per
+         * open connection to /dev/radio */
+        report.clients = attr.count;
+        memset(&msg->o, 0, sizeof(msg->o));
+        msg->o.nbytes = sizeof(report);
+        memcpy(_DEVCTL_DATA(msg->o), &report, sizeof(report));
+        return _RESMGR_PTR(ctp, &msg->o, sizeof(msg->o) + sizeof(report));
+    }
     if (msg->i.dcmd != RADIO_DCMD_PARSE_TAG) {
         return iofunc_devctl_default(ctp, msg, ocb);
     }
@@ -76,6 +116,7 @@ static int radio_devctl(resmgr_context_t *ctp, io_devctl_t *msg, RESMGR_OCB_T *o
     }
     struct id3_tag *tag = id3_tag_parse(buf, (id3_length_t)got);
     if (tag != NULL) {
+        note_tag(tag);
         id3_tag_delete(tag);
     }
     memset(&msg->o, 0, sizeof(msg->o));
@@ -84,6 +125,7 @@ static int radio_devctl(resmgr_context_t *ctp, io_devctl_t *msg, RESMGR_OCB_T *o
 
 int main(int argc, char **argv) {
     use_ledger = argc > 1 && strcmp(argv[1], "ledger") == 0;
+    report.pid = getpid();
     dispatch_t *dpp = dispatch_create();
     if (dpp == NULL) {
         perror("dispatch_create");
