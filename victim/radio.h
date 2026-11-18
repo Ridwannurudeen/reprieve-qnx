@@ -11,8 +11,8 @@ typedef struct {
     uint32_t clients;     /* open connections to /dev/radio, the caller's included */
     uint32_t parsed;      /* tags parsed by this process */
     uint32_t pad;
-    char title[64];       /* TIT2 of the last parsed tag that had one */
-    char artist[64];      /* TPE1 of the last parsed tag that had one */
+    char title[64];       /* TIT2 of the last parsed tag, empty if it had none */
+    char artist[64];      /* TPE1 of the last parsed tag, empty if it had none */
 } radio_status_t;
 
 #define RADIO_DCMD_PARSE_TAG __DIOT(_DCMD_MISC, 0x52, char)

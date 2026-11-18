@@ -4,8 +4,8 @@
  *
  * Demonstration head unit: a text-mode status screen and a second, trusted client
  * of /dev/radio. It keeps /dev/radio open and polls RADIO_DCMD_STATUS. When the
- * service dies its connection dies with it, so the head unit reopens /dev/radio
- * with backoff and reports a new service pid as a restart: this is a restart and
+ * service dies its connection dies with it, so the head unit retries the open on
+ * every poll and reports a new service pid as a restart: this is a restart and
  * a reconnect, not a connection that survived. It redraws only when something
  * changes; on a terminal it clears the screen first, otherwise it appends each
  * screen. Counts only. On SIGINT or SIGTERM it prints a summary line.

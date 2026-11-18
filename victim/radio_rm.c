@@ -32,8 +32,8 @@ static resmgr_io_funcs_t io_funcs;
 static iofunc_attr_t attr;
 static radio_status_t report;
 
-/* Copy the first string of a text frame (TIT2, TPE1) as Latin-1. When the tag
- * has no such frame, out keeps the previous value. */
+/* Copy the first string of a text frame (TIT2, TPE1) as Latin-1; out stays as
+ * it is when the tag has no such frame. */
 static void copy_text_frame(struct id3_tag const *tag, char const *id, char *out, size_t outsz) {
     struct id3_frame const *frame = id3_tag_findframe(tag, id, 0);
     if (frame == NULL) {
@@ -51,9 +51,12 @@ static void copy_text_frame(struct id3_tag const *tag, char const *id, char *out
     free(latin1);
 }
 
-/* Runs only after a tag parsed: a request that kills the parser never gets here. */
+/* Runs only after a tag parsed: a request that kills the parser never gets here.
+ * Title and artist are cleared first so both always describe the same tag. */
 static void note_tag(struct id3_tag const *tag) {
     report.parsed++;
+    report.title[0] = '\0';
+    report.artist[0] = '\0';
     copy_text_frame(tag, ID3_FRAME_TITLE, report.title, sizeof(report.title));
     copy_text_frame(tag, ID3_FRAME_ARTIST, report.artist, sizeof(report.artist));
 }
