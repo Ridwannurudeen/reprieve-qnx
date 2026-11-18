@@ -10,10 +10,11 @@
 set -e
 
 SRC="$(cd "$(dirname "$0")/.." && pwd)"
-WORK=/home/arsandbox/work/reprieve-build
+WORK=${REPRIEVE_WORK:-/home/arsandbox/work/reprieve-build}
+GDIR=${REPRIEVE_GUEST_DIR:-/tmp}
 ID3DIR=/home/arsandbox/work/id3/vuln
 GUEST=root@127.0.0.1
-PORT=2222
+PORT=${REPRIEVE_GUEST_PORT:-2222}
 SSHOPT="-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR"
 
 if [ ! -f "$ID3DIR/.libs/libid3tag.a" ]; then
@@ -47,5 +48,6 @@ $CC -I. -o radio_rm_write radio_rm_write.c
 # Test fixtures.
 python3 make_tags.py . >/dev/null
 
-scp $SSHOPT -P "$PORT" reprieved radio_rm radio_rm_write good.id3 poison.id3 big_poison.id3 "$GUEST":/tmp/ >/dev/null
-echo "BUILT and copied to guest /tmp: reprieved radio_rm radio_rm_write good.id3 poison.id3 big_poison.id3"
+ssh $SSHOPT -p "$PORT" "$GUEST" "mkdir -p $GDIR"
+scp $SSHOPT -P "$PORT" reprieved radio_rm radio_rm_write good.id3 poison.id3 big_poison.id3 "$GUEST":"$GDIR"/ >/dev/null
+echo "BUILT and copied to guest $GDIR: reprieved radio_rm radio_rm_write good.id3 poison.id3 big_poison.id3"
