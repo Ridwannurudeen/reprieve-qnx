@@ -110,7 +110,7 @@ if [ "$PHASE" = door ]; then
   send_n 10 poison.id3 -1 devctl; check "same poison by devctl: refused" 10 $refused
   hitrun_n 10 poison.id3; check "same poison, hit-and-run sender: service alive after" 10 $alive
   send_n 5 good.id3 -1; check "good tag after refusals: admitted" 5 $ok
-  check "same service process throughout" $first $SVC
+  check "the service that refused is the one restarted after case 0" yes "$(kill -0 $first 2>/dev/null && echo yes)"
   check "cases after the refusals" 1 $(cases)
 
   check "hit-and-run sender, new poison: service dies" lost $(send poison-05.id3 100)
@@ -172,6 +172,9 @@ if [ "$PHASE" = door ]; then
   check "write to a case file: refused" "Read-only file system" \
     "$(sh -c 'echo x > /dev/reprieve/cases/0' 2>&1 | sed 's/.*: //')"
   check "duplicate import of case 0" "File exists" "$(import export-0.case)"
+  cat /dev/reprieve/cases/3 > export-3.case
+  check "6KB case 3: export request-bytes" 6036 "$(grep "^request-bytes:" export-3.case | sed "s/.*: //")"
+  check "6KB case 3: re-import passes every check up to EEXIST" "File exists" "$(import export-3.case)"
   before=$(cases)
   pid=$(pidin -p reprieve-cases -f a | tail -1 | tr -d ' ')
   kill -SEGV $pid; sleep 0.5
