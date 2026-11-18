@@ -10,8 +10,17 @@
  *        client: the one REPLY-blocked client's send arguments, read from its
  *                registers and buffers; an _IO_WRITE/_IO_DEVCTL header is stripped;
  *        ledger: the faulting thread's own registered ledger slot;
- *   3. writes the recovered request and a verdict line to the spool, fsynced,
- *      before letting termination continue (_PROC_COREDUMP_CONT_TERM).
+ *   3. writes the recovered request (case-N.bin) and its case record
+ *      (case-N.meta: sender, binary hash, route, bytes, digest, status) to the
+ *      spool, fsynced, before letting termination continue
+ *      (_PROC_COREDUMP_CONT_TERM);
+ *   4. arms the door: appends the request's digest, bound to the hash of the
+ *      executable that died, to the refusal table services check before parsing.
+ * Services subscribe to the refusal table by message (REPRIEVE_MSG_DOOR); the
+ * supervisor hashes the subscriber's executable then, never during a hold.
+ * It also runs reprieve-cases, the /dev/reprieve resource manager, as a separate
+ * process: untrusted case files are parsed there, not here, and only that child
+ * may hand the supervisor a case to import (REPRIEVE_MSG_IMPORT).
  * The stock /system/bin/dumper holds the slot until it is stopped; registration
  * returns EBUSY until then, and a second registrant is refused.
  *
@@ -20,7 +29,10 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <signal.h>
+#include <spawn.h>
+#include <stdarg.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -29,6 +41,7 @@
 #include <sys/dispatch.h>
 #include <sys/introspection.h>
 #include <sys/iomsg.h>
+#include <sys/mman.h>
 #include <sys/neutrino.h>
 #include <sys/procfs.h>
 #include <sys/procmsg.h>
@@ -37,21 +50,58 @@
 #include <sys/uio.h>
 #include <unistd.h>
 #include "reprieve.h"
+#include "sha256.h"
 
 #define DUMP_PULSE_CODE _PULSE_CODE_MINAVAIL
 #define MAX_PARTS 16
 #define MAX_SERVICES 64
+#define MAX_KNOWN 64
+#define META_MAX 4096
+
+extern char **environ;
 
 static char req[REPRIEVE_LEDGER_BYTES];
 static char spool_dir[256];
 static int log_fd = -1;
+
+static reprieve_door_table_t *door;
+static int door_fd = -1;
+static uint8_t known[MAX_KNOWN][32]; /* executable hashes seen on this machine */
+static int nknown;
+static char cases_path[PATH_MAX];
+static pid_t cases_pid;
 
 static struct service {
     pid_t pid;
     uint64_t addr;
     uint32_t stride;
     uint16_t nslots;
+    bool hashed; /* binary holds the executable's SHA-256, taken at subscription */
+    uint8_t binary[32];
 } services[MAX_SERVICES];
+
+/* Everything case-N.meta says about one case. */
+struct case_record {
+    const char *origin; /* local or import */
+    const char *status;
+    bool armed;
+    const char *arming; /* why it is or is not armed */
+    char service[PATH_MAX];
+    pid_t pid;
+    int signo;
+    char fault_object[PATH_MAX];
+    char fault_offset[24];
+    const char *route; /* client, ledger or none */
+    const char *io;    /* write, devctl, raw or unknown */
+    long bytes;
+    bool truncated;
+    bool sender_known;
+    pid_t sender_pid;
+    debug_process_t sender;
+    bool hashed;
+    uint8_t binary[32];
+    uint8_t request[32];
+};
 
 static int register_dumper_event(int coid) {
     proc_coredump_t msg;
@@ -208,15 +258,17 @@ static bool is_fault_signal(int signo) {
  * Measured: in a held process every thread is STOPPED and carries the signal
  * number, but only the faulting thread has why == _DEBUG_WHY_SIGNALLED; the
  * others have _DEBUG_WHY_REQUESTED. */
-static unsigned faulting_thread(pid64_t dead, int fd) {
+static unsigned faulting_thread(pid64_t dead, int fd, int *signo) {
     unsigned tid = 1, fault = 0, current = 0;
     debug_thread_t st;
+    *signo = 0;
     while (introspection_get_thread_status(dead, tid, &st) == 0 && (unsigned)st.tid >= tid) {
         dprintf(fd, "  thread %d: state %d why %d flags %#x signo %d\n",
                 st.tid, st.state, st.why, st.flags, st.info.si_signo);
         if (fault == 0 && (st.why == _DEBUG_WHY_SIGNALLED || st.why == _DEBUG_WHY_FAULTED) &&
             is_fault_signal(st.info.si_signo)) {
             fault = (unsigned)st.tid;
+            *signo = st.info.si_signo;
         }
         if (current == 0 && (st.flags & _DEBUG_FLAG_CURTID)) {
             current = (unsigned)st.tid;
@@ -226,7 +278,11 @@ static unsigned faulting_thread(pid64_t dead, int fd) {
     return fault ? fault : (current ? current : 1);
 }
 
-static void log_fault_site(pid64_t dead, unsigned ftid, int fd) {
+/* Log the fault site and keep its object (final path component) and
+ * load-base-relative offset for the case record. */
+static void log_fault_site(pid64_t dead, unsigned ftid, int fd, struct case_record *rec) {
+    snprintf(rec->fault_object, sizeof(rec->fault_object), "unknown");
+    snprintf(rec->fault_offset, sizeof(rec->fault_offset), "unknown");
     debug_greg_t regs;
     if (introspection_get_generalpurpose_regs(dead, ftid, &regs) < 0) {
         dprintf(fd, "  fault rip: registers unreadable\n");
@@ -245,6 +301,9 @@ static void log_fault_site(pid64_t dead, unsigned ftid, int fd) {
     /* vaddr comes back relative to the object's load base (measured, not documented) */
     dprintf(fd, "  fault rip %#llx = %s +%#llx (load base %#llx)\n", (unsigned long long)rip,
             u.info.path, (unsigned long long)u.info.vaddr, (unsigned long long)(rip - u.info.vaddr));
+    const char *base = strrchr(u.info.path, '/');
+    snprintf(rec->fault_object, sizeof(rec->fault_object), "%s", base != NULL ? base + 1 : u.info.path);
+    snprintf(rec->fault_offset, sizeof(rec->fault_offset), "%#llx", (unsigned long long)u.info.vaddr);
 }
 
 static int save_case(int c, long n) {
@@ -270,21 +329,438 @@ static int save_case(int c, long n) {
     return close(cf);
 }
 
-/* Recover the in-flight request of a faulted process and write its case, then
- * always let termination continue so the held process is never stranded. */
+/* Write a whole spool file under a dot-name, fsync it, then rename it into
+ * place, so anyone who sees the final name sees it complete. */
+static int write_atomic(const char *name, const char *data, size_t len) {
+    char tmp[320], path[320];
+    snprintf(tmp, sizeof(tmp), "%s/.%s.tmp", spool_dir, name);
+    snprintf(path, sizeof(path), "%s/%s", spool_dir, name);
+    int f = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (f == -1) {
+        return -1;
+    }
+    bool ok = true;
+    size_t done = 0;
+    while (ok && done < len) {
+        ssize_t wrote = write(f, data + done, len - done);
+        if (wrote <= 0) {
+            ok = false;
+        } else {
+            done += (size_t)wrote;
+        }
+    }
+    if (ok && fsync(f) == -1) {
+        ok = false;
+    }
+    int saved = errno;
+    if (close(f) == -1 && ok) {
+        ok = false;
+        saved = errno;
+    }
+    if (!ok) {
+        unlink(tmp);
+        errno = saved;
+        return -1;
+    }
+    return rename(tmp, path);
+}
+
+static size_t meta_add(char *text, size_t n, const char *fmt, ...) {
+    if (n >= META_MAX) {
+        return n;
+    }
+    va_list ap;
+    va_start(ap, fmt);
+    n += (size_t)vsnprintf(text + n, META_MAX - n, fmt, ap);
+    va_end(ap);
+    return n;
+}
+
+/* case-N.meta: one "key: value" per line, the format tag first. */
+static int write_meta(int c, const struct case_record *r) {
+    char text[META_MAX];
+    size_t n = meta_add(text, 0, "reprieve-meta: 1\ncase: %d\norigin: %s\nstatus: %s\narmed: %s\narming: %s\n",
+                        c, r->origin, r->status, r->armed ? "yes" : "no", r->arming);
+    if (strcmp(r->origin, "local") == 0) {
+        n = meta_add(text, n, "service: %s\npid: %d\nsignal: %d\nfault-object: %s\nfault-offset: %s\nroute: %s\nio: %s\n",
+                     r->service, r->pid, r->signo, r->fault_object, r->fault_offset, r->route, r->io);
+        if (r->sender_known) {
+            n = meta_add(text, n, "sender-pid: %d\nsender-uid: %d\nsender-euid: %d\nsender-type: %u\n", r->sender_pid,
+                         (int)r->sender.uid, (int)r->sender.euid, (unsigned)r->sender.type_id);
+        } else {
+            n = meta_add(text, n, "sender-pid: unknown\nsender-uid: unknown\nsender-euid: unknown\nsender-type: unknown\n");
+        }
+    }
+    n = meta_add(text, n, "request-bytes: %ld\ntruncated: %s\n", r->bytes, r->truncated ? "yes" : "no");
+    char hex[65];
+    if (r->hashed) {
+        sha256_hex(r->binary, hex);
+        n = meta_add(text, n, "binary-sha256: %s\n", hex);
+    } else {
+        n = meta_add(text, n, "binary-sha256: unknown\n");
+    }
+    if (r->bytes > 0) {
+        sha256_hex(r->request, hex);
+        n = meta_add(text, n, "request-sha256: %s\n", hex);
+    }
+    if (n >= META_MAX) {
+        errno = EOVERFLOW;
+        return -1;
+    }
+    char name[64];
+    snprintf(name, sizeof(name), "case-%d.meta", c);
+    return write_atomic(name, text, n);
+}
+
+/* Read case-N.meta into text (NUL-terminated); it must carry the format tag. */
+static int read_meta(int c, char *text, size_t textsz) {
+    char path[320];
+    snprintf(path, sizeof(path), "%s/case-%d.meta", spool_dir, c);
+    int f = open(path, O_RDONLY);
+    if (f == -1) {
+        return -1;
+    }
+    ssize_t n = read(f, text, textsz - 1);
+    close(f);
+    if (n < 0) {
+        return -1;
+    }
+    text[n] = '\0';
+    if (strncmp(text, "reprieve-meta: 1\n", 17) != 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    return 0;
+}
+
+/* Copy the value of "key: value" out of a record. Returns 0, or -1 if absent. */
+static int meta_value(const char *text, const char *key, char *out, size_t outsz) {
+    size_t klen = strlen(key);
+    const char *line = text;
+    while (*line != '\0') {
+        const char *eol = strchr(line, '\n');
+        size_t len = eol != NULL ? (size_t)(eol - line) : strlen(line);
+        if (len > klen + 2 && memcmp(line, key, klen) == 0 && line[klen] == ':' && line[klen + 1] == ' ') {
+            size_t vlen = len - klen - 2;
+            if (vlen >= outsz) {
+                return -1;
+            }
+            memcpy(out, line + klen + 2, vlen);
+            out[vlen] = '\0';
+            return 0;
+        }
+        if (eol == NULL) {
+            break;
+        }
+        line = eol + 1;
+    }
+    return -1;
+}
+
+/* Read case-N.bin into req. Returns its length, or -1. */
+static long read_case_bin(int c) {
+    char path[320];
+    snprintf(path, sizeof(path), "%s/case-%d.bin", spool_dir, c);
+    int f = open(path, O_RDONLY);
+    if (f == -1) {
+        return -1;
+    }
+    long total = 0;
+    ssize_t n;
+    while (total < (long)sizeof(req) && (n = read(f, req + total, sizeof(req) - (size_t)total)) > 0) {
+        total += n;
+    }
+    close(f);
+    return total;
+}
+
+/* The spool's case numbers that have a record, via cb(number, arg). */
+static void each_meta(void (*cb)(int, void *), void *arg) {
+    DIR *d = opendir(spool_dir);
+    if (d == NULL) {
+        return;
+    }
+    struct dirent *e;
+    while ((e = readdir(d)) != NULL) {
+        int num, end = 0;
+        if (sscanf(e->d_name, "case-%d.meta%n", &num, &end) == 1 && end > 0 && e->d_name[end] == '\0') {
+            cb(num, arg);
+        }
+    }
+    closedir(d);
+}
+
+static bool is_known(const uint8_t h[32]) {
+    for (int i = 0; i < nknown; i++) {
+        if (memcmp(known[i], h, 32) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void add_known(const uint8_t h[32]) {
+    if (is_known(h)) {
+        return;
+    }
+    if (nknown == MAX_KNOWN) {
+        dprintf(log_fd, "  known-executable list full; a new binary hash is not remembered for imports\n");
+        return;
+    }
+    memcpy(known[nknown++], h, 32);
+}
+
+static int door_init(void) {
+    door_fd = shm_open(SHM_ANON, O_RDWR | O_CREAT, 0600);
+    if (door_fd == -1) {
+        return -1;
+    }
+    /* close-on-exec: reprieve-cases parses untrusted input and must never hold
+     * a writable descriptor for the table */
+    if (fcntl(door_fd, F_SETFD, FD_CLOEXEC) == -1 || ftruncate(door_fd, sizeof(*door)) == -1) {
+        return -1;
+    }
+    door = mmap(NULL, sizeof(*door), PROT_READ | PROT_WRITE, MAP_SHARED, door_fd, 0);
+    if (door == MAP_FAILED) {
+        return -1;
+    }
+    door->magic = REPRIEVE_DOOR_MAGIC;
+    door->version = REPRIEVE_DOOR_VERSION;
+    door->capacity = REPRIEVE_DOOR_MAX;
+    door->count = 0;
+    return 0;
+}
+
+/* Publish one refusal for the n request bytes in req. The caller has checked
+ * there is room; the entry is complete before count covers it. */
+static void door_arm(int c, long n, const uint8_t binary[32], const uint8_t request[32]) {
+    reprieve_door_entry_t *e = &door->entry[door->count];
+    e->case_no = (uint32_t)c;
+    e->len = (uint32_t)n;
+    e->fnv = reprieve_fnv64(req, (size_t)n);
+    memcpy(e->request_sha256, request, 32);
+    memcpy(e->binary_sha256, binary, 32);
+    __atomic_store_n(&door->count, door->count + 1, __ATOMIC_RELEASE);
+}
+
+/* Re-arm one spooled case and remember its executable. A record whose .bin no
+ * longer matches its digest is not re-armed. */
+static void load_one(int c, void *arg) {
+    int *rearmed = arg;
+    char text[META_MAX], v[80];
+    uint8_t bin[32], rq[32], got[32];
+    if (read_meta(c, text, sizeof(text)) == -1 || meta_value(text, "binary-sha256", v, sizeof(v)) == -1 ||
+        sha256_from_hex(v, bin) == -1) {
+        return;
+    }
+    add_known(bin);
+    if (meta_value(text, "armed", v, sizeof(v)) == -1 || strcmp(v, "yes") != 0) {
+        return;
+    }
+    long n = read_case_bin(c);
+    if (n > 0) {
+        sha256(req, (size_t)n, got);
+    }
+    if (n <= 0 || meta_value(text, "request-sha256", v, sizeof(v)) == -1 || sha256_from_hex(v, rq) == -1 ||
+        memcmp(got, rq, 32) != 0) {
+        dprintf(log_fd, "  case-%d.bin does not match its record; not re-armed\n", c);
+        return;
+    }
+    if (door->count == REPRIEVE_DOOR_MAX) {
+        dprintf(log_fd, "  refusal table full; case-%d not re-armed\n", c);
+        return;
+    }
+    door_arm(c, n, bin, rq);
+    (*rearmed)++;
+}
+
+struct case_key {
+    const uint8_t *request;
+    const uint8_t *binary;
+    bool found;
+};
+
+static void match_one(int c, void *arg) {
+    struct case_key *k = arg;
+    char text[META_MAX], v[80];
+    uint8_t h[32];
+    if (read_meta(c, text, sizeof(text)) == 0 && meta_value(text, "request-sha256", v, sizeof(v)) == 0 &&
+        sha256_from_hex(v, h) == 0 && memcmp(h, k->request, 32) == 0 &&
+        meta_value(text, "binary-sha256", v, sizeof(v)) == 0 && sha256_from_hex(v, h) == 0 &&
+        memcmp(h, k->binary, 32) == 0) {
+        k->found = true;
+    }
+}
+
+/* The full path of a process's executable, from procfs. */
+static int exe_path(pid_t pid, char *out, size_t outsz) {
+    char p[64];
+    snprintf(p, sizeof(p), "/proc/%d/exefile", pid);
+    int f = open(p, O_RDONLY);
+    if (f == -1) {
+        return -1;
+    }
+    ssize_t n = read(f, out, outsz - 1);
+    int saved = errno;
+    close(f);
+    if (n <= 0) {
+        errno = n == 0 ? ENOENT : saved;
+        return -1;
+    }
+    out[n] = '\0';
+    return 0;
+}
+
+static int hash_file(const char *path, uint8_t out[32]) {
+    int f = open(path, O_RDONLY);
+    if (f == -1) {
+        return -1;
+    }
+    sha256_ctx ctx;
+    sha256_init(&ctx);
+    char buf[4096];
+    ssize_t n;
+    while ((n = read(f, buf, sizeof(buf))) > 0) {
+        sha256_update(&ctx, buf, (size_t)n);
+    }
+    int saved = errno;
+    close(f);
+    if (n < 0) {
+        errno = saved;
+        return -1;
+    }
+    sha256_final(&ctx, out);
+    return 0;
+}
+
+/* A service subscribes to the door: hash its executable (here, at subscription,
+ * never during a hold), and reply with a read-only handle to the table that
+ * only that pid can open. Returns EOK once replied, or an errno to reply with. */
+static int serve_door(rcvid_t rcvid, pid_t pid) {
+    char exe[PATH_MAX];
+    uint8_t bin[32];
+    if (exe_path(pid, exe, sizeof(exe)) == -1 || hash_file(exe, bin) == -1) {
+        return errno;
+    }
+    struct service *s = find_service(pid, true);
+    if (s == NULL) {
+        return ENOSPC;
+    }
+    shm_handle_t h;
+    if (shm_create_handle(door_fd, pid, O_RDONLY, &h, 0) == -1) {
+        return errno;
+    }
+    s->pid = pid;
+    s->hashed = true;
+    memcpy(s->binary, bin, 32);
+    add_known(bin);
+    reprieve_door_reply_t rep = {.handle = (uint64_t)h};
+    memcpy(rep.binary_sha256, bin, 32);
+    char hex[65];
+    sha256_hex(bin, hex);
+    dprintf(log_fd, "  door: pid %d subscribed; %s sha256 %s\n", pid, exe, hex);
+    MsgReply(rcvid, EOK, &rep, sizeof(rep));
+    return EOK;
+}
+
+/* Store a case handed over by reprieve-cases, which has already checked the
+ * bundle's format, lengths and digest. Re-check length and digest here, then
+ * what only the supervisor knows: that the binary hash is an executable seen
+ * on this machine, and that the case is new. The case is stored IMPORTED,
+ * UNPROVEN and is not armed: arming it needs a re-proof on this machine
+ * (item 3), which is not built. Returns EOK, or an errno for the importer. */
+static int import_case(rcvid_t rcvid, const struct _msg_info *info, const reprieve_import_msg_t *im, int c) {
+    struct case_record rec;
+    memset(&rec, 0, sizeof(rec));
+    const char *why = NULL;
+    int err = EOK;
+    if (im->len == 0 || im->len > sizeof(req) || info->srcmsglen != (long)(sizeof(*im) + im->len)) {
+        err = EINVAL;
+        why = "bad length";
+    } else if (MsgRead(rcvid, req, im->len, sizeof(*im)) != (long)im->len) {
+        err = EINVAL;
+        why = "request unreadable";
+    } else {
+        sha256(req, im->len, rec.request);
+        if (memcmp(rec.request, im->request_sha256, 32) != 0) {
+            err = EBADMSG;
+            why = "request digest mismatch";
+        } else if (!is_known(im->binary_sha256)) {
+            err = ENOENT;
+            why = "binary hash not known on this machine";
+        } else {
+            struct case_key key = {.request = rec.request, .binary = im->binary_sha256};
+            each_meta(match_one, &key);
+            if (key.found) {
+                err = EEXIST;
+                why = "a case for this request and binary already exists";
+            }
+        }
+    }
+    if (err != EOK) {
+        dprintf(log_fd, "  import rejected: %s\n", why);
+        return err;
+    }
+    rec.origin = "import";
+    rec.status = "IMPORTED, UNPROVEN";
+    rec.arming = "an imported case is armed only after a re-proof on this machine, which is not built (item 3)";
+    rec.bytes = im->len;
+    rec.hashed = true;
+    memcpy(rec.binary, im->binary_sha256, 32);
+    if (save_case(c, im->len) == -1 || write_meta(c, &rec) == -1) {
+        err = errno;
+        dprintf(log_fd, "  import not stored: %s\n", strerror(err));
+        return err;
+    }
+    dprintf(log_fd, "  import: stored as case-%d, IMPORTED, UNPROVEN, not armed\n", c);
+    fsync(log_fd);
+    return EOK;
+}
+
+static void spawn_cases(void) {
+    char *argv[] = {cases_path, spool_dir, NULL};
+    int err = posix_spawn(&cases_pid, cases_path, NULL, NULL, argv, environ);
+    if (err != 0) {
+        cases_pid = 0;
+        dprintf(log_fd, "  reprieve-cases not started: %s\n", strerror(err));
+    }
+}
+
+/* reprieve-cases is this daemon's own child and parses untrusted input. If it
+ * faults, release it at once and start a fresh one: no case number, no record,
+ * nothing recovered from whoever was writing to it. */
+static void release_cases(pid64_t dead) {
+    dprintf(log_fd, "  reprieve-cases pid %d faulted; released without a case and restarted\n", cases_pid);
+    if (cont_term(dead) == -1) {
+        dprintf(log_fd, "  cont_term failed: %s\n", strerror(errno));
+    }
+    fsync(log_fd);
+    spawn_cases();
+}
+
+/* Recover the in-flight request of a faulted process, write its case and case
+ * record, and arm the door when the case qualifies; then always let termination
+ * continue so the held process is never stranded. */
 static void handle_case(int c, pid64_t dead) {
-    char name[64] = {0};
-    introspection_get_process_name(dead, name, sizeof(name));
+    struct case_record rec;
+    memset(&rec, 0, sizeof(rec));
+    rec.origin = "local";
+    rec.status = "LOCAL, UNPROVEN";
+    rec.pid = (pid_t)(dead & 0xffffffff);
+    introspection_get_process_name(dead, rec.service, sizeof(rec.service));
     int fd = log_fd;
-    dprintf(fd, "case %d: pid %lld (%s) faulted\n", c, (long long)dead, name);
-    unsigned ftid = faulting_thread(dead, fd);
+    dprintf(fd, "case %d: pid %lld (%s) faulted\n", c, (long long)dead, rec.service);
+    unsigned ftid = faulting_thread(dead, fd, &rec.signo);
     dprintf(fd, "  faulting thread %u\n", ftid);
-    log_fault_site(dead, ftid, fd);
+    log_fault_site(dead, ftid, fd, &rec);
 
     /* Client route: only when exactly one client is REPLY-blocked on the dead
      * process. With several (a multi-threaded service), the client cannot be tied
-     * to the faulting thread, so the faulting thread's ledger slot decides. */
+     * to the faulting thread, so the faulting thread's ledger slot decides. That
+     * one client is also the only sender whose identity is known; a sender that
+     * has already gone (hit and run) leaves none. */
     const char *route = NULL;
+    const char *client_io = "raw";
     long n = -1;
     int candidates = 0;
     pid64_t *pids = NULL;
@@ -297,15 +773,19 @@ static void handle_case(int c, pid64_t dead) {
             if (st.state == STATE_REPLY && (pid64_t)st.blocked.connect.pid == (dead & 0xffffffff)) {
                 candidates++;
                 if (candidates == 1) {
+                    rec.sender_pid = (pid_t)pids[i];
+                    rec.sender_known = introspection_get_proc_info(pids[i], &rec.sender) == 0;
                     memset(req, 0, sizeof(req));
                     n = read_from_client(pids[i], (unsigned)st.tid, req, sizeof(req));
                     dprintf(fd, "  client pid %lld tid %d REPLY-blocked; read %ld bytes\n",
                             (long long)pids[i], st.tid, n);
+                    rec.truncated = n == (long)sizeof(req);
                     if (n > 0) {
                         const char *kind;
                         n = strip_io_header(req, n, &kind);
                         if (kind != NULL) {
                             dprintf(fd, "  %s header stripped; payload %ld bytes\n", kind, n);
+                            client_io = strcmp(kind, "io_write") == 0 ? "write" : "devctl";
                         }
                     }
                 }
@@ -319,26 +799,67 @@ static void handle_case(int c, pid64_t dead) {
     } else if (candidates > 1) {
         dprintf(fd, "  client route ambiguous: %d clients REPLY-blocked\n", candidates);
     }
+    if (candidates != 1) {
+        rec.sender_known = false;
+    }
     if (route == NULL) {
         int slot = -1;
         memset(req, 0, sizeof(req));
         n = read_from_ledger(dead, ftid, req, sizeof(req), &slot);
         dprintf(fd, "  ledger: slot %d, read %ld bytes\n", slot, n);
+        rec.truncated = n == (long)sizeof(req);
         if (n > 0) {
             route = "ledger";
         }
     }
+    rec.route = route != NULL ? route : "none";
+    rec.io = route != NULL && strcmp(route, "client") == 0 ? client_io : "unknown";
+    struct service *s = find_service(rec.pid, false);
+    if (s != NULL && s->hashed) {
+        rec.hashed = true;
+        memcpy(rec.binary, s->binary, 32);
+    }
+    bool saved = false;
     if (route != NULL) {
+        rec.bytes = n;
+        sha256(req, (size_t)n, rec.request);
         if (save_case(c, n) == -1) {
             dprintf(fd, "  case persistence failed: %s\n", strerror(errno));
         } else {
+            saved = true;
             dprintf(fd, "  RECOVERED via %s: %ld bytes -> %s/case-%d.bin\n", route, n, spool_dir, c);
         }
     } else {
+        rec.truncated = false;
         dprintf(fd, "  LOST: request not recovered\n");
     }
+
+    /* Arm on what this machine saw: the exact bytes, bound to the hash of the
+     * executable that died. Nothing here re-proves the case (item 3). */
+    if (route == NULL) {
+        rec.arming = "the request was not recovered";
+    } else if (!saved) {
+        rec.arming = "the request could not be written to the spool";
+    } else if (rec.truncated) {
+        rec.arming = "the request filled the 8192-byte buffer and may be cut short";
+    } else if (!rec.hashed) {
+        rec.arming = "the executable's hash is unknown: it never subscribed to the door";
+    } else if (door->count == REPRIEVE_DOOR_MAX) {
+        rec.arming = "the refusal table is full";
+    } else {
+        rec.armed = true;
+        rec.arming = "this machine saw this exact request kill this executable; not re-proved (item 3)";
+    }
+    if (write_meta(c, &rec) == -1) {
+        dprintf(fd, "  case record not written: %s; not armed\n", strerror(errno));
+    } else {
+        if (rec.armed) {
+            door_arm(c, n, rec.binary, rec.request);
+        }
+        dprintf(fd, "  record case-%d.meta: %s, armed %s: %s\n", c, rec.status, rec.armed ? "yes" : "no",
+                rec.arming);
+    }
     fsync(fd);
-    struct service *s = find_service((pid_t)(dead & 0xffffffff), false);
     if (s != NULL) {
         memset(s, 0, sizeof(*s));
     }
@@ -376,12 +897,28 @@ int main(int argc, char **argv) {
     snprintf(spool_dir, sizeof(spool_dir), "%s", spool);
     char logpath[320];
     snprintf(logpath, sizeof(logpath), "%s/reprieved.log", spool_dir);
-    log_fd = open(logpath, O_WRONLY | O_CREAT | O_APPEND, 0644);
+    log_fd = open(logpath, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
     if (log_fd == -1) {
         perror(logpath);
         return 1;
     }
     int c = next_case_number(spool_dir);
+    if (door_init() == -1) {
+        perror("refusal table");
+        return 1;
+    }
+    int rearmed = 0;
+    each_meta(load_one, &rearmed);
+    dprintf(log_fd, "  spool: %d case(s) re-armed, %d known executable(s)\n", rearmed, nknown);
+
+    /* reprieve-cases lives next to this executable. */
+    if (exe_path(getpid(), cases_path, sizeof(cases_path)) == -1) {
+        perror("/proc/self/exefile");
+        return 1;
+    }
+    char *slash = strrchr(cases_path, '/');
+    snprintf(slash + 1, sizeof(cases_path) - (size_t)(slash + 1 - cases_path), "reprieve-cases");
+    signal(SIGCHLD, SIG_IGN);
 
     name_attach_t *att = name_attach(NULL, REPRIEVE_SUP_NAME, 0);
     if (att == NULL) {
@@ -401,6 +938,7 @@ int main(int argc, char **argv) {
         }
         return 1;
     }
+    spawn_cases();
     printf("reprieved: holding the dumper slot; spool %s; next case %d\nREADY\n", spool_dir, c);
     fflush(stdout);
 
@@ -409,6 +947,7 @@ int main(int argc, char **argv) {
             struct _pulse pulse;
             uint16_t type;
             reprieve_register_msg_t reg;
+            reprieve_import_msg_t imp;
             char raw[64];
         } msg;
         struct _msg_info info;
@@ -422,7 +961,12 @@ int main(int argc, char **argv) {
         }
         if (rcvid == 0) {
             if (msg.pulse.code == DUMP_PULSE_CODE) {
-                handle_case(c++, (pid64_t)msg.pulse.value.sival_long);
+                pid64_t dead = (pid64_t)msg.pulse.value.sival_long;
+                if (cases_pid != 0 && (pid_t)(dead & 0xffffffff) == cases_pid) {
+                    release_cases(dead);
+                } else {
+                    handle_case(c++, dead);
+                }
             }
             continue;
         }
@@ -444,6 +988,28 @@ int main(int argc, char **argv) {
             s->stride = msg.reg.stride;
             s->nslots = msg.reg.nslots;
             MsgReply(rcvid, EOK, NULL, 0);
+        } else if (msg.type == REPRIEVE_MSG_DOOR) {
+            int err = serve_door(rcvid, info.pid);
+            if (err != EOK) {
+                MsgError(rcvid, err);
+            }
+        } else if (msg.type == REPRIEVE_MSG_IMPORT) {
+            /* only reprieve-cases, the child this daemon started, may import */
+            if (cases_pid == 0 || info.pid != cases_pid) {
+                MsgError(rcvid, EPERM);
+                continue;
+            }
+            if (info.msglen < (long)sizeof(msg.imp)) {
+                MsgError(rcvid, EINVAL);
+                continue;
+            }
+            int err = import_case(rcvid, &info, &msg.imp, c);
+            if (err != EOK) {
+                MsgError(rcvid, err);
+                continue;
+            }
+            int32_t num = c++;
+            MsgReply(rcvid, EOK, &num, sizeof(num));
         } else {
             MsgError(rcvid, ENOSYS);
         }

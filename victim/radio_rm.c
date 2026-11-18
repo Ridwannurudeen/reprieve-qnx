@@ -81,6 +81,9 @@ static int radio_write(resmgr_context_t *ctp, io_write_t *msg, RESMGR_OCB_T *ocb
     if (use_ledger) {
         ledger.len = (uint32_t)got;
     }
+    if (reprieve_door_check(buf, (size_t)got) != -1) {
+        return EBADMSG;
+    }
     struct id3_tag *tag = id3_tag_parse(buf, (id3_length_t)got);
     if (tag != NULL) {
         note_tag(tag);
@@ -116,6 +119,9 @@ static int radio_devctl(resmgr_context_t *ctp, io_devctl_t *msg, RESMGR_OCB_T *o
     }
     if (use_ledger) {
         ledger.len = (uint32_t)got;
+    }
+    if (reprieve_door_check(buf, (size_t)got) != -1) {
+        return EBADMSG;
     }
     struct id3_tag *tag = id3_tag_parse(buf, (id3_length_t)got);
     if (tag != NULL) {
