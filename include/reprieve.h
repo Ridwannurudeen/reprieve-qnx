@@ -9,6 +9,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <sys/dispatch.h>
 
 #define REPRIEVE_LEDGER_MAGIC 0x52505256u /* "RPRV" */
 #define REPRIEVE_LEDGER_BYTES 8192
@@ -118,5 +119,85 @@ static inline uint64_t reprieve_fnv64(const void *p, size_t n) {
  * table is not valid, every request is admitted, which is the crash-and-restart
  * behaviour a service has without Reprieve. */
 long reprieve_door_check(const void *req, size_t len);
+
+/* Tell the supervisor this process is going away cleanly, so its service entry
+ * is freed (a crash frees it in the crash path). Returns 0, or -1 with errno. */
+int reprieve_unregister(void);
+
+/*
+ * Rewind (opt-in): the service survives the request that would have killed it.
+ *
+ * Each received message is a window. Before the handler runs, the library
+ * takes a copy of every writable private mapping (data, bss, heap, and the
+ * worker stack above the dispatch frame), found by querying its own process
+ * with introspection_get_virtual_regions(); the copy is then made read-only
+ * and checksummed. A fault on the worker while the window is open restores
+ * that copy on an alternate stack, jumps back to the dispatch frame, reports
+ * the case to the supervisor (which records it and arms the door before
+ * replying) and answers the sender with EBADMSG: same process, every client
+ * still connected.
+ *
+ * The window closes at the first output-capable call (any message send, reply,
+ * error, write to a client, event, pulse or signal, any receive, any mapping
+ * change), which the library interposes. A fault after that is not rewound:
+ * the default action runs and the crash path takes the case, as without rewind.
+ * Pulses are never armed. The library's own state, the alternate stack, the
+ * snapshot and the worker's ledger slot are kept out of the restore, so the
+ * slot still holds the request that faulted.
+ *
+ * Not restored, and not observed: timers, signal dispositions, abilities,
+ * rlimits, scheduling, runmask, sync objects and connections opened inside the
+ * window. A rewind restores earlier corruption faithfully, so after any rewind
+ * the service should restart cleanly at its next idle point
+ * (reprieve_rewind_restart_due()).
+ */
+#define REPRIEVE_MSG_REWOUND 0x5254    /* service -> reprieved: a fault was rewound */
+#define REPRIEVE_MSG_UNREGISTER 0x5255 /* service -> reprieved: clean exit */
+#define REPRIEVE_REWIND_UCONTEXT 0x1u  /* leave the handler by rewriting its saved
+                                          context instead of siglongjmp */
+#define REPRIEVE_RESTART_IDLE 1        /* restart at the next idle point */
+#define REPRIEVE_RESTART_NOW 2         /* restart now: the case was not recorded */
+
+typedef struct {
+    uint16_t type;       /* REPRIEVE_MSG_REWOUND; the request bytes follow */
+    uint16_t io;         /* message type of the request (_IO_WRITE, _IO_DEVCTL, ...) */
+    int32_t signo;
+    uint32_t len;        /* request bytes that follow */
+    int32_t sender_pid;  /* from the service's own receive record */
+    uint64_t fault_ip;   /* from the fault's saved context */
+    uint64_t fault_addr;
+    uint32_t rewinds;    /* by this process, this one included */
+    uint32_t budget_left;
+} reprieve_rewound_msg_t;
+
+typedef struct {
+    uint32_t armed;          /* requests handled inside a window */
+    uint32_t unarmed;        /* requests handled without one (snapshot did not fit, region query failed) */
+    uint32_t closed;         /* windows closed by an output-capable call */
+    uint32_t closed_mapping; /* of those, by a mapping change */
+    uint32_t rewound;        /* faults rewound */
+    uint32_t budget_left;    /* rewinds this process may still make */
+    uint32_t report_failed;  /* rewinds the supervisor did not record */
+    uint32_t snapshot_bytes; /* size of the last snapshot */
+} reprieve_rewind_stats_t;
+
+/* Turn rewind on for the calling thread, which must be the only thread and own
+ * slot (registered, then claimed). budget is the number of faults this process
+ * may rewind; when it is spent, faults crash as without rewind. flags is 0 or
+ * REPRIEVE_REWIND_UCONTEXT. Returns 0, or -1 with errno: EINVAL (bad slot or
+ * budget), ENOTSUP (more than one thread, or a writable shared mapping), EBUSY
+ * (a fault signal already has a handler), or the errno of a failed set-up call. */
+int reprieve_rewind_enable(reprieve_slot_t *slot, unsigned budget, unsigned flags);
+
+/* Use in place of dispatch_handler() (resource managers and message_attach()
+ * servers). Without reprieve_rewind_enable() it is dispatch_handler(). After a
+ * rewind it returns 0 having replied EBADMSG to the sender. */
+int reprieve_rewind_dispatch(dispatch_context_t *ctp);
+
+/* 0, REPRIEVE_RESTART_IDLE once this process has rewound a fault, or
+ * REPRIEVE_RESTART_NOW when a rewound fault could not be recorded. */
+int reprieve_rewind_restart_due(void);
+
+void reprieve_rewind_stats(reprieve_rewind_stats_t *out);
 
 #endif

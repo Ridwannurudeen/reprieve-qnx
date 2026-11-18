@@ -37,9 +37,11 @@ cp "$SRC"/src/*.c "$SRC"/src/*.h "$SRC"/include/*.h "$SRC"/victim/*.c "$SRC"/vic
 # SHA-256, shared by the library, the supervisor and the case manager.
 $CC -I. -c sha256.c -o sha256.o
 
-# libreprieve: the in-service ledger and the door, a static library a service links.
+# libreprieve: the in-service ledger, the door and the opt-in rewind, a static
+# library a service links (with -lintrospection, which the rewind's self-query uses).
 $CC -I. -c reprieve.c -o reprieve.o
-ar rcs libreprieve.a reprieve.o sha256.o
+$CC -I. -c rewind.c -o rewind.o
+ar rcs libreprieve.a reprieve.o rewind.o sha256.o
 
 # reprieved: the supervisor daemon. Depends on reprieve.h for the shared layout
 # only; it links the introspection library, not libreprieve.
@@ -51,14 +53,14 @@ $CC -I. -o reprieve-cases reprieve_cases.c sha256.o
 
 # Demonstration victim stack: the resource manager links libreprieve and the
 # vulnerable libid3tag; the client is plain POSIX.
-$CC -I. -I"$ID3DIR" -o radio_rm radio_rm.c libreprieve.a "$ID3DIR"/.libs/libid3tag.a -lz
+$CC -I. -I"$ID3DIR" -o radio_rm radio_rm.c libreprieve.a "$ID3DIR"/.libs/libid3tag.a -lz -lintrospection
 $CC -I. -o radio_rm_write radio_rm_write.c
 
 # Two rebuilds of the same victim source, each with its own executable hash:
 # radio_rm_fixed links the patched libid3tag (the CVE-2017-11550 fix);
 # radio_rm_rebuilt is still vulnerable, only compiled differently (-O2).
-$CC -I. -I"$ID3FIXED" -o radio_rm_fixed radio_rm.c libreprieve.a "$ID3FIXED"/.libs/libid3tag.a -lz
-$CC -O2 -I. -I"$ID3DIR" -o radio_rm_rebuilt radio_rm.c libreprieve.a "$ID3DIR"/.libs/libid3tag.a -lz
+$CC -I. -I"$ID3FIXED" -o radio_rm_fixed radio_rm.c libreprieve.a "$ID3FIXED"/.libs/libid3tag.a -lz -lintrospection
+$CC -O2 -I. -I"$ID3DIR" -o radio_rm_rebuilt radio_rm.c libreprieve.a "$ID3DIR"/.libs/libid3tag.a -lz -lintrospection
 
 # Test fixtures.
 python3 make_tags.py . >/dev/null

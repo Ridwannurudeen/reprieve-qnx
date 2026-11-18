@@ -131,6 +131,19 @@ int reprieve_register(reprieve_slot_t *slots, unsigned nslots) {
     return 0;
 }
 
+int reprieve_unregister(void) {
+    int coid = name_open(REPRIEVE_SUP_NAME, 0);
+    if (coid == -1) {
+        return -1;
+    }
+    uint16_t type = REPRIEVE_MSG_UNREGISTER;
+    long r = MsgSend(coid, &type, sizeof(type), NULL, 0);
+    int saved = errno;
+    name_close(coid);
+    errno = saved;
+    return r == -1 ? -1 : 0;
+}
+
 reprieve_slot_t *reprieve_claim(reprieve_slot_t *slots, unsigned index) {
     slots[index].tid = (uint32_t)pthread_self();
     return &slots[index];

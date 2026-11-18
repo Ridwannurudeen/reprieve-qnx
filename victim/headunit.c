@@ -50,6 +50,7 @@ static void draw(int tty, const radio_status_t *st, int up, int down_err, unsign
         } else {
             printf("  refused at door : 0\n");
         }
+        printf("  survived (rewound): %u (by this service process)\n", (unsigned)st->rewound);
     } else {
         printf("  radio service   : DOWN (%s), reconnecting\n", strerror(down_err));
     }
@@ -116,8 +117,8 @@ int main(int argc, char **argv) {
         }
         nanosleep(&poll, NULL);
     }
-    printf("HEADUNIT restarts=%u reconnects=%u up=%d pid=%d clients=%u parsed=%u refused=%u title=\"%s\"\n",
+    printf("HEADUNIT restarts=%u reconnects=%u up=%d pid=%d clients=%u parsed=%u refused=%u rewound=%u title=\"%s\"\n",
            restarts, reconnects, up, (int)st.pid, (unsigned)st.clients, (unsigned)st.parsed, (unsigned)st.refused,
-           st.title);
+           (unsigned)st.rewound, st.title);
     return 0;
 }

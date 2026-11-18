@@ -16,6 +16,10 @@
  *      (_PROC_COREDUMP_CONT_TERM);
  *   4. arms the door: appends the request's digest, bound to the hash of the
  *      executable that died, to the refusal table services check before parsing.
+ * A service that rewinds a fault in place (reprieve_rewind_enable) reports it by
+ * message instead (REPRIEVE_MSG_REWOUND): no dumper event fires for a handled
+ * fault, the service is alive, and the case is recorded and armed the same way
+ * before the reply lets the service answer its sender.
  * Services subscribe to the refusal table by message (REPRIEVE_MSG_DOOR); the
  * supervisor hashes the subscriber's executable then, never during a hold.
  * It also runs reprieve-cases, the /dev/reprieve resource manager, as a separate
@@ -82,8 +86,11 @@ static struct service {
 
 /* Everything case-N.meta says about one case. */
 struct case_record {
-    const char *origin; /* local or import */
+    const char *origin;  /* local or import */
     const char *status;
+    const char *outcome; /* local: crashed or rewound */
+    unsigned rewinds;    /* rewound: by this process so far */
+    unsigned budget_left;
     bool armed;
     const char *arming; /* why it is or is not armed */
     char service[PATH_MAX];
@@ -278,23 +285,17 @@ static unsigned faulting_thread(pid64_t dead, int fd, int *signo) {
     return fault ? fault : (current ? current : 1);
 }
 
-/* Log the fault site and keep its object (final path component) and
+/* Log the fault site at rip and keep its object (final path component) and
  * load-base-relative offset for the case record. */
-static void log_fault_site(pid64_t dead, unsigned ftid, int fd, struct case_record *rec) {
+static void resolve_fault_site(pid64_t pid, uint64_t rip, int fd, struct case_record *rec) {
     snprintf(rec->fault_object, sizeof(rec->fault_object), "unknown");
     snprintf(rec->fault_offset, sizeof(rec->fault_offset), "unknown");
-    debug_greg_t regs;
-    if (introspection_get_generalpurpose_regs(dead, ftid, &regs) < 0) {
-        dprintf(fd, "  fault rip: registers unreadable\n");
-        return;
-    }
-    uint64_t rip = regs.x86_64.rip;
     union {
         procfs_debuginfo info;
         char raw[sizeof(procfs_debuginfo) + 512];
     } u;
     memset(&u, 0, sizeof(u));
-    if (introspection_get_mapped_object_path(dead, (uintptr_t)rip, &u.info, sizeof(u)) < 0) {
+    if (introspection_get_mapped_object_path(pid, (uintptr_t)rip, &u.info, sizeof(u)) < 0) {
         dprintf(fd, "  fault rip %#llx: object unknown\n", (unsigned long long)rip);
         return;
     }
@@ -304,6 +305,18 @@ static void log_fault_site(pid64_t dead, unsigned ftid, int fd, struct case_reco
     const char *base = strrchr(u.info.path, '/');
     snprintf(rec->fault_object, sizeof(rec->fault_object), "%s", base != NULL ? base + 1 : u.info.path);
     snprintf(rec->fault_offset, sizeof(rec->fault_offset), "%#llx", (unsigned long long)u.info.vaddr);
+}
+
+/* The fault site of a held process, from its faulting thread's registers. */
+static void log_fault_site(pid64_t dead, unsigned ftid, int fd, struct case_record *rec) {
+    debug_greg_t regs;
+    if (introspection_get_generalpurpose_regs(dead, ftid, &regs) < 0) {
+        snprintf(rec->fault_object, sizeof(rec->fault_object), "unknown");
+        snprintf(rec->fault_offset, sizeof(rec->fault_offset), "unknown");
+        dprintf(fd, "  fault rip: registers unreadable\n");
+        return;
+    }
+    resolve_fault_site(dead, regs.x86_64.rip, fd, rec);
 }
 
 static int save_case(int c, long n) {
@@ -382,6 +395,10 @@ static int write_meta(int c, const struct case_record *r) {
     size_t n = meta_add(text, 0, "reprieve-meta: 1\ncase: %d\norigin: %s\nstatus: %s\narmed: %s\narming: %s\n",
                         c, r->origin, r->status, r->armed ? "yes" : "no", r->arming);
     if (strcmp(r->origin, "local") == 0) {
+        n = meta_add(text, n, "outcome: %s\n", r->outcome);
+        if (strcmp(r->outcome, "rewound") == 0) {
+            n = meta_add(text, n, "rewinds: %u\nbudget-left: %u\n", r->rewinds, r->budget_left);
+        }
         n = meta_add(text, n, "service: %s\npid: %d\nsignal: %d\nfault-object: %s\nfault-offset: %s\nroute: %s\nio: %s\n",
                      r->service, r->pid, r->signo, r->fault_object, r->fault_offset, r->route, r->io);
         if (r->sender_known) {
@@ -738,6 +755,63 @@ static void release_cases(pid64_t dead) {
     spawn_cases();
 }
 
+/* Save the request recovered by route (n bytes in req; route NULL when none
+ * was), decide whether the case arms the door, write the case record and arm
+ * it. Shared by the crash path and the rewind path; the caller has filled in
+ * everything about the process and the fault. */
+static void record_case(int c, struct case_record *rec, const char *route, long n, int fd) {
+    rec->route = route != NULL ? route : "none";
+    struct service *s = find_service(rec->pid, false);
+    if (s != NULL && s->hashed) {
+        rec->hashed = true;
+        memcpy(rec->binary, s->binary, 32);
+    }
+    bool saved = false;
+    if (route != NULL) {
+        rec->bytes = n;
+        sha256(req, (size_t)n, rec->request);
+        if (save_case(c, n) == -1) {
+            dprintf(fd, "  case persistence failed: %s\n", strerror(errno));
+        } else {
+            saved = true;
+            dprintf(fd, "  RECOVERED via %s: %ld bytes -> %s/case-%d.bin\n", route, n, spool_dir, c);
+        }
+    } else {
+        rec->truncated = false;
+        dprintf(fd, "  LOST: request not recovered\n");
+    }
+
+    /* Arm on what this machine saw: the exact bytes, bound to the hash of the
+     * executable that faulted. Nothing here re-proves the case (item 3). */
+    if (route == NULL) {
+        rec->arming = "the request was not recovered";
+    } else if (!saved) {
+        rec->arming = "the request could not be written to the spool";
+    } else if (rec->truncated) {
+        rec->arming = "the request filled the 8192-byte buffer and may be cut short";
+    } else if (!rec->hashed) {
+        rec->arming = "the executable's hash is unknown: it never subscribed to the door";
+    } else if (door->count == REPRIEVE_DOOR_MAX) {
+        rec->arming = "the refusal table is full";
+    } else {
+        rec->armed = true;
+        rec->arming = strcmp(rec->outcome, "rewound") == 0
+                          ? "this machine saw this exact request fault this executable, rewound in place; "
+                            "not re-proved (item 3)"
+                          : "this machine saw this exact request kill this executable; not re-proved (item 3)";
+    }
+    if (write_meta(c, rec) == -1) {
+        dprintf(fd, "  case record not written: %s; not armed\n", strerror(errno));
+    } else {
+        if (rec->armed) {
+            door_arm(c, n, rec->binary, rec->request);
+        }
+        dprintf(fd, "  record case-%d.meta: %s, armed %s: %s\n", c, rec->status, rec->armed ? "yes" : "no",
+                rec->arming);
+    }
+    fsync(fd);
+}
+
 /* Recover the in-flight request of a faulted process, write its case and case
  * record, and arm the door when the case qualifies; then always let termination
  * continue so the held process is never stranded. */
@@ -746,6 +820,7 @@ static void handle_case(int c, pid64_t dead) {
     memset(&rec, 0, sizeof(rec));
     rec.origin = "local";
     rec.status = "LOCAL, UNPROVEN";
+    rec.outcome = "crashed";
     rec.pid = (pid_t)(dead & 0xffffffff);
     introspection_get_process_name(dead, rec.service, sizeof(rec.service));
     int fd = log_fd;
@@ -812,54 +887,9 @@ static void handle_case(int c, pid64_t dead) {
             route = "ledger";
         }
     }
-    rec.route = route != NULL ? route : "none";
     rec.io = route != NULL && strcmp(route, "client") == 0 ? client_io : "unknown";
+    record_case(c, &rec, route, n, fd);
     struct service *s = find_service(rec.pid, false);
-    if (s != NULL && s->hashed) {
-        rec.hashed = true;
-        memcpy(rec.binary, s->binary, 32);
-    }
-    bool saved = false;
-    if (route != NULL) {
-        rec.bytes = n;
-        sha256(req, (size_t)n, rec.request);
-        if (save_case(c, n) == -1) {
-            dprintf(fd, "  case persistence failed: %s\n", strerror(errno));
-        } else {
-            saved = true;
-            dprintf(fd, "  RECOVERED via %s: %ld bytes -> %s/case-%d.bin\n", route, n, spool_dir, c);
-        }
-    } else {
-        rec.truncated = false;
-        dprintf(fd, "  LOST: request not recovered\n");
-    }
-
-    /* Arm on what this machine saw: the exact bytes, bound to the hash of the
-     * executable that died. Nothing here re-proves the case (item 3). */
-    if (route == NULL) {
-        rec.arming = "the request was not recovered";
-    } else if (!saved) {
-        rec.arming = "the request could not be written to the spool";
-    } else if (rec.truncated) {
-        rec.arming = "the request filled the 8192-byte buffer and may be cut short";
-    } else if (!rec.hashed) {
-        rec.arming = "the executable's hash is unknown: it never subscribed to the door";
-    } else if (door->count == REPRIEVE_DOOR_MAX) {
-        rec.arming = "the refusal table is full";
-    } else {
-        rec.armed = true;
-        rec.arming = "this machine saw this exact request kill this executable; not re-proved (item 3)";
-    }
-    if (write_meta(c, &rec) == -1) {
-        dprintf(fd, "  case record not written: %s; not armed\n", strerror(errno));
-    } else {
-        if (rec.armed) {
-            door_arm(c, n, rec.binary, rec.request);
-        }
-        dprintf(fd, "  record case-%d.meta: %s, armed %s: %s\n", c, rec.status, rec.armed ? "yes" : "no",
-                rec.arming);
-    }
-    fsync(fd);
     if (s != NULL) {
         memset(s, 0, sizeof(*s));
     }
@@ -867,6 +897,53 @@ static void handle_case(int c, pid64_t dead) {
         dprintf(fd, "  cont_term failed: %s\n", strerror(errno));
         fsync(fd);
     }
+}
+
+static const char *io_name(uint16_t type) {
+    if (type == _IO_WRITE || type == _IO_WRITE64) {
+        return "write";
+    }
+    return type == _IO_DEVCTL ? "devctl" : "raw";
+}
+
+/* A service rewound a fault in place (reprieve_rewind_enable). It is alive and
+ * send-blocked on this message, so the fault site comes from the instruction
+ * pointer it saved at the fault, resolved in its live address space, and the
+ * request (its ledger slot, which the rewind left alone) follows the header.
+ * The case is recorded and armed exactly as for a crash, before the reply that
+ * lets the service answer its sender; the service is neither released nor
+ * forgotten. Returns EOK, or an errno for the service. */
+static int rewound_case(rcvid_t rcvid, const struct _msg_info *info, const reprieve_rewound_msg_t *m, int c) {
+    if (find_service(info->pid, false) == NULL) {
+        return EPERM;
+    }
+    if (m->len > sizeof(req) || info->srcmsglen != (long)(sizeof(*m) + m->len)) {
+        return EINVAL;
+    }
+    if (m->len > 0 && MsgRead(rcvid, req, m->len, sizeof(*m)) != (long)m->len) {
+        return EINVAL;
+    }
+    struct case_record rec;
+    memset(&rec, 0, sizeof(rec));
+    rec.origin = "local";
+    rec.status = "LOCAL, UNPROVEN";
+    rec.outcome = "rewound";
+    rec.rewinds = m->rewinds;
+    rec.budget_left = m->budget_left;
+    rec.pid = info->pid;
+    rec.signo = m->signo;
+    introspection_get_process_name(info->pid, rec.service, sizeof(rec.service));
+    int fd = log_fd;
+    dprintf(fd, "case %d: pid %d (%s) fault rewound in place; rewinds %u, budget left %u\n", c, info->pid,
+            rec.service, m->rewinds, m->budget_left);
+    resolve_fault_site(info->pid, m->fault_ip, fd, &rec);
+    rec.io = io_name(m->io);
+    /* the sender from the service's own receive record; gone if it hit and ran */
+    rec.sender_pid = m->sender_pid;
+    rec.sender_known = m->sender_pid > 0 && introspection_get_proc_info(m->sender_pid, &rec.sender) == 0;
+    rec.truncated = m->len == sizeof(req);
+    record_case(c, &rec, m->len > 0 ? "rewind" : NULL, (long)m->len, fd);
+    return EOK;
 }
 
 /* Resume case numbering past any cases already in the spool, so a restarted
@@ -948,6 +1025,7 @@ int main(int argc, char **argv) {
             uint16_t type;
             reprieve_register_msg_t reg;
             reprieve_import_msg_t imp;
+            reprieve_rewound_msg_t rew;
             char raw[64];
         } msg;
         struct _msg_info info;
@@ -987,6 +1065,26 @@ int main(int argc, char **argv) {
             s->addr = msg.reg.addr;
             s->stride = msg.reg.stride;
             s->nslots = msg.reg.nslots;
+            MsgReply(rcvid, EOK, NULL, 0);
+        } else if (msg.type == REPRIEVE_MSG_REWOUND) {
+            if (info.msglen < (long)sizeof(msg.rew)) {
+                MsgError(rcvid, EINVAL);
+                continue;
+            }
+            int err = rewound_case(rcvid, &info, &msg.rew, c);
+            if (err != EOK) {
+                dprintf(log_fd, "  rewind report from pid %d rejected: %s\n", info.pid, strerror(err));
+                MsgError(rcvid, err);
+                continue;
+            }
+            int32_t num = c++;
+            MsgReply(rcvid, EOK, &num, sizeof(num));
+        } else if (msg.type == REPRIEVE_MSG_UNREGISTER) {
+            /* a clean exit: free the entry, which otherwise only a crash does */
+            struct service *s = find_service(info.pid, false);
+            if (s != NULL) {
+                memset(s, 0, sizeof(*s));
+            }
             MsgReply(rcvid, EOK, NULL, 0);
         } else if (msg.type == REPRIEVE_MSG_DOOR) {
             int err = serve_door(rcvid, info.pid);
