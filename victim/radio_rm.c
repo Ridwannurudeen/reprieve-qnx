@@ -5,8 +5,8 @@
  * does the same through devctl().
  * With "ledger" as argv[1], the payload is fetched straight into a
  * Reprieve ledger slot registered with the supervisor by message (libreprieve).
- * RADIO_DCMD_STATUS reports the pid, open connections, tags parsed and the last
- * title/artist, for the head unit.
+ * RADIO_DCMD_STATUS reports the pid, open connections, tags parsed, door refusals
+ * and the last title/artist, for the head unit.
  * Single-threaded dispatch loop.
  */
 #include <errno.h>
@@ -81,7 +81,10 @@ static int radio_write(resmgr_context_t *ctp, io_write_t *msg, RESMGR_OCB_T *ocb
     if (use_ledger) {
         ledger.len = (uint32_t)got;
     }
-    if (reprieve_door_check(buf, (size_t)got) != -1) {
+    long refusing = reprieve_door_check(buf, (size_t)got);
+    if (refusing != -1) {
+        report.refused++;
+        report.refused_case = (int32_t)refusing;
         return EBADMSG;
     }
     struct id3_tag *tag = id3_tag_parse(buf, (id3_length_t)got);
@@ -120,7 +123,10 @@ static int radio_devctl(resmgr_context_t *ctp, io_devctl_t *msg, RESMGR_OCB_T *o
     if (use_ledger) {
         ledger.len = (uint32_t)got;
     }
-    if (reprieve_door_check(buf, (size_t)got) != -1) {
+    long refusing = reprieve_door_check(buf, (size_t)got);
+    if (refusing != -1) {
+        report.refused++;
+        report.refused_case = (int32_t)refusing;
         return EBADMSG;
     }
     struct id3_tag *tag = id3_tag_parse(buf, (id3_length_t)got);
@@ -135,6 +141,7 @@ static int radio_devctl(resmgr_context_t *ctp, io_devctl_t *msg, RESMGR_OCB_T *o
 int main(int argc, char **argv) {
     use_ledger = argc > 1 && strcmp(argv[1], "ledger") == 0;
     report.pid = getpid();
+    report.refused_case = -1;
     dispatch_t *dpp = dispatch_create();
     if (dpp == NULL) {
         perror("dispatch_create");

@@ -10,6 +10,8 @@ typedef struct {
     int32_t pid;          /* the service process */
     uint32_t clients;     /* open connections to /dev/radio, the caller's included */
     uint32_t parsed;      /* tags parsed by this process */
+    uint32_t refused;     /* requests refused at the door by this process */
+    int32_t refused_case; /* case that refused the last one, -1 if none yet */
     uint32_t pad;
     char title[64];       /* TIT2 of the last parsed tag, empty if it had none */
     char artist[64];      /* TPE1 of the last parsed tag, empty if it had none */

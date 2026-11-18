@@ -6,13 +6,16 @@
 #   head unit --devctl(RADIO_DCMD_STATUS)--> /dev/radio          reprieved holds the dumper slot
 #
 # The tower plays GOOD_BEFORE good tags, then the poison tag, then good tags up to
-# GOOD_TOTAL. The poison kills radio_rm; reprieved writes the case; a plain
-# relaunch loop restarts the service; the head unit and the tuner reconnect.
+# GOOD_TOTAL. The poison kills radio_rm; reprieved writes the case and arms the
+# door; a plain relaunch loop restarts the service; the head unit and the tuner
+# reconnect. After REBROADCAST_AT good tags the tower sends the same poison again:
+# the restarted service refuses it at the door and stays up.
 cd "$(dirname "$0")"
 SPOOL=$PWD/stack-spool
 TUNER_UID=1009
 TUNER_TYPE=radio_tuner_t
 GOOD_BEFORE=4
+REBROADCAST_AT=7
 GOOD_TOTAL=10
 
 # Leftovers from an earlier run, then the stock dumper, which holds the slot.
@@ -55,7 +58,12 @@ while ! grep -q "/dev/radio open" tuner.log 2>/dev/null && [ $k -lt 100 ]; do sl
 echo "== the untrusted tuner"
 pidin -p tuner -F "%a %n %_ %U %V"
 
-./tower -n $GOOD_TOTAL -x poison.id3 -a $GOOD_BEFORE > tower.log 2>&1
+./tower -n $GOOD_TOTAL -x poison.id3 -a $GOOD_BEFORE > tower.log 2>&1 &
+TW=$!
+k=0
+while ! grep -q "^tower: good tag $REBROADCAST_AT:" tower.log 2>/dev/null && [ $k -lt 200 ]; do sleep 0.05; k=$((k+1)); done
+kill -USR1 $TW
+wait $TW
 sent=$(sed -n 's/^TOWER good=\([0-9]*\) poison=\([0-9]*\)$/\1 \2/p' tower.log)
 total=$(echo $sent | awk '{print $1 + $2}')
 k=0
