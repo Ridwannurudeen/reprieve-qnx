@@ -16,6 +16,9 @@ build/out/
 /victim/radio_send
 /victim/radio_hitrun
 /victim/radio_mt
+/victim/tower
+/victim/tuner
+/victim/headunit
 
 # Third-party sources fetched at build time (libid3tag is pulled from the
 # Debian pool by the build scripts; its tarball/checksum are recorded, not vendored)
