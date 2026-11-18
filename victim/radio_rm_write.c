@@ -1,0 +1,70 @@
+/*
+ * Demonstration client for the resource-manager victim: writes a tag file to
+ * /dev/radio with plain POSIX open()/write(). libc turns the write into an
+ * _IO_WRITE message. With a delay >= 0 a second thread does the write and the
+ * process _exits that many microseconds later (hit and run); a negative delay
+ * waits for the result. With "devctl" as argv[3], the tag goes through
+ * devctl(RADIO_DCMD_PARSE_TAG) instead.
+ * Usage: radio_rm_write <tagfile> <delay_us> [devctl]
+ */
+#include <devctl.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include "radio.h"
+
+static unsigned char buf[8192];
+static size_t n;
+static int fd;
+static int use_devctl;
+
+static void *writer(void *arg) {
+    (void)arg;
+    if (use_devctl) {
+        int r = devctl(fd, RADIO_DCMD_PARSE_TAG, buf, n, NULL);
+        printf("radio_rm_write: devctl %s\n", r == EOK ? "ok" : strerror(r));
+        return NULL;
+    }
+    ssize_t w = write(fd, buf, n);
+    if (w == -1) {
+        printf("radio_rm_write: write failed: %s\n", strerror(errno));
+    } else {
+        printf("radio_rm_write: wrote %zd bytes\n", w);
+    }
+    return NULL;
+}
+
+int main(int argc, char **argv) {
+    if (argc < 3) {
+        fprintf(stderr, "usage: radio_rm_write <tagfile> <delay_us>\n");
+        return 2;
+    }
+    FILE *f = fopen(argv[1], "rb");
+    if (f == NULL) {
+        perror(argv[1]);
+        return 1;
+    }
+    n = fread(buf, 1, sizeof(buf), f);
+    fclose(f);
+    long delay_us = atol(argv[2]);
+    use_devctl = argc > 3 && strcmp(argv[3], "devctl") == 0;
+    fd = open("/dev/radio", O_WRONLY);
+    if (fd == -1) {
+        perror("/dev/radio");
+        return 1;
+    }
+    pthread_t t;
+    pthread_create(&t, NULL, writer, NULL);
+    if (delay_us < 0) {
+        pthread_join(t, NULL);
+        return 0;
+    }
+    if (delay_us > 0) {
+        usleep((useconds_t)delay_us);
+    }
+    _exit(0);
+}

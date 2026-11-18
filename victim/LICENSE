@@ -1,0 +1,24 @@
+The demonstration victim stack in this directory (the radio-metadata resource
+manager and its client) statically links libid3tag 0.15.1b, which is licensed
+under the GNU General Public License, version 2 or (at your option) any later
+version. Because of that link, the code in this directory is distributed under:
+
+    SPDX-License-Identifier: GPL-2.0-or-later
+
+    Copyright (c) 2026 Ridwan Nurudeen
+
+    This program is free software; you can redistribute it and/or modify it
+    under the terms of the GNU General Public License as published by the Free
+    Software Foundation; either version 2 of the License, or (at your option)
+    any later version.
+
+    This program is distributed in the hope that it will be useful, but
+    WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY
+    or FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+    more details.
+
+The full license text belongs in a COPYING file alongside this notice before
+the repository is published; see https://www.gnu.org/licenses/old-licenses/gpl-2.0.txt
+
+The rest of the project (libreprieve and reprieved, outside this directory) is
+under the MIT License; see ../LICENSE.
