@@ -64,6 +64,29 @@ hit-and-run clients (small and 6 KB payloads, via `write()` and `devctl()`), and
 report counts: independent crash count (each victim's exit status), dumper cases,
 recovery route, lost, and byte-identical recoveries.
 
+## Run the demonstration stack
+
+```sh
+bash build/stack_demo.sh
+```
+
+This runs `build/build_stack.sh` (which reuses `build/build.sh` and adds `tower`,
+`tuner` and `headunit` from `victim/`), then runs `build/stack_guest.sh` on the
+guest. It starts `reprieved` after stopping the stock dumper, `/dev/radio` in
+ledger mode under a plain relaunch loop (a stand-in for any supervisor that
+restarts a dead service, not part of Reprieve), the head unit, the tuner as an
+untrusted sender (uid 1009, and type `radio_tuner_t` on a secpol image) and the
+tower, which multicasts good ID3 tags, then `poison.id3`, then good tags again.
+It prints the case `reprieved` wrote, a `cmp` of each case file against
+`poison.id3`, the tuner's reconnects, every head-unit screen, and the counts.
+
+- `tower [-g group] [-p port] [-I if_addr] [-i interval_ms] [-n good_tags] [-x poison_file [-a after]]`:
+  default group `239.255.10.1:5010` on `127.0.0.1`; SIGUSR1 sends the poison
+  file on command.
+- `tuner [-g group] [-p port] [-I if_addr]`: writes each tag to `/dev/radio`;
+  prints its counts on SIGINT or SIGTERM.
+- `headunit [poll_ms]`: the status screen, from `devctl(RADIO_DCMD_STATUS)`.
+
 ## Running the daemon directly
 
 ```sh
