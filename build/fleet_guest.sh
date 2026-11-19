@@ -20,8 +20,18 @@
 #   hash                      SHA-256 of the binaries the vehicles must share
 #   snapshot                  the tuner's tallies and the head unit's last screen
 #   keys <name>               a herd key (made once); prints its public key
-#   herd <name> <seg_ip> <peer>@<ip>   reprieve-herd serve on seg_ip, and share to peer
-#   forge <peer>@<ip>         wire attacks and signed bad cases against peer's herd
+#   herd <name> <seg_ip> <peer>@<ip> [keyname]   reprieve-herd serve on seg_ip and
+#                             share to peer (keyname defaults to <name>)
+#   send <name> <keyname> <peer>@<ip> <file>  one transfer; prints the answer
+#   roster                    this vehicle's pinned keys, with status
+#   reasons <n>               the last n import/refusal reasons in the serve log
+#   reasoncount               how many transfers this vehicle's serve has logged
+#   forge <peer>@<ip>         every wire attack, one at a time; prints what each
+#                             sender saw (always the same answer)
+#   slow <peer>@<ip> <secs> <tag>   hold a channel open, saying nothing
+#   proxy <relay|tamper> <listen> <target> <prefix>   an on-path attacker
+#   impostor <listen> <greet-as> <keyname>   answer a sender's handshake as another vehicle
+#   capture <prefix>          what the proxy carried: bytes, and case plaintext found
 #   case <n> <key>            one field of /dev/reprieve/cases/<n>
 #   counts <label>            stop everything and print this vehicle's counts
 cd "$(dirname "$0")"
@@ -81,11 +91,11 @@ start_reprieved() {
 
 case "$STEP" in
 reset)
-  for p in tower reprieve-herd herd_forge; do slay -f $p 2>/dev/null; done
+  for p in tower reprieve-herd herd_forge herd_proxy; do slay -f $p 2>/dev/null; done
   stop_stack
   slay -f reprieved 2>/dev/null
   k=0; while [ -e /dev/reprieve/import ] && [ $k -lt 100 ]; do sleep 0.05; k=$((k+1)); done
-  rm -rf "$SPOOL" stop forged export.case *.log *.out
+  rm -rf "$SPOOL" stop forged export.case *.log *.out cap.* tcap.*
   rm -f /data/var/dumper/*
   # A vehicle without Reprieve keeps the stock dumper, as the image ships it.
   pidin -p dumper -f a | grep -q '[0-9]' || dumper -U 30:30 -d /data/var/dumper -M 1000 -D cores
@@ -131,15 +141,35 @@ keys)
   ./reprieve-herd pubkey "$HERD/$1.key"
   ;;
 herd)
-  ./reprieve-herd serve -n "$1" -r "$HERD/roster" -l "$2" > herd-serve.log 2>&1 < /dev/null &
-  ./reprieve-herd share -n "$1" -k "$HERD/$1.key" "$3" > herd-share.log 2>&1 < /dev/null &
+  key=$1
+  [ -n "$4" ] && key=$4
+  slay -f reprieve-herd 2>/dev/null
+  k=0; while pidin -p reprieve-herd -f a | grep -q '[0-9]' && [ $k -lt 100 ]; do sleep 0.05; k=$((k+1)); done
+  # keep the log of the process being replaced: the reasons in it are still
+  # this vehicle's record of what it refused
+  [ -f herd-serve.log ] && mv herd-serve.log herd-serves.prev.log
+  ./reprieve-herd serve -n "$1" -k "$HERD/$key.key" -r "$HERD/roster" -l "$2" > herd-serve.log 2>&1 < /dev/null &
+  ./reprieve-herd share -n "$1" -k "$HERD/$key.key" -r "$HERD/roster" "$3" > herd-share.log 2>&1 < /dev/null &
   waitfor 1 herd-serve.log "listening" || { echo "herd serve did not start"; cat herd-serve.log; exit 1; }
   ;;
+send)
+  ./reprieve-herd send -n "$1" -k "$HERD/$2.key" -r "$HERD/roster" "$3" "$4" 2>&1 | tail -1
+  ;;
+roster)
+  ./reprieve-herd roster "$HERD/roster"
+  ;;
+reasons)
+  cat herd-serves.prev.log herd-serve.log 2>/dev/null | grep "herd: from " | sed 's/^herd: from [^ ]* as [^:]*: //' | tail -n "$1"
+  ;;
+reasoncount)
+  cat herd-serves.prev.log herd-serve.log 2>/dev/null | grep -c "herd: from " || true
+  ;;
 count)
-  grep -c -E "$2" "$1" 2>/dev/null
+  grep -c -E "$2" "$1" 2>/dev/null || true
   ;;
 hash)
-  openssl dgst -sha256 radio_rm reprieved reprieve-cases reprieve-herd | sed 's/^SHA2-256(\(.*\))= /\1 /'
+  openssl dgst -sha256 radio_rm reprieved reprieve-cases reprieve-herd herd_forge herd_proxy |
+    sed 's/^SHA2-256(\(.*\))= /\1 /'
   ;;
 snapshot)
   echo "  tuner: $(grep -c ': ok$' tuner.log) tags ok, $(grep -c REFUSED tuner.log) refused at the door, $(grep -c 'error' tuner.log) lost to a dead service, $(grep -c reopened tuner.log) reconnects"
@@ -152,47 +182,71 @@ forge)
   fails=0
   check() { # $1 label, $2 expected, $3 got
     if [ "$2" = "$3" ]; then r=PASS; else r=FAIL; fails=$((fails+1)); fi
-    printf '%-46s | expected %s | got %s | %s\n' "$1" "$2" "$3" "$r"
+    printf '%-52s | wire %s | %s\n' "$1" "$3" "$r"
   }
   me=$(hostname)
-  send() { ./reprieve-herd send -n "$1" -k "$HERD/$2.key" "$PEER" "$3" 2>&1 | tail -1; }
-  forge() { ./herd_forge "$1" "$me" "$HERD/$me.key" "$PEER" export.case $2 2>&1 | tail -1; }
   PEER=$1
   peer_name=${PEER%@*}
-  echo "-- the wire: rejected before anything is imported"
-  check "a key in no roster" "REJECTED unknown signer" "$(send intruder intruder export.case)"
-  check "$me's name, another key" "REJECTED bad signature" "$(send $me intruder export.case)"
-  check "signed as the receiver itself" "REJECTED signed as this vehicle" "$(send $peer_name intruder export.case)"
-  check "one byte changed after signing" "REJECTED bad signature" "$(forge flip)"
-  check "a captured transfer replayed" "REJECTED bad signature" "$(forge replay)"
-  check "a transfer signed for vehicle-c, relayed" "REJECTED bad signature" "$(forge relay vehicle-c)"
-  check "65537 bytes declared" "REJECTED size 65537 outside 1 to 65536" "$(forge oversize)"
-  got=$(forge truncate); check "half the case, then the connection closes" "REJECTED truncated" "${got%%:*}"
-  echo "-- signed by $me, so delivered to /dev/reprieve/import, which rejects it"
-  check "the peer's own case sent back" "REJECTED File exists" "$(send $me $me export.case)"
+  send() { ./reprieve-herd send -n "$1" -k "$HERD/$2.key" -r "$HERD/roster" "$PEER" "$3" 2>&1 | tail -1; }
+  forge() { ./herd_forge "$1" "$me" "$HERD/$me.key" "$HERD/roster" "$PEER" "$2" $3 2>&1 | tail -1; }
+  echo "-- every answer on the wire is the same line, whatever happened"
+  check "a name in no roster" RECEIVED "$(send vehicle-z intruder export.case)"
+  check "$me's name, another key" RECEIVED "$(send $me intruder export.case)"
+  check "signed as the receiver itself" RECEIVED "$(send $peer_name intruder export.case)"
+  check "one ciphertext byte changed" RECEIVED "$(forge flip export.case)"
+  check "a captured transfer replayed" RECEIVED "$(forge replay export.case)"
+  check "a transfer sealed for vehicle-c, relayed" RECEIVED "$(forge relay export.case vehicle-c)"
+  check "65537 bytes declared" RECEIVED "$(forge oversize export.case)"
+  check "half the body, then the connection closes" RECEIVED "$(forge truncate export.case)"
+  echo "-- signed by $me, so each one reaches /dev/reprieve/import"
+  check "the peer's own case sent back" RECEIVED "$(send $me $me export.case)"
+  check "a forged good tag, well formed" RECEIVED "$(send $me $me forged/accept-unarmed-forged-good-tag.case)"
   for f in forged/reject-*.case; do
     name=$(basename $f .case)
     case $name in
-      reject-EINVAL-*) want="REJECTED Invalid argument" ;;
-      reject-EBADMSG-*) want="REJECTED Bad message" ;;
-      reject-ENOENT-*) want="REJECTED No such file or directory" ;;
-      # over 64 KiB: the sender will not send it (a receiver refuses the size
-      # unread, as "65537 bytes declared" shows)
-      reject-EFBIG-*) want="NOT SENT $f is over 65536 bytes" ;;
-      # no final end line: the receiver refuses it before the import sees it
-      reject-ATCLOSE-*) want="REJECTED no end line" ;;
+      # over 64 KiB: the sender will not send it at all
+      reject-EFBIG-*) check "$name" "NOT SENT $f is over 65536 bytes" "$(send $me $me $f)" ;;
+      *) check "$name" RECEIVED "$(send $me $me $f)" ;;
     esac
-    check "$name" "$want" "$(send $me $me $f)"
   done
-  echo "-- signed by $me and well formed: stored, but never armed"
-  check "accept-unarmed-forged-good-tag" STORED "$(send $me $me forged/accept-unarmed-forged-good-tag.case)"
   echo "forge: $fails failed"
+  ;;
+slow)
+  ./herd_forge slow "$(hostname)" "$HERD/$(hostname).key" "$HERD/roster" "$1" export.case "$2" > "slow-$3.log" 2>&1 < /dev/null &
+  ;;
+proxy)
+  rm -f "proxy-$1.log"
+  ./herd_proxy "$1" "$2" "$3" "$4" > "proxy-$1.log" 2>&1 < /dev/null &
+  sleep 0.3
+  ;;
+slayforg)
+  slay -f herd_forge 2>/dev/null || true
+  ;;
+serveonly)
+  key=$1
+  [ -n "$3" ] && key=$3
+  slay -f reprieve-herd 2>/dev/null
+  k=0; while pidin -p reprieve-herd -f a | grep -q '[0-9]' && [ $k -lt 100 ]; do sleep 0.05; k=$((k+1)); done
+  # keep the log of the process being replaced: the reasons in it are still
+  # this vehicle's record of what it refused
+  [ -f herd-serve.log ] && mv herd-serve.log herd-serves.prev.log
+  ./reprieve-herd serve -n "$1" -k "$HERD/$key.key" -r "$HERD/roster" -l "$2" > herd-serve.log 2>&1 < /dev/null &
+  waitfor 1 herd-serve.log "listening" || { echo "herd serve did not start"; cat herd-serve.log; exit 1; }
+  ;;
+impostor)
+  ./herd_proxy impostor "$1" "$2" "$HERD/$3.key" > impostor.log 2>&1 < /dev/null &
+  sleep 0.2
+  ;;
+capture)
+  plain=$(grep -c -e REPRIEVE-CASE -e "request: " "$1.up" "$1.down" 2>/dev/null | awk -F: '{s+=$2} END {print s+0}')
+  echo "  proxy carried $(cat $1.up $1.down 2>/dev/null | wc -c | tr -d ' ') bytes; case plaintext found: $plain"
   ;;
 case)
   grep "^$2: " /dev/reprieve/cases/$1 | sed "s/^$2: //"
   ;;
 counts)
   slay -s SIGTERM -f reprieve-herd 2>/dev/null
+  k=0; while pidin -p reprieve-herd -f a | grep -q '[0-9]' && [ $k -lt 200 ]; do sleep 0.05; k=$((k+1)); done
   stop_stack
   waitfor 1 tuner.log "^TUNER received"
   waitfor 1 headunit.log "^HEADUNIT"
@@ -219,7 +273,7 @@ counts)
   grep "^TUNER received" tuner.log
   # the head unit's line without the fields that name a process or a moment
   grep "^HEADUNIT" headunit.log | sed 's/ pid=[0-9]*//; s/ parsed=[0-9]*//; s/ title=.*//'
-  grep "^HERD-" herd-serve.log herd-share.log 2>/dev/null | sed 's/^[^:]*://'
+  grep "^HERD-" herd-serves.prev.log herd-serve.log herd-share.log 2>/dev/null | sed 's/^[^:]*://'
   ;;
 *)
   echo "unknown step $STEP"; exit 2

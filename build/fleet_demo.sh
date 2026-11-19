@@ -17,8 +17,10 @@
 # the service and its clients stay up.
 #
 # Scene 3, the Herd: vehicle-b shares its case over the segment; vehicle-a, which
-# then starts Reprieve, imports it as IMPORTED, UNPROVEN, not armed. Forged and
-# tampered transfers are rejected across the wire. Then the poison comes once
+# then starts Reprieve, imports it as IMPORTED, UNPROVEN, not armed. Every wire
+# fault and both on-path attacks are tried against a channel that authenticates
+# both vehicles and encrypts the case. Then the keys are rotated and revoked in
+# the roster, with no restart on the receiving side. Then the poison comes once
 # more: the unarmed import refuses nothing, so vehicle-a's service dies once,
 # under its own reprieved this time, and refuses it from then on; its own case
 # goes back to vehicle-b, which already has it. An imported case arms only after
@@ -39,6 +41,10 @@ a() { ssh $SSHOPT -p 2224 root@127.0.0.1 "sh $GDIR/fleet_guest.sh $*"; }
 b() { ssh $SSHOPT -p 2225 root@127.0.0.1 "sh $GDIR/fleet_guest.sh $*"; }
 
 if [ "$1" != --no-build ]; then
+    # A binary that is still running cannot be overwritten on QNX, so stop
+    # whatever an earlier run left, with the script already on the guests.
+    a reset > /dev/null 2>&1 || true
+    b reset > /dev/null 2>&1 || true
     bash "$SRC/build/build_fleet.sh"
 fi
 
@@ -80,10 +86,14 @@ echo "== scene 3: the Herd"
 # Each vehicle makes its own key; only public keys leave it. The roster pins them.
 pub_a=$(a keys vehicle-a)
 pub_b=$(b keys vehicle-b)
+pub_m=$(b keys vehicle-m)
 a keys intruder > /dev/null
-printf 'vehicle-a %s\nvehicle-b %s\n' "$pub_a" "$pub_b" > "$REPRIEVE_WORK/roster"
-scp $SSHOPT -P 2224 "$REPRIEVE_WORK/roster" root@127.0.0.1:"$GDIR"/herd/roster > /dev/null
-scp $SSHOPT -P 2225 "$REPRIEVE_WORK/roster" root@127.0.0.1:"$GDIR"/herd/roster > /dev/null
+roster() {
+    printf "$1" > "$REPRIEVE_WORK/roster"
+    scp $SSHOPT -P 2224 "$REPRIEVE_WORK/roster" root@127.0.0.1:"$GDIR"/herd/roster > /dev/null
+    scp $SSHOPT -P 2225 "$REPRIEVE_WORK/roster" root@127.0.0.1:"$GDIR"/herd/roster > /dev/null
+}
+roster "vehicle-a $pub_a\nvehicle-b $pub_b\nvehicle-m $pub_m\n"
 echo "roster: vehicle-a and vehicle-b pinned on both; the intruder key is in no roster"
 
 b herd vehicle-b $B_IP vehicle-a@$A_IP
@@ -91,8 +101,8 @@ b waitfor herd-share.log "'case 0 -> vehicle-a: no answer'" 1
 echo "vehicle-b: case 0 waits for vehicle-a, which is not listening yet"
 a join $A_IP
 a herd vehicle-a $A_IP vehicle-b@$B_IP
-b waitfor herd-share.log "'case 0 -> vehicle-a: STORED'" 1
-echo "vehicle-b: case 0 -> vehicle-a: STORED"
+b waitfor herd-share.log "'case 0 -> vehicle-a: RECEIVED'" 1
+echo "vehicle-b: case 0 -> vehicle-a: RECEIVED"
 echo "vehicle-a's case 0: origin $(a case 0 origin), status $(a case 0 status), armed $(a case 0 armed)"
 
 echo "-- forged and tampered cases, vehicle-a -> vehicle-b"
@@ -108,8 +118,90 @@ okb=$(b count tuner.log "': ok$'")
 a tower $A_IP
 a waitfor tuner.log "': ok$'" $BURST
 b waitfor tuner.log "': ok$'" $((okb + BURST))
+before=$(b reasoncount)
 a forge vehicle-b@$B_IP
+after=$(b reasoncount)
+
+# What vehicle-b logged for each of those transfers, in the order they arrived.
+# Each line is the refusal or import result that stayed on vehicle-b; the
+# sender saw the one answer above.
+expected="REJECTED unknown signer
+REJECTED bad signature
+REJECTED signed as this vehicle
+REJECTED the body does not decrypt
+REJECTED File exists
+REJECTED bad signature
+REJECTED bad signature
+REJECTED size 65537 outside 1 to 65536
+REJECTED the peer closed
+REJECTED File exists
+STORED"
+for f in "$REPRIEVE_WORK"/fleet-forged/reject-*.case; do
+    case "$(basename "$f" .case)" in
+    reject-EINVAL-*) expected="$expected
+REJECTED Invalid argument" ;;
+    reject-EBADMSG-*) expected="$expected
+REJECTED Bad message" ;;
+    reject-ENOENT-*) expected="$expected
+REJECTED No such file or directory" ;;
+    # over 64 KiB: the sender will not send it, so nothing reaches the receiver
+    reject-EFBIG-*) ;;
+    # no final end line: refused before the import sees it
+    reject-ATCLOSE-*) expected="$expected
+REJECTED no end line" ;;
+    esac
+done
+got=$(b reasons $((after - before)))
+if [ "$got" = "$expected" ]; then
+    echo "vehicle-b's log, one reason per transfer, in order: $(($(echo "$expected" | wc -l))) lines, PASS"
+else
+    echo "vehicle-b's log does not match the design:"
+    diff <(echo "$expected") <(echo "$got") || true
+    exit 1
+fi
 echo "vehicle-b's forged good tag: $(b case 1 origin), $(b case 1 status), armed $(b case 1 armed)"
+
+echo "-- revocation and rotation, with no restart on vehicle-a"
+pub_b2=$(b keys vehicle-b-next)
+roster "vehicle-a $pub_a\nvehicle-b $pub_b revoked\nvehicle-b $pub_b2 active\nvehicle-m $pub_m\n"
+echo "roster now: $(a roster | tr '\n' ';')"
+echo "vehicle-a, still running, sending to vehicle-b's revoked key: $(a send vehicle-a vehicle-a vehicle-b@$B_IP export.case)"
+b serveonly vehicle-b $B_IP vehicle-b-next
+echo "vehicle-b restarted under its new key; a transfer to it: $(a send vehicle-a vehicle-a vehicle-b@$B_IP export.case)"
+before=$(a reasoncount)
+echo "vehicle-b's old key, a valid signature over a valid channel: $(b send vehicle-b vehicle-b vehicle-a@$A_IP poison.id3)"
+echo "  vehicle-a logged: $(a reasons $(( $(a reasoncount) - before )))"
+
+echo "-- an on-path attacker"
+a proxy relay 10.77.0.1:5012 $B_IP:5011 cap
+echo "a transfer through a proxy that copies every byte: $(a send vehicle-a vehicle-a vehicle-b@10.77.0.1:5012 export.case)"
+a capture cap
+a proxy tamper 10.77.0.1:5012 $B_IP:5011 tcap
+before=$(b reasoncount)
+echo "a transfer through a proxy that changes one byte: $(a send vehicle-a vehicle-a vehicle-b@10.77.0.1:5012 export.case)"
+echo "  vehicle-b logged: $(b reasons $(( $(b reasoncount) - before )))"
+b impostor 10.77.0.2:5013 vehicle-b vehicle-m
+echo "a roster member greeting as vehicle-b: $(a send vehicle-a vehicle-a vehicle-b@10.77.0.2:5013 export.case)"
+echo "  $(b count impostor.log "'sent 0 byte'") of 1 impostor runs saw nothing after the hello"
+
+echo "-- a slow peer cannot hold the fleet"
+stalled=$(b count herd-serve.log "'the peer stalled'")
+a slow vehicle-b@$B_IP 10 s1
+a slow vehicle-b@$B_IP 10 s2
+a slow vehicle-b@$B_IP 10 s3
+sleep 0.5
+echo "a transfer while three connections are stalled: $(a send vehicle-a vehicle-a vehicle-b@$B_IP export.case)"
+echo "  stalled peers finished before it: $(a count slow-s1.log "'SLOW done'") $(a count slow-s2.log "'SLOW done'") $(a count slow-s3.log "'SLOW done'")"
+sleep 9
+echo "  after the deadline: $(a count slow-s1.log "'SLOW done'") $(a count slow-s2.log "'SLOW done'") $(a count slow-s3.log "'SLOW done'") done, vehicle-b dropped $(( $(b count herd-serve.log "'the peer stalled'") - stalled )) of 3 as stalled"
+cap=$(b count herd-serve.log "'rejected at the cap'")
+for i in 1 2 3 4 5 6 7 8; do a slow vehicle-b@$B_IP 30 c$i; done
+sleep 1
+echo "a ninth connection while eight are stalled: $(a send vehicle-a vehicle-a vehicle-b@$B_IP export.case)"
+echo "  vehicle-b refused at its cap: $(( $(b count herd-serve.log "'rejected at the cap'") - cap )) of 1"
+a slayforg
+sleep 0.5
+echo "after the stalled peers are gone: $(a send vehicle-a vehicle-a vehicle-b@$B_IP export.case)"
 
 echo "-- the poison again"
 refb=$(b count tuner.log REFUSED)
