@@ -240,3 +240,4 @@ if [ "$PHASE" = import ]; then
 fi
 
 echo "== $PHASE: $fails failed"
+[ "$fails" -eq 0 ]

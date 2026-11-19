@@ -281,3 +281,4 @@ kill $PROBE 2>/dev/null; wait $PROBE 2>/dev/null
 stop_sup
 
 echo "== rewind ${UC:-siglongjmp}: $fails failed"
+[ "$fails" -eq 0 ]
