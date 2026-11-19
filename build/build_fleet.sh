@@ -27,15 +27,17 @@ source /home/arsandbox/qnx800/qnxsdp-env.sh >/dev/null
 CC="qcc -Vgcc_ntox86_64 -Wall -O0 -g"
 cd "$REPRIEVE_WORK"
 
-# reprieve-herd: case sharing over the fleet segment; herd_forge: attacks on its
-# wire protocol for the trials. Both link the target's OpenSSL for Ed25519.
-cp "$SRC"/tools/herd_forge.c .
+# reprieve-herd: case sharing over the fleet segment; herd_forge and herd_proxy:
+# the wire attacks and the on-path attacker for the trials. All three link the
+# target's OpenSSL for X25519, Ed25519 and ChaCha20-Poly1305.
+cp "$SRC"/tools/herd_forge.c "$SRC"/tools/herd_proxy.c .
 $CC -I. -c herd.c -o herd.o
 $CC -I. -o reprieve-herd reprieve_herd.c herd.o -lsocket -lcrypto
 $CC -I. -o herd_forge herd_forge.c herd.o -lsocket -lcrypto
+$CC -I. -o herd_proxy herd_proxy.c herd.o -lsocket -lcrypto
 
-FILES="reprieved reprieve-cases reprieve-herd herd_forge radio_rm radio_rm_write tower tuner headunit poison.id3 good.id3"
-scp $SSHOPT -P 2224 reprieve-herd herd_forge "$SRC/build/fleet_guest.sh" "$GUEST":"$GDIR"/ >/dev/null
+FILES="reprieved reprieve-cases reprieve-herd herd_forge herd_proxy radio_rm radio_rm_write tower tuner headunit poison.id3 good.id3"
+scp $SSHOPT -P 2224 reprieve-herd herd_forge herd_proxy "$SRC/build/fleet_guest.sh" "$GUEST":"$GDIR"/ >/dev/null
 ssh $SSHOPT -p 2225 "$GUEST" "mkdir -p $GDIR"
 scp $SSHOPT -P 2225 $FILES "$SRC/build/fleet_guest.sh" "$GUEST":"$GDIR"/ >/dev/null
 echo "BUILT once; copied to vehicle-a (2224) and vehicle-b (2225) $GDIR: $FILES fleet_guest.sh"
