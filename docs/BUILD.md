@@ -113,9 +113,11 @@ tower, which multicasts good ID3 tags, then `poison.id3`, then good tags again.
 It prints the case `reprieved` wrote, a `cmp` of each case file against
 `poison.id3`, the tuner's reconnects, every head-unit screen, and the counts.
 
-- `tower [-g group] [-p port] [-I if_addr] [-i interval_ms] [-n good_tags] [-x poison_file [-a after]]`:
+- `tower [-g group] [-p port] [-I if_addr] [-i interval_ms] [-n good_tags] [-m burst] [-x poison_file [-a after]]`:
   default group `239.255.10.1:5010` on `127.0.0.1`; SIGUSR1 sends the poison
-  file on command.
+  file on command. With `-m burst` it sends that many good tags and then waits
+  for SIGUSR1, which sends the poison and the next burst, so the tag counts of a
+  trial are exact; without it the tower plays on its interval forever.
 - `tuner [-g group] [-p port] [-I if_addr]`: writes each tag to `/dev/radio`;
   prints its counts on SIGINT or SIGTERM.
 - `headunit [poll_ms]`: the status screen, from `devctl(RADIO_DCMD_STATUS)`.
@@ -133,6 +135,108 @@ supervisor writes `reprieved.log`, `case-<n>.bin` (the recovered request) and
 numbering past any cases already there and re-arms the door from the records. It
 starts `reprieve-cases` from its own directory; that process exits when the
 supervisor does.
+
+## Run the fleet demo: two vehicles, one tower
+
+The fleet is two QEMU guests on this host, each built with `mkqnximage` and each
+with two NICs: `vtnet0` for QEMU user networking (SSH forwarded from the host) and
+`vtnet1` for the fleet segment. The segment is a virtual Ethernet cable between
+the guests: a QEMU `dgram` netdev per guest, so a frame one sends is a frame the
+other receives, with no echo back to the sender. `vehicle-a` is
+`root@127.0.0.1:2224` at `10.77.0.1`, `vehicle-b` `root@127.0.0.1:2225` at
+`10.77.0.2`. Nothing on the segment is routed to the host or beyond it.
+
+```sh
+bash build/fleet_vm.sh create a     # once per vehicle, ~/vm-fleet-a, ~/vm-fleet-b
+bash build/fleet_vm.sh create b
+bash build/fleet_vm.sh boot a       # also sets the segment address
+bash build/fleet_vm.sh boot b
+bash build/fleet_demo.sh            # builds once, copies to both, runs both scenes
+bash build/fleet_vm.sh stop a
+bash build/fleet_vm.sh stop b
+```
+
+`build/build_fleet.sh` builds the whole stack once and copies the same bytes to
+both guests (`/tmp/fleet` by default): a vehicle imports a case only for an
+executable it has seen run, by SHA-256, so the two must run byte-identical
+binaries. The demo checks the hashes match before it starts.
+
+`build/fleet_demo.sh` runs two scenes and prints counts per vehicle:
+
+- **Scene 2, two vehicles, one broadcast.** `vehicle-a` runs `/dev/radio` under a
+  plain relaunch loop with no Reprieve (the stock dumper holds the dumper slot);
+  `vehicle-b` runs the same service under `reprieved`, in ledger mode. The tower
+  on `vehicle-a`'s segment address multicasts to both tuners. Each SIGUSR1 sends
+  the poison and then a burst of good tags. `vehicle-a`'s service dies on every
+  poison; `vehicle-b`'s dies once, refuses the same bytes at the door from then
+  on, and keeps its service, its clients and its tag stream.
+- **Scene 3, the Herd.** `vehicle-b` shares its case over the segment;
+  `vehicle-a`, which then starts Reprieve on an empty spool, imports it. The
+  import is stored `IMPORTED, UNPROVEN`, not armed. Forged and tampered transfers
+  are rejected on the wire before anything is imported. Then the poison comes
+  again: the unarmed import refuses nothing, so `vehicle-a`'s service dies once
+  and its own case (armed) refuses it from then on; that case goes back to
+  `vehicle-b`, which already has it.
+
+Both guests keep the same `/tmp` across a reboot on this image, so `reset` (the
+demo's first step) empties the spool, the logs and the dumper's core directory
+before each scene, and gives the stock dumper back on a vehicle that is not
+running Reprieve.
+
+## The Herd: a case file from another vehicle
+
+`reprieve-herd` (`src/reprieve_herd.c`, protocol in `src/herd.h`) shares cases
+over the segment. Push, one case file per TCP connection on port 5011.
+
+```sh
+reprieve-herd keygen <keyfile>          # new Ed25519 key, mode 0600; prints the public key
+reprieve-herd pubkey <keyfile>
+reprieve-herd serve -n <self> -r <roster> [-l addr[:port]]
+reprieve-herd share -n <self> -k <keyfile> [-i interval_ms] <name>@<addr>[:port]...
+reprieve-herd send  -n <self> -k <keyfile> <name>@<addr>[:port] <case file>
+```
+
+- **What a receiver accepts.** The receiver greets with its own name and a fresh
+  32-byte nonce. The sender signs, with its own key, the case file prefixed by
+  `REPRIEVE-HERD 1`, the receiver's name, the nonce, the sender's name and the
+  length. The receiver accepts a transfer only when the sender's name is pinned
+  in its roster file (`<name> <public key hex>` per line), is not its own name,
+  the signature verifies over that exact context and body, the body is 1 to 65536
+  bytes and ends in the case file's `end` line. A captured transfer replayed on a
+  new connection, or relayed to another vehicle, does not verify, because the
+  nonce and the receiver's name are inside the signed bytes.
+- **What happens next.** The accepted bytes go unchanged to
+  `/dev/reprieve/import`. `reprieve-herd` never parses the case file; the import
+  resmgr does, strictly, and `reprieved` re-checks the length and digest, checks
+  that the binary hash belongs to an executable this machine has run, and stores
+  it `IMPORTED, UNPROVEN`, not armed, whatever the file claims. A signature says
+  which vehicle sent a case, not that the case is true. Only the vehicle that saw
+  the crash shares that case: `share` skips a case whose record says
+  `origin: import`.
+- **How arming works, and does not.** An imported case arms only after a re-proof
+  on the importing vehicle (item 3), which is not built, so an import refuses
+  nothing today. The demo shows exactly that: the imported case does not stop the
+  poison, and the vehicle then makes its own case.
+- **The roster and the keys are local files** owned by root (`/tmp/fleet/herd/` in
+  the demo); a key never leaves its vehicle, only public keys are pinned. There is
+  no key revocation, no clock, and no third-party attestation: pinning is
+  whatever the operator writes. `serve` answers one connection at a time, with a
+  5-second send and receive timeout, which suits a two-vehicle fleet on one cable.
+
+`tools/herd_forge.c` (built as `herd_forge`) makes the transfers a receiver must
+reject, one per mode, so the wire faults can be tried without a second attacker:
+
+| Mode | What it sends |
+|---|---|
+| `flip` | a signed case with one byte changed on the way |
+| `replay` | a transfer captured on one connection, again on a new one |
+| `relay` | a transfer signed for another receiver, sent to this one |
+| `oversize` | a header declaring 65537 bytes |
+| `truncate` | a header and half the body, then the connection closes |
+
+An unknown signer, and a key used under another vehicle's name, need no tool:
+`reprieve-herd send` with a key that is in no roster, and with an intruder key
+under this vehicle's name, are both rejected.
 
 ## The door (refusal at the door)
 
