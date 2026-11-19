@@ -344,7 +344,10 @@ so all three commands take the roster and a private key.
   connection has a hard wall-clock deadline (`HERD_DEADLINE_S`, 6 s) as well as a
   5-second per-read timeout, so a peer that dribbles a byte at a time is dropped
   when the deadline passes; a stalled peer holds one slot for those seconds, not
-  the fleet.
+  the fleet. The cap protects the vehicle, not the Herd's availability: slots are
+  taken before a peer authenticates, so anyone who can reach the port can keep all
+  eight full by reopening stalled connections, and honest transfers wait until they
+  stop.
 - **What happens next.** The accepted bytes go unchanged to
   `/dev/reprieve/import`. `reprieve-herd` never parses the case file; the import
   resmgr does, strictly, and `reprieved` re-checks the length and digest, checks
