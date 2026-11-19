@@ -157,9 +157,13 @@ bash build/fleet_vm.sh stop b
 ```
 
 `build/build_fleet.sh` builds the whole stack once and copies the same bytes to
-both guests (`/tmp/fleet` by default): a vehicle imports a case only for an
-executable it has seen run, by SHA-256, so the two must run byte-identical
-binaries. The demo checks the hashes match before it starts.
+both guests (`/tmp/fleet` by default): `reprieved`, `reprieve-cases`,
+`reprieve-herd`, `herd_forge`, `herd_proxy`, the victim stack and its fixtures,
+and the guest script. A vehicle imports a case only for an executable it has seen
+run, by SHA-256, so the two must run byte-identical binaries; the demo compares
+six of them on both before it starts. A binary that is still running cannot be
+overwritten on QNX, so before it copies, the demo stops whatever an earlier run
+left behind with the `reset` step already on the guests.
 
 `build/fleet_demo.sh` runs two scenes and prints counts per vehicle:
 
@@ -172,39 +176,100 @@ binaries. The demo checks the hashes match before it starts.
   on, and keeps its service, its clients and its tag stream.
 - **Scene 3, the Herd.** `vehicle-b` shares its case over the segment;
   `vehicle-a`, which then starts Reprieve on an empty spool, imports it. The
-  import is stored `IMPORTED, UNPROVEN`, not armed. Forged and tampered transfers
-  are rejected on the wire before anything is imported. Then the poison comes
-  again: the unarmed import refuses nothing, so `vehicle-a`'s service dies once
-  and its own case (armed) refuses it from then on; that case goes back to
-  `vehicle-b`, which already has it.
+  import is stored `IMPORTED, UNPROVEN`, not armed. Then, in order:
+  - every wire fault is fired at `vehicle-b` (`herd_forge`), and every one gets
+    the same answer on the wire; what each one was refused for is read back from
+    `vehicle-b`'s own log and compared with the design, line by line;
+  - a forged good tag that is well formed is stored, still not armed;
+  - both vehicles' rosters are rewritten: `vehicle-b`'s old key marked `revoked`
+    and its replacement pinned `active`; `vehicle-a`, still running, refuses the
+    old key at once, refuses `vehicle-b` while it still authenticates with it,
+    and then accepts the new key after `vehicle-b` is restarted on it;
+  - a proxy copies the whole transfer: the case arrives, and the copy holds no
+    case plaintext; a proxy that changes one ciphertext byte gets it refused; a
+    roster member that greets as `vehicle-b` gets nothing after its hello;
+  - three stalled connections do not stop an honest transfer; after the deadline
+    they are dropped; eight stalled connections fill the cap and a ninth is
+    refused at it, and the fleet recovers once they are gone;
+  - then the poison comes again: the unarmed import refuses nothing, so
+    `vehicle-a`'s service dies once and its own case (armed) refuses it from then
+    on; that case goes back to `vehicle-b`, which already has it.
 
 Both guests keep the same `/tmp` across a reboot on this image, so `reset` (the
 demo's first step) empties the spool, the logs and the dumper's core directory
 before each scene, and gives the stock dumper back on a vehicle that is not
 running Reprieve.
 
+The earlier suites run against either guest with the port (and directory)
+overrides; `fleet_vm.sh stop a` then `boot a` is a real reboot of that vehicle:
+
+```sh
+REPRIEVE_GUEST_PORT=2224 bash build/run_trials.sh
+REPRIEVE_GUEST_PORT=2224 bash build/stack_demo.sh
+REPRIEVE_GUEST_DIR=/tmp/door REPRIEVE_GUEST_PORT=2224 bash build/run_door_trials.sh door
+bash build/fleet_vm.sh stop a && bash build/fleet_vm.sh boot a
+REPRIEVE_GUEST_DIR=/tmp/door REPRIEVE_GUEST_PORT=2224 bash build/run_door_trials.sh import
+```
+
 ## The Herd: a case file from another vehicle
 
 `reprieve-herd` (`src/reprieve_herd.c`, protocol in `src/herd.h`) shares cases
-over the segment. Push, one case file per TCP connection on port 5011.
+over the segment. Push, one case file per TCP connection on port 5011, inside a
+channel that authenticates both vehicles and encrypts the case.
 
 ```sh
 reprieve-herd keygen <keyfile>          # new Ed25519 key, mode 0600; prints the public key
 reprieve-herd pubkey <keyfile>
-reprieve-herd serve -n <self> -r <roster> [-l addr[:port]]
-reprieve-herd share -n <self> -k <keyfile> [-i interval_ms] <name>@<addr>[:port]...
-reprieve-herd send  -n <self> -k <keyfile> <name>@<addr>[:port] <case file>
+reprieve-herd roster <roster>           # each entry, and whether it is active or revoked
+reprieve-herd serve -n <self> -k <keyfile> -r <roster> [-l addr[:port]]
+reprieve-herd share -n <self> -k <keyfile> -r <roster> [-i interval_ms] <name>@<addr>[:port]...
+reprieve-herd send  -n <self> -k <keyfile> -r <roster> <name>@<addr>[:port] <case file>
 ```
 
-- **What a receiver accepts.** The receiver greets with its own name and a fresh
-  32-byte nonce. The sender signs, with its own key, the case file prefixed by
-  `REPRIEVE-HERD 1`, the receiver's name, the nonce, the sender's name and the
-  length. The receiver accepts a transfer only when the sender's name is pinned
-  in its roster file (`<name> <public key hex>` per line), is not its own name,
-  the signature verifies over that exact context and body, the body is 1 to 65536
-  bytes and ends in the case file's `end` line. A captured transfer replayed on a
-  new connection, or relayed to another vehicle, does not verify, because the
-  nonce and the receiver's name are inside the signed bytes.
+`serve` needs its own key because it signs: both sides authenticate each other,
+so all three commands take the roster and a private key.
+
+- **The channel.** One transfer is
+  `REPRIEVE-HERD 2 <receiver> <nonce>` from the receiver, a `HERD-HELLO` line with
+  each side's ephemeral X25519 public key, a `HERD-AUTH` line with each side's
+  Ed25519 signature, then a 4-byte length and that many bytes of
+  ChaCha20-Poly1305 ciphertext, and finally the one answer. Each signature covers
+  the version, both names, this connection's nonce and both ephemeral keys, so it
+  is bound to this connection and to this pair of vehicles: a captured handshake
+  does not answer a fresh nonce, a transfer signed for one vehicle does not
+  verify at another, and a relay that swaps in its own ephemeral keys has to sign
+  for a vehicle whose key it does not hold. The body key and IV come from
+  HKDF-SHA256 over the X25519 secret, salted with the nonce and bound to both
+  names; the declared length is the ciphertext's associated data, so a length
+  that does not match the body fails the tag as well. The receiver signs first and
+  the sender verifies it *before* sending anything, so a sender cannot be made to
+  hand a case to an impostor.
+- **What a receiver accepts.** The sender must be pinned in its roster as
+  `active`, must not be the receiver itself, its signature must verify over that
+  transcript, and the body must be 1 to 65536 bytes that decrypt and end in the
+  case file's `end` line.
+- **One answer, and where the reasons go.** Whatever happened — stored, already
+  known, refused by the import, refused long before it — the wire gets the same
+  line, `RECEIVED`. The import's own verdict (`File exists`, `No such file or
+  directory`, `Bad message`, ...) says whether a case, or the binary that died, is
+  known here, so it is written to the serving vehicle's log and never sent back.
+  `send` and `share` therefore report delivery, not the import's verdict: read the
+  receiver's log for that (`herd: from <ip> as <name>: STORED|REJECTED <why>`).
+- **The roster.** `<name> <public key hex> [active|revoked]` per line; `#` starts
+  a comment; a line with any other third word is ignored, so a typo cannot enable
+  a key. The roster is read afresh for every transfer, so an edit takes effect
+  while the daemons run. To rotate a vehicle's key: pin the new key as `active`,
+  mark the old line `revoked` (a name may have several lines), install the new key
+  file and restart that vehicle's `serve`. A revoked entry that signs correctly is
+  refused as `revoked key`; a sender also refuses a receiver that authenticates
+  with a revoked key.
+- **Several at once, but not without a bound.** `serve` accepts in a loop and
+  hands each connection to its own thread, up to `HERD_MAX_CONNS` (8) at once; a
+  connection beyond the cap is closed at once and counted as `busy`. Every
+  connection has a hard wall-clock deadline (`HERD_DEADLINE_S`, 6 s) as well as a
+  5-second per-read timeout, so a peer that dribbles a byte at a time is dropped
+  when the deadline passes; a stalled peer holds one slot for those seconds, not
+  the fleet.
 - **What happens next.** The accepted bytes go unchanged to
   `/dev/reprieve/import`. `reprieve-herd` never parses the case file; the import
   resmgr does, strictly, and `reprieved` re-checks the length and digest, checks
@@ -219,24 +284,33 @@ reprieve-herd send  -n <self> -k <keyfile> <name>@<addr>[:port] <case file>
   poison, and the vehicle then makes its own case.
 - **The roster and the keys are local files** owned by root (`/tmp/fleet/herd/` in
   the demo); a key never leaves its vehicle, only public keys are pinned. There is
-  no key revocation, no clock, and no third-party attestation: pinning is
-  whatever the operator writes. `serve` answers one connection at a time, with a
-  5-second send and receive timeout, which suits a two-vehicle fleet on one cable.
+  no clock and no third-party attestation: pinning and status are whatever the
+  operator writes.
 
 `tools/herd_forge.c` (built as `herd_forge`) makes the transfers a receiver must
-reject, one per mode, so the wire faults can be tried without a second attacker:
+refuse, one per mode. Every mode prints the receiver's answer, which is always
+`RECEIVED`; the reason is read from the receiver's log.
 
 | Mode | What it sends |
 |---|---|
-| `flip` | a signed case with one byte changed on the way |
-| `replay` | a transfer captured on one connection, again on a new one |
-| `relay` | a transfer signed for another receiver, sent to this one |
-| `oversize` | a header declaring 65537 bytes |
-| `truncate` | a header and half the body, then the connection closes |
+| `flip` | a signed, sealed case with one ciphertext byte changed |
+| `replay` | a whole transfer captured on one connection, again on a new one |
+| `relay` | a transfer sealed and signed for another receiver, sent to this one |
+| `oversize` | a length of 65537 bytes declared |
+| `truncate` | a length and half the body, then the connection closes |
+| `slow` | a handshake that stops after the hello, held open for N seconds |
 
-An unknown signer, and a key used under another vehicle's name, need no tool:
-`reprieve-herd send` with a key that is in no roster, and with an intruder key
-under this vehicle's name, are both rejected.
+An unknown signer, a key used under another vehicle's name, and a transfer signed
+as the receiver itself need no tool: `reprieve-herd send` with a key that is in no
+roster, and with an intruder key under a pinned name, are both refused.
+
+`tools/herd_proxy.c` (built as `herd_proxy`) is the on-path attacker:
+
+| Mode | What it does |
+|---|---|
+| `relay` | copies a connection both ways into `<prefix>.up`/`.down`: the case arrives, the copy holds only ciphertext |
+| `tamper` | `relay`, with one byte of the first body ciphertext changed: the tag check fails |
+| `impostor` | greets as a named vehicle and answers the handshake with its own key: the sender refuses it and sends nothing |
 
 ## The door (refusal at the door)
 
