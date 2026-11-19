@@ -44,8 +44,9 @@ bash build/build.sh
 
 This produces, from this repository's sources:
 
-- `libreprieve.a` — the in-service ledger and the door, a static library
-  (`src/reprieve.c`, `src/sha256.c`).
+- `libreprieve.a` — the in-service ledger, the door and the opt-in rewind, a
+  static library (`src/reprieve.c`, `src/rewind.c`, `src/sha256.c`); a service
+  that uses rewind links it with `-lintrospection`.
 - `reprieved` — the supervisor daemon (`src/reprieved.c`, linked with
   `-lintrospection`).
 - `reprieve-cases` — the `/dev/reprieve` case-file resource manager
@@ -121,6 +122,80 @@ It prints the case `reprieved` wrote, a `cmp` of each case file against
 - `tuner [-g group] [-p port] [-I if_addr]`: writes each tag to `/dev/radio`;
   prints its counts on SIGINT or SIGTERM.
 - `headunit [poll_ms]`: the status screen, from `devctl(RADIO_DCMD_STATUS)`.
+
+## Rewind: same-process survival (opt-in)
+
+A service can survive the request that would have killed it: same pid, every
+client still connected, and that one request gets `EBADMSG`. Rewind is off unless
+the service turns it on:
+
+```c
+reprieve_rewind_enable(slot, budget, flags);   /* after register + claim */
+...
+reprieve_rewind_dispatch(ctp);                 /* instead of dispatch_handler() */
+```
+
+```sh
+# the demonstration victim, with rewind and a budget of 10:
+./radio_rm ledger rewind=10
+./radio_rm ledger rewind ucontext     # leave the handler the other way
+./radio_rm ledger rewind ackfirst     # reply before parsing: a fault then crashes
+```
+
+- **The window is one received message.** Before the handler runs, the library
+  copies every writable private mapping of the service (data, bss, heap, and the
+  worker's stack above the dispatch frame) into a mapping of its own, reads the
+  region list with `introspection_get_virtual_regions()` on itself, makes the
+  copy read-only and checksums it.
+- **A fault on the worker inside the window** (SIGSEGV, SIGBUS, SIGILL, SIGFPE,
+  raised by the kernel) restores that copy on a per-thread alternate stack,
+  resets FPU control state, reports the case to `reprieved`, and replies
+  `MsgError(rcvid, EBADMSG)`. The service returns to its dispatch loop: same pid,
+  same connections, same channel.
+- **The window closes at the first output-capable call**: any message send,
+  reply, error, write into a client, event, pulse, signal or receive, and any
+  mapping change. Those calls are interposed by the library, so libc's own
+  resource-manager replies close the window too. A fault after that is not
+  rewound: it takes the default action, the crash path records the case, and the
+  launcher restarts the service, exactly as without rewind.
+- **The supervisor still gets the case.** No dumper event fires for a handled
+  fault, so the service reports it by message (`REPRIEVE_MSG_REWOUND`, the
+  request bytes following the header). `reprieved` resolves the fault address in
+  the live process, records the case with `outcome: rewound` and `route: rewind`,
+  arms the door, and only then replies; the service answers its sender after
+  that. The next copy of the same bytes is refused at the door with no fault at
+  all.
+- **Budget.** `budget` bounds the rewinds of one process. When it is spent, the
+  next fault crashes as without rewind. The victim restarts itself cleanly at
+  its next idle point after any rewound fault (a new process, a fresh layout), or
+  at once when the case could not be recorded; `idle` means no client holds an
+  open connection, so a client that never disconnects delays the restart.
+- **Not restored, and not observed:** timers, signal dispositions, abilities,
+  rlimits, scheduling, runmask, sync objects, and connections opened inside the
+  window. A rewind restores earlier corruption faithfully, so this is a QM
+  feature: every verdict but FATAL ALONE still restarts the service.
+- **Cost is not zero.** One eager memcpy of the writable footprint per armed
+  request (a few hundred KB for the victim). Trusted requests queue behind it in
+  a single-threaded service. No timings are published. `mallopt` keeps a request
+  from mapping or trimming the heap mid-window: allocations below 64 MB come
+  from an arena grown once at enable and never given back, so the service's
+  memory high-water mark rises by that arena.
+
+```sh
+bash build/run_rewind_trials.sh         # one round, both ways out of the handler
+bash build/run_rewind_trials.sh 3       # three rounds
+```
+
+The trials drive the victim with good tags, poisons by `write()` and `devctl()`,
+a sender that exits immediately, a spent budget, a reply-before-parse service and
+a supervisor that has gone away. Each check prints expected, got and PASS/FAIL.
+
+The last section runs `rewind_probe`, a one-request service built only for the
+trials (`build/rewind_probe.c`). The victim's trigger reads through NULL and
+writes nothing, so its trials would pass even if the restore never happened.
+`rewind_probe` writes to its data, bss and heap and then faults; the status line
+it serves must show the values the previous request left. That is the check that
+the copy is actually put back.
 
 ## Running the daemon directly
 

@@ -28,5 +28,9 @@ $CC -I. -o tower tower.c -lsocket
 $CC -I. -o tuner tuner.c -lsocket
 $CC -I. -o headunit headunit.c
 
-scp $SSHOPT -P "$PORT" tower tuner headunit "$SRC/build/stack_guest.sh" "$GUEST":"$GDIR"/ >/dev/null
-echo "BUILT and copied to guest $GDIR: tower tuner headunit stack_guest.sh"
+# The rewind self-check: a one-request service that faults after writing to its
+# own data, bss and heap, so the trial can read back what the restore undid.
+$CC -I. -o rewind_probe "$SRC"/build/rewind_probe.c libreprieve.a -lintrospection
+
+scp $SSHOPT -P "$PORT" tower tuner headunit rewind_probe "$SRC/build/stack_guest.sh" "$GUEST":"$GDIR"/ >/dev/null
+echo "BUILT and copied to guest $GDIR: tower tuner headunit rewind_probe stack_guest.sh"

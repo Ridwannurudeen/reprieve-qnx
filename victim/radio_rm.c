@@ -5,9 +5,20 @@
  * does the same through devctl().
  * With "ledger" as argv[1], the payload is fetched straight into a
  * Reprieve ledger slot registered with the supervisor by message (libreprieve).
- * RADIO_DCMD_STATUS reports the pid, open connections, tags parsed, door refusals
- * and the last title/artist, for the head unit.
+ * RADIO_DCMD_STATUS reports the pid, open connections, tags parsed, door refusals,
+ * rewinds and the last title/artist, for the head unit.
  * Single-threaded dispatch loop.
+ *
+ * Usage: radio_rm [ledger] [rewind[=budget]] [ucontext] [ackfirst]
+ *   rewind    survive a fatal request in the same process (libreprieve rewind,
+ *             needs ledger): the sender gets EBADMSG, clients stay connected, and
+ *             the service exits cleanly for its launcher to restart once no
+ *             client holds a connection. budget (default 3) bounds the rewinds.
+ *   ucontext  leave the fault handler by rewriting its saved context instead of
+ *             siglongjmp.
+ *   ackfirst  answer each write() before parsing it, as a service that
+ *             acknowledges early does; the reply closes the rewind window, so a
+ *             fault in the parse crashes as without rewind.
  */
 #include <errno.h>
 #include <stdint.h>
@@ -24,8 +35,11 @@
 
 static reprieve_slot_t ledger;
 
+#define REWIND_BUDGET 3
+
 static unsigned char plain[8192];
 static int use_ledger;
+static int ack_first;
 
 static resmgr_connect_funcs_t connect_funcs;
 static resmgr_io_funcs_t io_funcs;
@@ -87,10 +101,17 @@ static int radio_write(resmgr_context_t *ctp, io_write_t *msg, RESMGR_OCB_T *ocb
         report.refused_case = (int32_t)refusing;
         return EBADMSG;
     }
+    if (ack_first) {
+        /* A failed reply means the writer has gone; the tag is parsed either way. */
+        MsgReply(ctp->rcvid, got, NULL, 0);
+    }
     struct id3_tag *tag = id3_tag_parse(buf, (id3_length_t)got);
     if (tag != NULL) {
         note_tag(tag);
         id3_tag_delete(tag);
+    }
+    if (ack_first) {
+        return _RESMGR_NOREPLY;
     }
     _IO_SET_WRITE_NBYTES(ctp, got);
     return EOK;
@@ -103,6 +124,9 @@ static int radio_devctl(resmgr_context_t *ctp, io_devctl_t *msg, RESMGR_OCB_T *o
         /* attr.count is the OCB count iofunc keeps on open and close: one per
          * open connection to /dev/radio */
         report.clients = attr.count;
+        reprieve_rewind_stats_t rs;
+        reprieve_rewind_stats(&rs);
+        report.rewound = rs.rewound;
         memset(&msg->o, 0, sizeof(msg->o));
         msg->o.nbytes = sizeof(report);
         memcpy(_DEVCTL_DATA(msg->o), &report, sizeof(report));
@@ -139,7 +163,27 @@ static int radio_devctl(resmgr_context_t *ctp, io_devctl_t *msg, RESMGR_OCB_T *o
 }
 
 int main(int argc, char **argv) {
-    use_ledger = argc > 1 && strcmp(argv[1], "ledger") == 0;
+    unsigned rewind_budget = 0, rewind_flags = 0;
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "ledger") == 0) {
+            use_ledger = 1;
+        } else if (strcmp(argv[i], "rewind") == 0) {
+            rewind_budget = REWIND_BUDGET;
+        } else if (strncmp(argv[i], "rewind=", 7) == 0) {
+            rewind_budget = (unsigned)atoi(argv[i] + 7);
+        } else if (strcmp(argv[i], "ucontext") == 0) {
+            rewind_flags |= REPRIEVE_REWIND_UCONTEXT;
+        } else if (strcmp(argv[i], "ackfirst") == 0) {
+            ack_first = 1;
+        } else {
+            fprintf(stderr, "usage: radio_rm [ledger] [rewind[=budget]] [ucontext] [ackfirst]\n");
+            return 2;
+        }
+    }
+    if (rewind_budget > 0 && !use_ledger) {
+        fprintf(stderr, "radio_rm: rewind needs ledger\n");
+        return 2;
+    }
     report.pid = getpid();
     report.refused_case = -1;
     dispatch_t *dpp = dispatch_create();
@@ -165,6 +209,10 @@ int main(int argc, char **argv) {
             return 1;
         }
         reprieve_claim(&ledger, 0);
+        if (rewind_budget > 0 && reprieve_rewind_enable(&ledger, rewind_budget, rewind_flags) == -1) {
+            perror("reprieve_rewind_enable");
+            return 1;
+        }
     }
     dispatch_context_t *ctp = dispatch_context_alloc(dpp);
     for (;;) {
@@ -172,6 +220,22 @@ int main(int argc, char **argv) {
             perror("dispatch_block");
             return 1;
         }
-        dispatch_handler(ctp);
+        reprieve_rewind_dispatch(ctp);
+        /* After a rewind, restart cleanly once no client holds a connection
+         * (attr.count counts open OCBs), or at once when the case could not be
+         * recorded. The launcher starts a new process, with a fresh layout. */
+        int due = reprieve_rewind_restart_due();
+        if (due == REPRIEVE_RESTART_NOW || (due == REPRIEVE_RESTART_IDLE && attr.count == 0)) {
+            reprieve_rewind_stats_t rs;
+            reprieve_rewind_stats(&rs);
+            printf("radio_rm: clean restart (%s) after %u rewind(s); windows armed %u, closed by output %u "
+                   "(by a mapping change %u), unarmed %u, budget left %u, unrecorded %u, snapshot %u bytes\n",
+                   due == REPRIEVE_RESTART_NOW ? "now" : "idle", rs.rewound, rs.armed, rs.closed,
+                   rs.closed_mapping, rs.unarmed, rs.budget_left, rs.report_failed, rs.snapshot_bytes);
+            if (reprieve_unregister() == -1) {
+                perror("reprieve_unregister");
+            }
+            return 0;
+        }
     }
 }
