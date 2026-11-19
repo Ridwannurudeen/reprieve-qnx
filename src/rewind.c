@@ -60,7 +60,6 @@ struct rewind_state {
     struct span exclude[NEXCLUDE]; /* this mapping, the snapshot, the worker's ledger slot */
     struct _procfs_map_info maps[MAX_MAPS];
     unsigned nmaps;
-    bool maps_stale;
     struct span spans[MAX_SPANS]; /* what the snapshot holds, in store order */
     unsigned nspans;
     unsigned char *store;
@@ -106,9 +105,6 @@ static void window_close(bool mapping) {
     struct rewind_state *s = rw;
     if (s == NULL) {
         return;
-    }
-    if (mapping) {
-        s->maps_stale = true;
     }
     if (s->window) {
         s->window = 0;
@@ -209,7 +205,9 @@ static size_t round_page(const struct rewind_state *s, size_t n) {
     return (n + s->page - 1) & ~(s->page - 1);
 }
 
-/* This process's mappings. Returns 0, or -1 with errno. */
+/* This process's mappings, read for every window: a heap grown by brk or a
+ * mapping made since the last request changes what a restore must cover, and
+ * neither is a reason to refuse the rewind. Returns 0, or -1 with errno. */
 static int load_maps(struct rewind_state *s) {
     int n = introspection_get_virtual_regions(s->self, 0, UINTPTR_MAX, s->maps, sizeof(s->maps));
     if (n < 0) {
@@ -221,7 +219,6 @@ static int load_maps(struct rewind_state *s) {
         return -1;
     }
     s->nmaps = (unsigned)((size_t)n / sizeof(s->maps[0]));
-    s->maps_stale = false;
     return 0;
 }
 
@@ -281,7 +278,7 @@ static long plan_spans(struct rewind_state *s, uintptr_t sp) {
  * and the stack span starts under it. */
 static bool take_snapshot(struct rewind_state *s) {
     char here;
-    if (s->maps_stale && load_maps(s) == -1) {
+    if (load_maps(s) == -1) {
         return false;
     }
     long total = plan_spans(s, (uintptr_t)&here);
@@ -511,7 +508,6 @@ int reprieve_rewind_enable(reprieve_slot_t *slot, unsigned budget, unsigned flag
         goto unmap_state;
     }
     s->exclude[1] = (struct span){(uintptr_t)s->store, s->store_cap};
-    s->maps_stale = true;
 
     stack_t ss = {.ss_sp = base + state_len, .ss_size = ALT_STACK_BYTES, .ss_flags = 0};
     if (sigaltstack(&ss, NULL) == -1) {
