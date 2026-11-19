@@ -73,8 +73,13 @@ request into a ledger slot the supervisor reads instead.
 | 5. Case files: `/dev/reprieve/cases/N`, export, import, forged-case rejection | done (imports stay unarmed until 3) |
 | 6. Demonstration stack: tower, untrusted tuner, `/dev/radio`, head unit | done |
 
-In progress: a two-vehicle fleet in QEMU, and in-place rewind (the service survives
-the fatal request in the same process, with every client still connected).
+Stretch goals now built:
+
+- **Two-vehicle fleet in QEMU.** One vehicle's case reaches the other over signed
+  messages from a pinned roster. The receiver stores it `IMPORTED, UNPROVEN`.
+- **In-place rewind, opt-in.** The service survives the fatal request in the same
+  process, with every client still connected, and that one request gets `EBADMSG`.
+  When it cannot rewind safely, it says so and restarts once.
 
 ## Build and run
 
@@ -107,7 +112,7 @@ as new:
   CuriOS (OSDI 2008), and QNX's own restart tools.
 - **Rollback with an error reply:** Rx (SOSP 2005), STEM (USENIX 2005), ASSURE
   (ASPLOS 2009), and OSIRIS (DSN 2016), whose recovery windows close when a server
-  sends any message; Reprieve's planned rewind adopts that rule.
+  sends any message; Reprieve's rewind adopts that rule.
 - **Blaming and refusing the input, and sharing it:** Vigilante (SOSP 2005),
   Sweeper (EuroSys 2007), Bouncer (SOSP 2007), and Exchange's poison message queue.
 
