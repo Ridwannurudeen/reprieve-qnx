@@ -3,6 +3,7 @@
 type reprieved_t;
 type reprieve_cases_t;
 type reprieve_herd_t;
+type reprieve_antidote_t;
 type radio_rm_t;
 type radio_tuner_t;
 type tower_t;
@@ -62,6 +63,17 @@ allow reprieve_herd_t self:ability {
     channel_connect:devb_t,random_t,io_sock_t,reprieve_cases_t
     network/jailroot # socket open checks PRIV_JAIL_ROOT for unjailed prison0
 };
+
+# The antidote receiver reads its uid-owned operators and sequence state on
+# /data, hears one multicast group and only verifies, so it needs no random
+# bytes; a valid case leaves solely through the case resource manager.
+allow reprieve_antidote_t self:ability {
+    nonroot prot_exec map_fixed
+    channel_connect:devb_t,io_sock_t,reprieve_cases_t
+    network/jailroot # socket open checks PRIV_JAIL_ROOT for unjailed prison0
+};
+# handle_case enumerates every process, the receiver's uid included. Metadata only.
+allow reprieved_t self:ability { xprocess_query:1019 };
 
 # Victim owns /dev/radio and asks the supervisor for its own door/ledger.
 # Rewind's self-read is authorized by uid; the SDP cannot express self-only.

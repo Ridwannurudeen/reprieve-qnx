@@ -248,7 +248,8 @@ all)
     check "unit serves a good tag" ok "$(send_tag good.id3)"
     rx_start
     if [ "$REPRIEVE_TYPED" = 1 ]; then
-        check "receiver runs as uid 1019 in reprieve_antidote_t" "1019 reprieve_antidote_t" \
+        # pidin prints a type name in 16 columns; no other type shares that prefix
+        check "receiver runs as uid 1019 in reprieve_antidote_t" "1019 $(echo reprieve_antidote_t | cut -c1-16)" \
             "$(pidin -p reprieve-antidote -F '%U' | awk '$1 ~ /^[0-9]+$/ {print $1}') $(pidin -p reprieve-antidote -f _ | tail -1 | tr -d ' ')"
     fi
     for m in signature case sequence; do
@@ -369,14 +370,19 @@ denials)
         pid=$(sed -n 's/^TYPE pid=\([0-9][0-9]*\) type=[0-9][0-9]* uid=1019$/\1/p' antidote-denial.out)
         k=0
         seen=no
-        while [ -n "$pid" ] && grep -q '^DENIED ' antidote-denial.out && [ "$k" -lt 40 ]; do
+        # a denied probe says DENIED; one refused before it gets that far (no
+        # channel of its own, so no dumper) says ERROR with EPERM or EACCES
+        while [ -n "$pid" ] && grep -Eq '^(DENIED .* (EACCES|EPERM)|ERROR .* errno=(1|13)) ' antidote-denial.out &&
+              [ "$k" -lt 40 ]; do
             sleep 0.1
-            if grep -F "pid:$pid type:reprieve_antidote_t)" /dev/secpolgenerate/errors | grep -qF "failed to use ability $operation"; then
+            cat /dev/secpolgenerate/errors > antidote-denial.audit || break
+            if grep -F "pid:$pid type:reprieve_antidote_t)" antidote-denial.audit | grep -F "failed to use ability $operation " > /dev/null; then
                 seen=yes
                 break
             fi
             k=$((k+1))
         done
+        [ "$seen" = yes ] || { cat antidote-denial.out; cat antidote-denial.audit; }
         check "reprieve_antidote_t denied $operation ($1), and audited" yes "$seen"
     }
     allowed() {
@@ -398,7 +404,7 @@ denials)
     else
         check "control: the administrator opens /dev/radio" ALLOWED "$(cat antidote-control.out)"
     fi
-    denied dumper dumper
+    denied public_channel dumper
     stop_svc
     stop_sup
     ;;

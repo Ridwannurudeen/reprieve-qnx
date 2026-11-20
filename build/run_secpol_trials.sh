@@ -57,7 +57,7 @@ check_audit() {
     # The monitor flushes asynchronously; every observed component denial fails.
     sleep 2
     ssh "${SSHOPT[@]}" -p "$PORT" root@127.0.0.1 'cat /dev/secpolgenerate/errors' | tee "$LOGDIR/$name.log"
-    if grep -Eq 'type:(reprieved_t|reprieve_cases_t|reprieve_herd_t|radio_rm_t|radio_tuner_t|tower_t|headunit_t)\)' "$LOGDIR/$name.log"; then
+    if grep -Eq 'type:(reprieved_t|reprieve_cases_t|reprieve_herd_t|reprieve_antidote_t|radio_rm_t|radio_tuner_t|tower_t|headunit_t)\)' "$LOGDIR/$name.log"; then
         echo 'product suite caused an unexpected component policy denial' >&2
         exit 1
     fi
