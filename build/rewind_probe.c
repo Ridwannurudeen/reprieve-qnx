@@ -13,6 +13,9 @@
  *   write "c..."  leave stable at 7 (a good request)
  *   write "d..."  stable = 0xdeadbeef, heap[0..1] = 0xAA,0xBB, then fault
  *   write "e..."  stable = 0xfeedface, heap[2] = 0xCC, then fault
+ *   write "s"     150 ms inside the window, then the door check: a request the
+ *                 door check reaches after the retry interval, the case the
+ *                 door's rate limiter must survive
  *   read          "PROBE pid=... stable=... heap0=... rewound=..."
  */
 #include <errno.h>
@@ -56,11 +59,17 @@ static int probe_write(resmgr_context_t *ctp, io_write_t *msg, RESMGR_OCB_T *ocb
         return errno;
     }
     ledger.len = (uint32_t)got;
+    /* A handler that outlives the door's retry interval, still inside the
+     * window: the door check below finds a refresh due and must not ask. */
+    if (ledger.data[0] == 's') {
+        usleep(150000);
+    }
     if (reprieve_door_check(ledger.data, (size_t)got) != -1) {
         return EBADMSG;
     }
     switch (ledger.data[0]) {
     case 'c':
+    case 's':
         stable = 7;
         break;
     case 'd':

@@ -188,6 +188,32 @@ check "  and it is still the same process" yes "$(alive $early)"
 stop_holder
 stop_svc
 
+echo "== a door check inside a rewind window that finds a refresh due"
+# The door must not ask inside a window (a message would close it), so that check
+# returns without asking. It must also return without keeping the door's
+# one-at-a-time flag: otherwise no later check ever asks again, and the service
+# admits everything for the rest of its life. rewind_probe's "s" request sleeps
+# 150 ms inside the window, longer than the 100 ms retry interval, so the check
+# after it is always due.
+stop_sup
+./rewind_probe 8 > probe.out 2>&1 &
+P=$!
+k=0; while [ ! -e /dev/rprobe ] && [ $k -lt 100 ]; do sleep 0.02; k=$((k+1)); done
+check "with no supervisor: a slow request inside a window is admitted" ok \
+  "$(if printf s > /dev/rprobe 2>/dev/null; then echo ok; else echo lost; fi)"
+check "  no table yet, so nothing subscribed" 0 "$(subs $P)"
+check "  the probe is still up" yes "$(alive $P)"
+start_sup fresh
+# A read is a dispatch, so the probe's next door tick is at its top, outside the
+# window: the ask that the slow request could not make.
+cat /dev/rprobe > /dev/null 2>&1
+k=0; while [ "$(subs $P)" -lt 1 ] && [ $k -lt 100 ]; do sleep 0.05; k=$((k+1)); done
+check "after it, the supervisor's table still reaches the service" 1 "$(subs $P)"
+check "  and the probe is still up" yes "$(alive $P)"
+kill $P 2>/dev/null
+wait $P 2>/dev/null
+k=0; while [ -e /dev/rprobe ] && [ $k -lt 100 ]; do sleep 0.02; k=$((k+1)); done
+
 echo "== a refresh against the same supervisor costs nothing"
 # A refresh that mapped the table again on every ask (a new handle each time)
 # would grow the service's mappings by one 20 KiB table per 250 ms and fill the
