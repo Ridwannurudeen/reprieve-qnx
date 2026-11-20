@@ -16,6 +16,7 @@ $CC -I. -o reprieve-herd reprieve_herd.c herd.o -lsocket -lcrypto
 $CC -o secpol_probe "$SRC/build/secpol_probe.c" -lintrospection
 scp $SSHOPT -P "$REPRIEVE_GUEST_PORT" reprieve-herd secpol_probe \
     "$SRC/build/secpol_denials.sh" "$SRC/build/secpol_herd.sh" \
+    "$SRC/build/secpol_credentials.sh" \
     "$SRC/build/trials.sh" "$SRC/build/door_trials.sh" \
     "$SRC/build/rewind_trials.sh" "$SRC/build/hardening_trials.sh" \
     root@127.0.0.1:"$REPRIEVE_GUEST_DIR"/ >/dev/null

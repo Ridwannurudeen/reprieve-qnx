@@ -87,6 +87,31 @@ with `mkqnximage --secpol=secure --policy=...`. No mutable-policy option is used
 filesystem images and executables remain under the WSL VM/build directories.
 The checked-in policy contains the reasons for the component grants.
 
+`secure` is the product image. It excludes `build/secpol/test.policy` and the
+`reprieve_probe_t` type. The supervisor can read memory only for the tuner and
+radio UIDs (1009 and 1013), never UID 0. Its wider process-query grant is for
+thread metadata: the client recovery route enumerates every process to find
+blocked senders, including OS services and the audit observer.
+
+The full trial image requires the explicit `test-secure` mode:
+
+```sh
+bash build/build_secpol_image.sh stop secure
+bash build/build_secpol_image.sh build test-secure
+bash build/build_secpol_image.sh boot test-secure
+bash build/run_secpol_trials.sh test-secure 3
+```
+
+This mode appends only `build/secpol/test.policy`, uses hostname `reprieve-test`,
+and embeds `/proc/boot/reprieve-test-policy` with a `TEST IMAGE ONLY` warning.
+The test file grants the probe's device/mapping/ledger abilities and supervisor
+query/read access to non-root trial UIDs 1016 and 1001. It adds no root-memory
+grant. The test file also permits cross-UID SIGPIPE delivery for harness
+pipelines. Trial writers retain the administrative type for fixture-file access;
+all product components keep their own types. Both policy images share the same VM directory and port; rebuilding
+`secure` recreates its inputs without the test file or marker. The trial runner
+rejects an image whose policy marking does not match the requested mode.
+
 The platform policy starts from the SDP generator's QEMU boot policy. To examine
 new workload requirements, build and boot mode `develop` instead of `secure`;
 this uses the SDP's `open` mode with the same initial policy and component
@@ -109,8 +134,10 @@ identities:
 | Tower | `tower_t` | `1014:1014` |
 | Head unit | `headunit_t` | `1015:1015` |
 
-The supervisor's child type is forced by `default_spawn_type`; its spawn
-attributes give the parser its separate UID. The shared spool group permits
+The supervisor's child type is forced by `default_spawn_type`;
+`runtime_types.sh` passes `-c 1011:1010` to select the parser credentials through
+spawn attributes. Without `-c`, the parser inherits the daemon's credentials.
+The shared spool group permits
 reading evidence and appending to the log. The parser cannot modify evidence
 files or remove them from the supervisor-owned directory. The group-writable
 import node permits the Herd to submit cases without granting it the spool.
@@ -125,14 +152,23 @@ still follows DAC. Rewind's memory-read ability is bounded by UID 1013; this als
 permits reads of other processes using that UID. Give unrelated services
 different UIDs.
 
-`run_secpol_trials.sh` builds with `-Wall`, runs regression, door/rejection,
-import after an actual QEMU restart, both rewind paths, hardening, stack, Herd
-and typed denial trials. It stops on failure and keeps logs beside its WSL build
-directory. The denial harness checks a real permission error and a matching
+`run_secpol_trials.sh` builds with `-Wall`. Product mode runs regression, stack,
+Herd, import after an actual QEMU restart using Herd's local export, and typed
+denials. The full door suite needs its second test sender UID; rewind and
+hardening need the test probe type, so they require `test-secure`. Test mode
+runs every suite, including rejection, both rewind paths and hardening. Baseline
+runs every product suite without policy denials. The runner stops on failure
+and keeps logs beside its WSL build directory. The denial harness checks a real permission error and a matching
 PID/type/ability audit entry, with valid-object positive controls. The stack
 checks the case's sender UID and numeric security type against `radio_tuner_t`
 and checks refusal of the repeated poison. Sender identity is recorded; the door
 continues to match request bytes and the running executable's digest.
+The denial set includes a positive control on a live root process's exact
+address followed by the supervisor type's audited refusal to read that address.
+
+After deployment, `sh /tmp/secpol/secpol_credentials.sh /tmp/secpol` tests
+malformed options, actual parser credentials, parser restart and default
+inheritance. It owns the dumper slot and stops existing trial daemons.
 
 For the non-policy comparison:
 
@@ -345,7 +381,7 @@ exits non-zero when a check fails:
 ## Running the daemon directly
 
 ```sh
-reprieved [spool_dir]     # default spool: /var/reprieve
+reprieved [-c uid:gid] [spool_dir]     # default spool: /var/reprieve
 ```
 
 The stock `/system/bin/dumper` holds the dumper slot; stop it (`slay dumper`)
@@ -355,6 +391,14 @@ supervisor writes `reprieved.log`, `case-<n>.bin` (the recovered request) and
 numbering past any cases already there and re-arms the door from the records. It
 starts `reprieve-cases` from its own directory; that process exits when the
 supervisor does.
+
+`-c uid:gid` sets the case parser's real, effective and saved user/group IDs,
+including when it restarts after a fault. IDs must be decimal integers in the
+target's nonnegative signed 32-bit range. Malformed or duplicate options fail
+before creating the spool or registering the dumper. With no option, the child
+inherits credentials regardless of the daemon's UID. The selected credentials
+must have read access to the spool and append access to its log; the deployment
+policy must authorize that credential change.
 
 ## Run the fleet demo: two vehicles, one tower
 

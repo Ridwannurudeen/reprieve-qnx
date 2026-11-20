@@ -26,6 +26,10 @@
 DIR=$1
 cd "$DIR" || exit 1
 . ./runtime_types.sh
+if [ "$REPRIEVE_TYPED" = 1 ] && [ "$REPRIEVE_TEST_POLICY" != 1 ]; then
+  echo 'hardening trials require the test-secure image: probes are test-only' >&2
+  exit 2
+fi
 SPOOL=${REPRIEVE_SPOOL_ROOT:-$DIR}/reprieve-hardening
 LOG=$SPOOL/reprieved.log
 fails=0
@@ -40,7 +44,7 @@ start_sup() { # $1 "fresh" empties the spool first
   slay -f dumper 2>/dev/null
   k=0; while [ -e /dev/reprieve/import ] && [ $k -lt 50 ]; do sleep 0.02; k=$((k+1)); done
   [ "$1" = fresh ] && rm -rf "$SPOOL"
-  $R_SUP ./reprieved "$SPOOL" > reprieved.out 2>&1 &
+  $R_SUP ./reprieved $R_CASES "$SPOOL" > reprieved.out 2>&1 &
   SUP=$!
   k=0
   while { ! grep -q READY reprieved.out 2>/dev/null || [ ! -e /dev/reprieve/import ]; } && [ $k -lt 100 ]; do
@@ -86,7 +90,7 @@ stop_holder() { kill -TERM $HU 2>/dev/null; wait $HU 2>/dev/null; }
 # Send one tag; prints ok, refused (EBADMSG), too-large (the service refused the
 # request whole) or lost (the service died under it).
 send() { # $1 tag, $2 delay_us, $3 "":/devctl
-  out=$(./radio_rm_write $1 $2 $3 2>&1)
+  out=$($R_SEND ./radio_rm_write $1 $2 $3 2>&1)
   case "$out" in
     *"Bad message"*) echo refused ;;
     *"Message too l"*) echo too-large ;;

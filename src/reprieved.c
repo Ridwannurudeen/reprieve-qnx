@@ -36,7 +36,7 @@
  * The stock /system/bin/dumper holds the slot until it is stopped; registration
  * returns EBUSY until then, and a second registrant is refused.
  *
- * Usage: reprieved [spool_dir]   (default /var/reprieve)
+ * Usage: reprieved [-c uid:gid] [spool_dir]   (default /var/reprieve)
  */
 #include <dirent.h>
 #include <elfdefinitions.h>
@@ -93,6 +93,9 @@ static uint8_t known[MAX_KNOWN][32]; /* executable digests seen on this machine 
 static int nknown;
 static char cases_path[PATH_MAX];
 static pid_t cases_pid;
+static bool cases_credentials;
+static uid_t cases_uid;
+static gid_t cases_gid;
 
 static reprieve_service_t services[SVC_SLOTS];
 
@@ -875,10 +878,8 @@ static void spawn_cases(void) {
     posix_spawnattr_t attr;
     int err = posix_spawnattr_init(&attr);
     if (err == 0) {
-        /* The enforcing deployment gives the parser read-only group access to
-         * evidence, under a uid that cannot rewrite the supervisor's files. */
-        if (geteuid() == 1010) {
-            err = posix_spawnattr_setcred(&attr, 1011, 1010);
+        if (cases_credentials) {
+            err = posix_spawnattr_setcred(&attr, cases_uid, cases_gid);
             if (err == 0) {
                 err = posix_spawnattr_setxflags(&attr, POSIX_SPAWN_SETCRED);
             }
@@ -1125,7 +1126,35 @@ static int next_case_number(const char *spool) {
 }
 
 int main(int argc, char **argv) {
-    const char *spool = argc > 1 ? argv[1] : "/var/reprieve";
+    int opt;
+    while ((opt = getopt(argc, argv, "c:")) != -1) {
+        if (opt != 'c' || cases_credentials) {
+            fprintf(stderr, "reprieved: usage: reprieved [-c uid:gid] [spool_dir]\n");
+            return 2;
+        }
+        char *end;
+        errno = 0;
+        unsigned long uid = strtoul(optarg, &end, 10);
+        if (errno != 0 || optarg[0] < '0' || optarg[0] > '9' || *end != ':' || uid > INT32_MAX) {
+            fprintf(stderr, "reprieved: invalid case parser credentials: expected decimal uid:gid\n");
+            return 2;
+        }
+        const char *group = end + 1;
+        errno = 0;
+        unsigned long gid = strtoul(group, &end, 10);
+        if (errno != 0 || group[0] < '0' || group[0] > '9' || *end != '\0' || gid > INT32_MAX) {
+            fprintf(stderr, "reprieved: invalid case parser credentials: expected decimal uid:gid\n");
+            return 2;
+        }
+        cases_uid = (uid_t)uid;
+        cases_gid = (gid_t)gid;
+        cases_credentials = true;
+    }
+    if (argc - optind > 1) {
+        fprintf(stderr, "reprieved: usage: reprieved [-c uid:gid] [spool_dir]\n");
+        return 2;
+    }
+    const char *spool = optind < argc ? argv[optind] : "/var/reprieve";
     umask(0007);
     if (mkdir(spool, 0750) == -1 && errno != EEXIST) {
         perror(spool);

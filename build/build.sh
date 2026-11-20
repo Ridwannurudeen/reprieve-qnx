@@ -17,6 +17,7 @@ ID3FIXED=/home/arsandbox/work/id3/patched
 GUEST=root@127.0.0.1
 PORT=${REPRIEVE_GUEST_PORT:-2222}
 SSHOPT="-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR"
+[[ "$GDIR" =~ ^/[a-zA-Z0-9_./-]+$ ]] || { echo 'guest directory must be an absolute shell-safe path' >&2; exit 2; }
 
 for lib in "$ID3DIR" "$ID3FIXED"; do
     if [ ! -f "$lib/.libs/libid3tag.a" ]; then
@@ -70,8 +71,33 @@ ssh $SSHOPT -p "$PORT" "$GUEST" "mkdir -p $GDIR"
 # A binary that is still running cannot be overwritten on QNX. A suite that just
 # ended may still be releasing its processes, so stop what an earlier run left
 # before copying over it; every suite starts by starting its own anyway.
-ssh $SSHOPT -p "$PORT" "$GUEST" "slay -f reprieved reprieve-cases radio_rm radio_rm_write 2>/dev/null" || true
-scp $SSHOPT -P "$PORT" reprieved reprieve-cases radio_rm radio_rm_fixed radio_rm_rebuilt radio_rm_write *.id3 \
-    "$GUEST":"$GDIR"/ >/dev/null
+ssh $SSHOPT -p "$PORT" "$GUEST" 'sh -s' <<'EOF'
+slay -f reprieved reprieve-cases radio_rm radio_rm_write 2>/dev/null
+k=0
+while [ "$k" -lt 100 ]; do
+    busy=0
+    for name in reprieved reprieve-cases radio_rm radio_rm_write; do
+        pids=$(pidin -p "$name" -f a) || exit 1
+        if printf '%s\n' "$pids" | grep -Eq '^[[:space:]]*[0-9]'; then busy=1; fi
+    done
+    [ "$busy" = 1 ] || exit 0
+    sleep 0.05
+    k=$((k+1))
+done
+echo 'previous Reprieve processes did not stop before deployment' >&2
+exit 1
+EOF
+# QNX can reject truncation during executable teardown even after its PID is
+# gone. Upload new files and rename them over the old directory entries.
+ssh $SSHOPT -p "$PORT" "$GUEST" "mkdir -p $GDIR/.reprieve-deploy"
+scp $SSHOPT -P "$PORT" reprieved reprieve-cases radio_rm radio_rm_fixed radio_rm_rebuilt radio_rm_write \
+    "$GUEST":"$GDIR"/.reprieve-deploy/ >/dev/null
+ssh $SSHOPT -p "$PORT" "$GUEST" "cd $GDIR && sh -s" <<'EOF'
+for binary in reprieved reprieve-cases radio_rm radio_rm_fixed radio_rm_rebuilt radio_rm_write; do
+    mv -f ".reprieve-deploy/$binary" "$binary" || exit 1
+done
+rmdir .reprieve-deploy || exit 1
+EOF
+scp $SSHOPT -P "$PORT" *.id3 "$GUEST":"$GDIR"/ >/dev/null
 scp $SSHOPT -P "$PORT" "$SRC/build/runtime_types.sh" "$GUEST":"$GDIR"/ >/dev/null
 echo "BUILT and copied to guest $GDIR: reprieved reprieve-cases radio_rm radio_rm_fixed radio_rm_rebuilt radio_rm_write and the .id3 fixtures"

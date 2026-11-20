@@ -1,14 +1,15 @@
 #!/bin/bash
 # Build and boot only this lane's images from WSL as arsandbox.
-# Usage: bash build/build_secpol_image.sh build|boot|stop secure|develop|baseline
-# secure/develop share ~/vm-secpol (:2223); baseline uses its own image (:2227).
+# Usage: bash build/build_secpol_image.sh build|boot|stop secure|test-secure|develop|baseline
+# Policy images share ~/vm-secpol (:2223); baseline uses its own image (:2227).
 set -euo pipefail
 
 ACTION=${1:-}
 MODE=${2:-}
-case "$ACTION" in build|boot|stop) ;; *) echo "usage: $0 build|boot|stop secure|develop|baseline" >&2; exit 2 ;; esac
+[ "$#" = 2 ] || { echo "usage: $0 build|boot|stop secure|test-secure|develop|baseline" >&2; exit 2; }
+case "$ACTION" in build|boot|stop) ;; *) echo "unknown action: $ACTION" >&2; exit 2 ;; esac
 case "$MODE" in
-    secure|develop) VM=$HOME/vm-secpol; PORT=2223 ;;
+    secure|test-secure|develop) VM=$HOME/vm-secpol; PORT=2223 ;;
     baseline) VM=$HOME/vm-secpol-baseline; PORT=2227 ;;
     *) echo "unknown image mode: $MODE" >&2; exit 2 ;;
 esac
@@ -94,6 +95,12 @@ if [ "$ACTION" = build ]; then
     mkdir -p "$VM/local/snippets" "$VM/local/misc_files"
     cd "$VM"
     cat "$SRC/build/secpol/platform.policy" "$SRC/build/secpol/reprieve.policy" > local/misc_files/reprieve.policy
+    hostname=reprieve
+    if [ "$MODE" = test-secure ]; then
+        cat "$SRC/build/secpol/test.policy" >> local/misc_files/reprieve.policy
+        hostname=reprieve-test
+        echo 'TEST IMAGE: including trial-only grants; do not ship'
+    fi
     # No -m: secure policies are immutable. Validate before changing the image.
     secpolcompile -o local/misc_files/secpol-check.bin local/misc_files/reprieve.policy
     : > local/snippets/ifs_files.custom
@@ -115,6 +122,13 @@ if [ "$ACTION" = build ]; then
 Reprieve component policy enabled.
 }
 EOF
+        if [ "$MODE" = test-secure ]; then
+            cat >> local/snippets/ifs_files.custom <<'EOF'
+[-optional perms=444] reprieve-test-policy = {
+TEST IMAGE ONLY - includes trial-only grants. DO NOT SHIP.
+}
+EOF
+        fi
         cat > local/snippets/data_files.custom <<'EOF'
 [uid=0 gid=0 perms=600] var/reprieve-spool.img=local/misc_files/reprieve-spool.img
 EOF
@@ -133,7 +147,7 @@ mount | grep -q '^/dev/reprieve0 on /var/reprieve type qnx6[[:space:]]*$' || exi
 chown 1010:1010 /var/reprieve
 chmod 750 /var/reprieve
 EOF
-        if [ "$MODE" = secure ]; then
+        if [ "$MODE" = secure ] || [ "$MODE" = test-secure ]; then
             cat >> local/snippets/post_start.custom <<'EOF'
 # secpolpush ran in the IFS startup script. No -u/-t: observe, never extend.
 on -T secpolgen_t -u 40:40 secpolgenerate -f 1 -L 1000 > /data/var/reprieve-audit.log 2>&1 < /dev/null
@@ -142,7 +156,7 @@ EOF
         fi
     fi
     # Pass all material choices explicitly; do not inherit another image's local.
-    mkqnximage --type=qemu --arch=x86_64 --cpu=4 --ram=2G --hostname=reprieve \
+    mkqnximage --type=qemu --arch=x86_64 --cpu=4 --ram=2G --hostname="$hostname" \
         --graphics=no --secpol="$security" --policy="$policy" \
         --ssh-ident="$HOME/.ssh/id_ed25519.pub" --sshd-pregen=yes \
         --secure-procfs=no --sys-size=32 --data-size=256 --build=all

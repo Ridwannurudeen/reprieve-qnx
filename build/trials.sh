@@ -24,7 +24,7 @@ start_sup() {
   slay -f reprieved 2>/dev/null
   slay -f dumper 2>/dev/null
   rm -rf "$SPOOL"
-  $R_SUP ./reprieved "$SPOOL" > reprieved.out 2>&1 &
+  $R_SUP ./reprieved $R_CASES "$SPOOL" > reprieved.out 2>&1 &
   SUP=$!
   k=0
   while ! grep -q READY reprieved.out 2>/dev/null && [ $k -lt 100 ]; do sleep 0.05; k=$((k+1)); done
@@ -46,7 +46,7 @@ trial() { # $1 label, $2 mode(""/ledger), $3 tag stem, $4 delay_us, $5 ""/devctl
     tagfile=$3-$(printf '%02d' $i).id3
     $R_RADIO ./radio_rm $2 2>/dev/null & v=$!
     k=0; while [ ! -e /dev/radio ] && [ $k -lt 50 ]; do sleep 0.02; k=$((k+1)); done
-    ./radio_rm_write $tagfile $4 $5 2>&1 | grep -q "Bad message" && refused=$((refused+1))
+    $R_SEND ./radio_rm_write $tagfile $4 $5 2>&1 | grep -q "Bad message" && refused=$((refused+1))
     k=0; while kill -0 $v 2>/dev/null && [ $k -lt 50 ]; do sleep 0.04; k=$((k+1)); done
     if kill -0 $v 2>/dev/null; then
       kill $v 2>/dev/null; wait $v 2>/dev/null
@@ -87,9 +87,9 @@ trial() { # $1 label, $2 mode(""/ledger), $3 tag stem, $4 delay_us, $5 ""/devctl
 
 echo "== sanity: a good tag through /dev/radio, write then devctl, service stays up"
 $R_RADIO ./radio_rm & v=$!; sleep 0.3
-out=$(./radio_rm_write good.id3 -1 2>&1); echo "$out"
+out=$($R_SEND ./radio_rm_write good.id3 -1 2>&1); echo "$out"
 check "good tag write admitted" yes "$(echo "$out" | grep -q 'wrote' && echo yes)"
-out=$(./radio_rm_write good.id3 -1 devctl 2>&1); echo "$out"
+out=$($R_SEND ./radio_rm_write good.id3 -1 devctl 2>&1); echo "$out"
 check "good tag devctl admitted" yes "$(echo "$out" | grep -q 'devctl ok' && echo yes)"
 check "service stays up after good tags" yes "$(kill -0 $v 2>/dev/null && echo yes)"
 kill $v 2>/dev/null; wait $v 2>/dev/null

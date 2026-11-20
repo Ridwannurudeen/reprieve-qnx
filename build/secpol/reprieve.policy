@@ -7,13 +7,12 @@ type radio_rm_t;
 type radio_tuner_t;
 type tower_t;
 type headunit_t;
-type reprieve_probe_t;
 type reprieve_spool_t;
 type reprieve_spool_t__run;
 type secpolgen_t;
 
-# The operator runs test drivers, deploys files, signals children and assigns
-# types. No shipped component executes as this administrative login type.
+# The operator deploys files, signals children and assigns types.
+# No shipped component executes as this administrative login type.
 allow user_root_t self:ability { default_priv };
 allow user_root_t self:ability {
     nonroot spawn fork prot_exec map_fixed pgrp channel_connect
@@ -26,7 +25,7 @@ allow sshd_t self:ability { gain_priv:default_priv,channel_connect };
 
 # Executable mappings and anonymous mappings, including rewind's fixed restore.
 allow { reprieved_t reprieve_cases_t reprieve_herd_t radio_rm_t radio_tuner_t
-        tower_t headunit_t reprieve_probe_t } self:ability {
+        tower_t headunit_t } self:ability {
     nonroot prot_exec map_fixed
 };
 
@@ -40,11 +39,12 @@ allow reprieved_t self:ability {
     spawn           # exactly the case manager; its type is forced below
     spawn_setuid:1011 # isolate the case parser from daemon-owned evidence
     settypeid:reprieve_cases_t # authorize the forced child type transition
-    # Thread enumeration discovers blocked senders across the installed OS uids.
-    # UID 40 is the secure image's audit observer, absent from open-mode boot.
-    xprocess_query:0,15,20-22,24-25,29-30,33-34,37-38,40,43-44,47-48,1001,1009-1015
-    # Read the registered victim/probe and blocked regression/tuner senders.
-    xprocess_mem_read:0,1001,1009,1013
+    # handle_case enumerates every process's threads to discover blocked senders,
+    # including OS services and the UID 40 audit observer. Metadata only: none
+    # of these OS UIDs gains a memory-read grant.
+    xprocess_query:0,15,20-22,24-25,29-30,33-34,37-38,40,43-44,47-48,1009-1015
+    # Only the real tuner sender and registered radio victim's memory/code.
+    xprocess_mem_read:1009,1013
     channel_connect:reprieved_t,reprieve_spool_t,random_t
 };
 # Untrusted text is parsed by a child with no dumper or peer-memory privileges.
@@ -87,13 +87,6 @@ allow headunit_t self:ability {
     nonroot channel_connect:radio_rm_t
 };
 
-# A test-only service exercises actual restore writes and handle exhaustion.
-allow_attach reprieve_probe_t /dev/rprobe;
-allow reprieve_probe_t self:ability {
-    nonroot pathspace public_channel channel_connect:reprieved_t
-    xprocess_mem_read:1013 # rewind probe copies its own registered region
-};
-
 # The backing image is root:root 0600. Only this trusted filesystem driver can
 # open it; runtime users cannot bypass channel isolation through its raw bytes.
 allow_attach reprieve_spool_t { mount:/ /dev/reprieve0 /var/reprieve };
@@ -116,9 +109,6 @@ allow reprieve_spool_t__run self:ability {
 allow { fsevmgr_t fsevmgr_t__run } self:ability {
     nonroot channel_connect:reprieve_spool_t
 };
-# The pipe manager sends SIGPIPE to closed-reader pipeline writers across uids.
-allow { pipe_t pipe_t__run } self:ability { nonroot signal:13 };
-
 # Secure-image observer from the SDP's monitoring recipe: it never gets -t/-u
 # and starts AFTER secpolpush, so it cannot add privileges to the loaded policy.
 allow secpolgen_t self:ability {

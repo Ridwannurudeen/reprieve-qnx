@@ -33,7 +33,7 @@ for p in tower tuner headunit radio_rm reprieved dumper; do
 done
 rm -rf "$SPOOL" stop radio_exits.log reprieved.out radio_rm.out headunit.log tuner.log tower.log
 
-$R_SUP ./reprieved "$SPOOL" > reprieved.out 2>&1 &
+$R_SUP ./reprieved $R_CASES "$SPOOL" > reprieved.out 2>&1 &
 SUP=$!
 k=0
 while ! grep -q READY reprieved.out 2>/dev/null && [ $k -lt 100 ]; do sleep 0.05; k=$((k+1)); done
