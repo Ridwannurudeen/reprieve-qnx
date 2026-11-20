@@ -378,6 +378,87 @@ exits non-zero when a check fails:
   over the bound (`over_poison.id3`, 65,537 bytes) is refused with `EMSGSIZE`
   and the service stays up.
 
+## Thread-pool trials: which requests in flight become cases
+
+```sh
+bash build/run_pool_trials.sh [rounds]   # default 1
+```
+
+`build/build_pool.sh` builds `examples/pool_rm.c` four ways: `pool_rm` with no
+Reprieve, `pool_rm_door` (relinked, one door check), `pool_rm_ledger` (and a
+ledger slot per worker) and `pool_rm_fixed` (the parser bug fixed). It also
+builds `tools/rm_send`, a client that sends one file as one request and prints
+the answer. `build/pool_trials.sh` then runs on the guest. Its requests can park
+on a worker until released, so each scenario holds exactly the requests it
+wants in flight, and the poison faults only when the trial says so. The
+scenarios are:
+
+- capture only, with one request in flight
+- one door check, with one request in flight
+- one door check, with four requests in flight and one queued
+- the ledger, with four requests in flight and one queued
+- the ledger, with a sender that exits while its request is held
+- the ledger, with a server that answers the poison before parsing it, and one
+  or two other clients in flight
+
+Each check prints expected, got, and PASS or FAIL, and the suite exits non-zero
+when one fails. A plain relaunch loop restarts the service, and its exit
+statuses count the deaths independently of the supervisor.
+[PROTECT-YOURS.md](PROTECT-YOURS.md) explains what the scenarios show.
+
+## Turn a case into a regression test
+
+```sh
+python3 tools/case_to_test.py <exported case> <test.sh> --path /dev/radio [--devctl 0x...]
+sh <test.sh> ./your_build [args]
+```
+
+The tool runs on any host with Python 3 and needs no QNX SDK. It reads a case
+exported from `/dev/reprieve/cases/<n>` and checks it strictly: the format,
+every field once, the hex block, and the length and SHA-256 of the request. It
+refuses a case whose request may have been cut short, and a request that was
+not an I/O message. A `devctl` case needs its command number, `--devctl`,
+because a case does not carry it. The output is one POSIX `sh` script with the
+request inside it. On the guest, the script starts the build you name, sends
+the request once with `rm_send` (beside the script, or `RM_SEND`), and gives a
+verdict:
+
+- `PASS`, exit 0: the service answered and is still running
+- `FAIL`, exit 1: the service died
+- exit 2: no verdict
+
+It gives no verdict while a supervisor is running, since an armed door would
+refuse the request rather than test the build, nor when the path is already
+served.
+
+```sh
+bash build/run_case_test_trials.sh [rounds]   # default 1
+```
+
+This makes one real case per service on the guest: `/dev/radio` by `write()`,
+and `/dev/pool`. It exports both, generates the tests on this host, and checks
+that changed, cut-short, `raw`, command-less `devctl` and malformed cases get no
+test. Then it runs each test on the guest against the vulnerable and the fixed
+builds, and once with the supervisor up.
+
+## Evidence pack
+
+```sh
+bash build/run_evidence.sh [name]   # default demo
+```
+
+This builds the Herd tools and `tools/evidence_sign`, then runs
+`build/evidence_guest.sh` on the guest. In that run, a good tag passes, the
+poison kills the service once, the same bytes are refused, and a good tag
+passes again. Then a second supervisor on an empty spool receives the case over
+the Herd through a relay that keeps both streams. The first unit's key seals
+the pack. The script brings back the pack and the roster to
+`evidence/runs/<name>/` (gitignored); the private keys stay on the guest and
+are deleted there. It then checks the pack with `evidence/verify.py` under an
+emptied environment, runs the verifier's tests, and checks that the pack with
+one request byte changed fails. [evidence/README.md](../evidence/README.md)
+says what a pack proves and what it does not.
+
 ## Running the daemon directly
 
 ```sh
