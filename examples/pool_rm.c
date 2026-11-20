@@ -1,0 +1,215 @@
+/*
+ * A resource manager on the SDP's thread pool, the shape most QNX servers have:
+ * the worked example in docs/PROTECT-YOURS.md and the fixture build/pool_trials.sh
+ * drives to show which requests in flight become cases. It is not part of
+ * Reprieve: a stranger's server, with its own parser and its own planted bug.
+ *
+ * /dev/pool takes one write() per request, text lines of "key=value":
+ *   park=<name>   hold this request until a release: a request in flight
+ *   release=<x>   answer every parked request
+ *   go=<path>     hold until <path> exists, so a trial decides when the next
+ *                 line is parsed
+ *   ack=<x>       answer the client now and go on parsing, as a server that
+ *                 acknowledges a request before it does the work
+ * The planted bug: the parser writes through strchr()'s result, so a line with
+ * no '=' is a write through NULL (SIGSEGV).
+ *
+ * Built four ways (build/build_pool.sh), from this one file:
+ *   pool_rm         no Reprieve at all
+ *   pool_rm_door    -DPOOL_DOOR: libreprieve linked and one door check before the parse
+ *   pool_rm_ledger  -DPOOL_DOOR -DPOOL_LEDGER: and a ledger slot per worker thread
+ *   pool_rm_fixed   -DPOOL_FIXED: the parser checks for the '='
+ */
+#define THREAD_POOL_PARAM_T dispatch_context_t
+#include <errno.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/dispatch.h>
+#include <sys/iofunc.h>
+#include <unistd.h>
+#if defined(POOL_DOOR)
+#include "reprieve.h"
+#endif
+
+#define POOL_THREADS 4
+#define POOL_REQUEST_MAX 4096
+
+static resmgr_connect_funcs_t connect_funcs;
+static resmgr_io_funcs_t io_funcs;
+static iofunc_attr_t attr;
+
+static pthread_mutex_t park_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t park_cond = PTHREAD_COND_INITIALIZER;
+static unsigned release_gen;
+
+#if defined(POOL_LEDGER)
+/* One slot per worker. The pool never retires a worker (hi_water is maximum),
+ * so a slot claimed by a thread is never left holding a dead thread's tid. */
+static reprieve_slot_t slots[POOL_THREADS];
+static unsigned claimed;
+static __thread reprieve_slot_t *my_slot;
+#else
+static __thread unsigned char own[POOL_REQUEST_MAX];
+#endif
+/* The parse works on a copy: a ledger slot must still hold the request exactly
+ * as it arrived when the parser dies on it. */
+static __thread char work[POOL_REQUEST_MAX + 1];
+
+/* Where this worker receives its request: its own ledger slot, claimed on its
+ * first request, or a buffer of its own. */
+static unsigned char *request_buffer(void) {
+#if defined(POOL_LEDGER)
+    if (my_slot == NULL) {
+        my_slot = reprieve_claim(slots, __atomic_fetch_add(&claimed, 1, __ATOMIC_RELAXED));
+    }
+    return my_slot->data;
+#else
+    return own;
+#endif
+}
+
+static void park(const char *name) {
+    pthread_mutex_lock(&park_lock);
+    unsigned gen = release_gen;
+    fprintf(stderr, "pool_rm: parked %s\n", name);
+    while (gen == release_gen) {
+        pthread_cond_wait(&park_cond, &park_lock);
+    }
+    pthread_mutex_unlock(&park_lock);
+}
+
+static void release(void) {
+    pthread_mutex_lock(&park_lock);
+    release_gen++;
+    pthread_cond_broadcast(&park_cond);
+    pthread_mutex_unlock(&park_lock);
+}
+
+static void hold_until(const char *path) {
+    fprintf(stderr, "pool_rm: holding for %s\n", path);
+    while (access(path, F_OK) != 0) {
+        usleep(10000);
+    }
+}
+
+/* Apply each "key=value" line of one request (NUL-terminated, edited in place).
+ * *acked is set once the client has been answered. */
+static int apply(resmgr_context_t *ctp, char *text, size_t got, int *acked) {
+    char *save;
+    for (char *line = strtok_r(text, "\n", &save); line != NULL; line = strtok_r(NULL, "\n", &save)) {
+        char *eq = strchr(line, '=');
+#if defined(POOL_FIXED)
+        if (eq == NULL) {
+            return EINVAL;
+        }
+#endif
+        *eq = '\0';
+        const char *value = eq + 1;
+        if (strcmp(line, "park") == 0) {
+            park(value);
+        } else if (strcmp(line, "release") == 0) {
+            release();
+        } else if (strcmp(line, "go") == 0) {
+            hold_until(value);
+        } else if (strcmp(line, "ack") == 0 && !*acked) {
+            /* a failed reply means the writer has gone; the parse goes on either way */
+            MsgReply(ctp->rcvid, (long)got, NULL, 0);
+            *acked = 1;
+            fprintf(stderr, "pool_rm: acknowledged\n");
+        } else {
+            return EINVAL;
+        }
+    }
+    return EOK;
+}
+
+static int pool_write(resmgr_context_t *ctp, io_write_t *msg, RESMGR_OCB_T *ocb) {
+    int status = iofunc_write_verify(ctp, msg, ocb, NULL);
+    if (status != EOK) {
+        return status;
+    }
+    if ((msg->i.xtype & _IO_XTYPE_MASK) != _IO_XTYPE_NONE) {
+        return ENOSYS;
+    }
+    size_t nbytes = _IO_WRITE_GET_NBYTES(msg);
+    if (nbytes > POOL_REQUEST_MAX) {
+        return EMSGSIZE;
+    }
+    unsigned char *buf = request_buffer();
+    ssize_t got = resmgr_msgget(ctp, buf, nbytes, sizeof(msg->i));
+    if (got < 0) {
+        return errno;
+    }
+#if defined(POOL_LEDGER)
+    my_slot->len = (uint32_t)got;
+#endif
+#if defined(POOL_DOOR)
+    if (reprieve_door_check(buf, (size_t)got) != -1) {
+        return EBADMSG;
+    }
+#endif
+    memcpy(work, buf, (size_t)got);
+    work[got] = '\0';
+    int acked = 0;
+    status = apply(ctp, work, (size_t)got, &acked);
+    if (acked) {
+        return _RESMGR_NOREPLY;
+    }
+    if (status != EOK) {
+        return status;
+    }
+    _IO_SET_WRITE_NBYTES(ctp, got);
+    return EOK;
+}
+
+int main(void) {
+    dispatch_t *dpp = dispatch_create();
+    if (dpp == NULL) {
+        perror("dispatch_create");
+        return 1;
+    }
+    iofunc_func_init(_RESMGR_CONNECT_NFUNCS, &connect_funcs, _RESMGR_IO_NFUNCS, &io_funcs);
+    io_funcs.write = pool_write;
+    /* The default OCB lock holds the device's attribute for a whole handler, so
+     * one parked request would stop every other. The handlers touch no shared
+     * iofunc state, so requests run in parallel, as a pool server's do. */
+    io_funcs.lock_ocb = NULL;
+    io_funcs.unlock_ocb = NULL;
+    iofunc_attr_init(&attr, S_IFCHR | 0666, NULL, NULL);
+    resmgr_attr_t rattr;
+    memset(&rattr, 0, sizeof(rattr));
+    rattr.nparts_max = 1;
+    if (resmgr_attach(dpp, &rattr, "/dev/pool", _FTYPE_ANY, 0, &connect_funcs, &io_funcs, &attr) == -1) {
+        perror("resmgr_attach");
+        return 1;
+    }
+#if defined(POOL_LEDGER)
+    if (reprieve_register(slots, POOL_THREADS) == -1) {
+        perror("reprieve_register");
+        return 1;
+    }
+#endif
+    thread_pool_attr_t pool;
+    memset(&pool, 0, sizeof(pool));
+    pool.handle = dpp;
+    pool.context_alloc = dispatch_context_alloc;
+    pool.block_func = dispatch_block;
+    pool.unblock_func = dispatch_unblock;
+    pool.handler_func = dispatch_handler;
+    pool.context_free = dispatch_context_free;
+    pool.lo_water = 2;
+    pool.increment = 1;
+    pool.hi_water = POOL_THREADS;
+    pool.maximum = POOL_THREADS;
+    thread_pool_t *tp = thread_pool_create(&pool, POOL_FLAG_EXIT_SELF);
+    if (tp == NULL) {
+        perror("thread_pool_create");
+        return 1;
+    }
+    fprintf(stderr, "pool_rm: ready pid %d\n", getpid());
+    thread_pool_start(tp);
+    perror("thread_pool_start");
+    return 1;
+}
