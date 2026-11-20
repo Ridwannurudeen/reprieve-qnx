@@ -194,6 +194,20 @@ check "  cases, still" 2 $(cases)
 stop_holder
 stop_svc
 
+echo "== the ledger registration after a supervisor restart"
+start_sup fresh
+start_svc radio_rm ledger
+svc=$SVC
+send good.id3 -1 > /dev/null
+stop_sup
+start_sup
+sleep 0.5
+check "a hit-and-run poison after the restart" lost "$(send poison-14.id3 100)"
+died
+check "  the new supervisor has the ledger registration" 2 "$(grep -c "service: pid $svc registered" $LOG)"
+check "  recovered via the ledger, so it can read the slots" ledger "$(key 0 route)"
+stop_svc
+
 echo "== service slots are freed on every death"
 start_sup fresh
 start_svc radio_rm ledger

@@ -37,6 +37,24 @@ static int64_t now_ns(void) {
     return (int64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
 }
 
+/* Register the ledger slots with the supervisor this connection reaches.
+ * Returns 0, or -1 with door_err set. */
+static int door_register(int coid) {
+    reprieve_register_msg_t reg = {
+        .type = REPRIEVE_MSG_REGISTER,
+        .nslots = (uint16_t)door_nslots,
+        .stride = (uint32_t)sizeof(reprieve_slot_t),
+        .addr = (uint64_t)(uintptr_t)door_slots,
+    };
+    long r = MsgSend(coid, &reg, sizeof(reg), NULL, 0);
+    door_err = errno;
+    if (r == -1) {
+        return -1;
+    }
+    door_registered = true;
+    return 0;
+}
+
 /* Register the ledger slots if that has not happened, then ask the supervisor
  * for its refusal table and map it. A different table from the one mapped (a
  * new supervisor) replaces it; the old mapping is left alone, because another
@@ -48,32 +66,33 @@ static int door_subscribe(void) {
         door_err = errno;
         return -1;
     }
-    if (door_slots != NULL && !door_registered) {
-        reprieve_register_msg_t reg = {
-            .type = REPRIEVE_MSG_REGISTER,
-            .nslots = (uint16_t)door_nslots,
-            .stride = (uint32_t)sizeof(reprieve_slot_t),
-            .addr = (uint64_t)(uintptr_t)door_slots,
-        };
-        long r = MsgSend(coid, &reg, sizeof(reg), NULL, 0);
-        door_err = errno;
-        if (r == -1) {
-            name_close(coid);
-            return -1;
-        }
-        door_registered = true;
+    if (door_slots != NULL && !door_registered && door_register(coid) == -1) {
+        name_close(coid);
+        return -1;
     }
     reprieve_door_msg_t msg = {.type = REPRIEVE_MSG_DOOR};
     reprieve_door_reply_t rep;
     long r = MsgSend(coid, &msg, sizeof(msg), &rep, sizeof(rep));
     door_err = errno;
-    name_close(coid);
     if (r == -1) {
+        name_close(coid);
         return -1;
     }
     if (door != NULL && rep.handle == door_handle) {
+        name_close(coid);
         return 0; /* the table already mapped: nothing to do */
     }
+    /* A different table means a supervisor that was not running when this
+     * process registered: register the ledger slots with it too, so its crash
+     * path can still read them. (The first subscription has no old table and
+     * has just registered above.) */
+    if (door_handle != 0) {
+        door_registered = false;
+        if (door_slots != NULL) {
+            door_register(coid); /* the next tick retries if this fails */
+        }
+    }
+    name_close(coid);
     int fd = shm_open_handle((shm_handle_t)rep.handle, O_RDONLY);
     if (fd == -1) {
         door_err = errno;
