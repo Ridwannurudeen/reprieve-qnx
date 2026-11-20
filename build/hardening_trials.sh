@@ -112,35 +112,41 @@ digest() { grep "door: pid $1 subscribed" "$LOG" | tail -1 | sed -n 's/.*sha256 
 # The last "N of 64 slots used" the supervisor logged.
 used() { grep -o '[0-9]* of 64 slots used' "$LOG" | tail -1 | sed 's/ of .*//'; }
 
+# Plain mode on purpose: its door subscription happens on the first request, so
+# the file is already replaced when the supervisor would read the path - the
+# exact window this limit is about. The case must still be bound to the bytes the
+# process ran.
 echo "== the executable digest, not the file at the path"
 rm -rf swap
 mkdir -p swap
 cp radio_rm swap/radio_rm
 cp radio_rm_rebuilt swap/rebuilt
 start_sup fresh
-start_svc swap/radio_rm ledger
-first=$SVC
-digest_before=$(digest $first)
-check "the service subscribed with a digest" 64 "$(echo -n "$digest_before" | wc -c | tr -d ' ')"
-check "a good tag: admitted" ok "$(send good.id3 -1)"
+start_svc swap/radio_rm
 rm -f swap/radio_rm
 cp swap/rebuilt swap/radio_rm
 check "the file at that path is now a different program" differs "$(cmp -s swap/radio_rm radio_rm || echo differs)"
-check "poison under the running service: it dies" lost "$(send poison-11.id3 -1)"
+check "the first request, with the file already replaced: the service dies" lost "$(send poison-11.id3 -1)"
 died
 check "  case 0 armed" yes "$(key 0 armed)"
-check "  case 0 bound to the digest the process ran" "$digest_before" "$(key 0 binary-sha256)"
-start_svc swap/radio_rm ledger
-new=$SVC
-check "the replaced file's digest is a different one" differs \
-  "$( [ "$(digest $new)" != "$digest_before" ] && echo differs || echo same)"
-check "the same poison under the new bytes: not refused (they differ)" lost "$(send poison-11.id3 -1)"
+stop_svc
+start_svc radio_rm
+send good.id3 -1 > /dev/null
+running=$(digest $SVC)
+stop_svc
+start_svc swap/radio_rm
+send good.id3 -1 > /dev/null
+replaced=$(digest $SVC)
+stop_svc
+check "a service running those same bytes digests the same way" "$running" "$(key 0 binary-sha256)"
+check "  and the replaced file is a different program" differs   "$([ "$replaced" != "$running" ] && echo differs || echo same)"
+start_svc swap/radio_rm
+check "the poison under the replaced bytes: not refused (a different program)" lost "$(send poison-11.id3 -1)"
 died
-check "  its own case is bound to the new digest" differs \
-  "$( [ "$(key 1 binary-sha256)" != "$(key 0 binary-sha256)" ] && echo differs || echo same)"
-start_svc swap/radio_rm ledger
+check "  its own case is bound to those bytes" "$replaced" "$(key 1 binary-sha256)"
+start_svc swap/radio_rm
 send_n 3 poison-11.id3 -1
-check "restarted on the new bytes: refused" 3 $refused
+check "restarted on the replaced bytes: refused" 3 $refused
 stop_svc
 
 echo "== a service that starts before the supervisor"
