@@ -109,8 +109,10 @@ identities:
 | Tower | `tower_t` | `1014:1014` |
 | Head unit | `headunit_t` | `1015:1015` |
 
-The supervisor's child type is forced by `default_spawn_type`; its spawn
-attributes give the parser its separate UID. The shared spool group permits
+The supervisor's child type is forced by `default_spawn_type`;
+`runtime_types.sh` passes `-c 1011:1010` to select the parser credentials through
+spawn attributes. Without `-c`, the parser inherits the daemon's credentials.
+The shared spool group permits
 reading evidence and appending to the log. The parser cannot modify evidence
 files or remove them from the supervisor-owned directory. The group-writable
 import node permits the Herd to submit cases without granting it the spool.
@@ -345,7 +347,7 @@ exits non-zero when a check fails:
 ## Running the daemon directly
 
 ```sh
-reprieved [spool_dir]     # default spool: /var/reprieve
+reprieved [-c uid:gid] [spool_dir]     # default spool: /var/reprieve
 ```
 
 The stock `/system/bin/dumper` holds the dumper slot; stop it (`slay dumper`)
@@ -355,6 +357,14 @@ supervisor writes `reprieved.log`, `case-<n>.bin` (the recovered request) and
 numbering past any cases already there and re-arms the door from the records. It
 starts `reprieve-cases` from its own directory; that process exits when the
 supervisor does.
+
+`-c uid:gid` sets the case parser's real, effective and saved user/group IDs,
+including when it restarts after a fault. IDs must be decimal integers in the
+target's nonnegative signed 32-bit range. Malformed or duplicate options fail
+before creating the spool or registering the dumper. With no option, the child
+inherits credentials regardless of the daemon's UID. The selected credentials
+must have read access to the spool and append access to its log; the deployment
+policy must authorize that credential change.
 
 ## Run the fleet demo: two vehicles, one tower
 

@@ -30,7 +30,7 @@ trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 
 start_sup() {
-    $R_SUP ./reprieved "$SPOOL/$1" > herd-supervisor.out 2>&1 < /dev/null &
+    $R_SUP ./reprieved $R_CASES "$SPOOL/$1" > herd-supervisor.out 2>&1 < /dev/null &
     SUP=$!
     k=0
     while { ! grep -q READY herd-supervisor.out 2>/dev/null || [ ! -e /dev/reprieve/import ]; } && [ "$k" -lt 100 ]; do

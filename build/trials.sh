@@ -24,7 +24,7 @@ start_sup() {
   slay -f reprieved 2>/dev/null
   slay -f dumper 2>/dev/null
   rm -rf "$SPOOL"
-  $R_SUP ./reprieved "$SPOOL" > reprieved.out 2>&1 &
+  $R_SUP ./reprieved $R_CASES "$SPOOL" > reprieved.out 2>&1 &
   SUP=$!
   k=0
   while ! grep -q READY reprieved.out 2>/dev/null && [ $k -lt 100 ]; do sleep 0.05; k=$((k+1)); done

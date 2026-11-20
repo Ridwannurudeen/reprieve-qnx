@@ -91,7 +91,7 @@ chmod 750 "$SPOOL" || exit 1
 printf 'secpol denial fixture\n' > "$SPOOL/protected" || exit 1
 chown 1010:1010 "$SPOOL/protected" || exit 1
 chmod 640 "$SPOOL/protected" || exit 1
-$R_SUP ./reprieved "$SPOOL" > secpol-denials-supervisor.out 2>&1 &
+$R_SUP ./reprieved $R_CASES "$SPOOL" > secpol-denials-supervisor.out 2>&1 &
 SUP=$!
 k=0
 while { ! grep -q READY secpol-denials-supervisor.out || [ ! -e /dev/reprieve/import ]; } && [ "$k" -lt 100 ]; do

@@ -27,7 +27,7 @@ start_sup() { # $1 "fresh" empties the spool first
   slay -f dumper 2>/dev/null
   k=0; while [ -e /dev/reprieve/import ] && [ $k -lt 50 ]; do sleep 0.02; k=$((k+1)); done
   [ "$1" = fresh ] && rm -rf "$SPOOL"
-  $R_SUP ./reprieved "$SPOOL" > reprieved.out 2>&1 &
+  $R_SUP ./reprieved $R_CASES "$SPOOL" > reprieved.out 2>&1 &
   SUP=$!
   k=0
   while { ! grep -q READY reprieved.out 2>/dev/null || [ ! -e /dev/reprieve/import ]; } && [ $k -lt 100 ]; do
