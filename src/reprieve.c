@@ -4,6 +4,7 @@
 #include <fcntl.h>
 #include <pthread.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <string.h>
 #include <sys/dispatch.h>
 #include <sys/mman.h>
@@ -24,12 +25,13 @@
 static const reprieve_door_table_t *door; /* the mapped table, or NULL */
 static uint8_t door_binary[32];
 static int door_err;
-static uint64_t door_handle;        /* handle of the table mapped above */
+static uint64_t door_id;            /* the supervisor whose table is mapped, or 0 */
+static uint64_t door_reg_id;        /* the supervisor this process registered its slots with, or 0 */
 static int64_t door_next_try;       /* CLOCK_MONOTONIC ns: no try before this */
 static int door_busy;               /* one thread is asking the supervisor */
 static reprieve_slot_t *door_slots; /* what reprieve_register() handed over */
 static unsigned door_nslots;
-static bool door_registered;        /* the supervisor knows the slots */
+static bool door_registered;        /* a registration has succeeded at least once */
 
 static int64_t now_ns(void) {
     struct timespec ts;
@@ -55,22 +57,26 @@ static int door_register(int coid) {
     return 0;
 }
 
-/* Register the ledger slots if that has not happened, then ask the supervisor
- * for its refusal table and map it. A different table from the one mapped (a
- * new supervisor) replaces it; the old mapping is left alone, because another
- * thread may be reading it, and one table per supervisor restart is small.
- * Returns 0 once a table is mapped, or -1 with door_err set. */
+/* Whether a table's header describes a table this supervisor made. */
+static bool door_header_ok(const reprieve_door_table_t *t, uint64_t id) {
+    return t->magic == REPRIEVE_DOOR_MAGIC && t->version == REPRIEVE_DOOR_VERSION &&
+           t->capacity == REPRIEVE_DOOR_MAX && t->id == id;
+}
+
+/* Register the ledger slots with this supervisor if they are not registered
+ * with it yet, then ask it for the refusal table. A reply with no handle means
+ * the table this process holds is already this supervisor's: nothing is mapped,
+ * no registration is sent and the digest is not read again. A different
+ * supervisor's table replaces the one held at the same addresses, so a process
+ * maps the table once and holds exactly one table mapping however often the
+ * supervisor restarts. Returns 0 once a table is mapped, or -1 with door_err. */
 static int door_subscribe(void) {
     int coid = name_open(REPRIEVE_SUP_NAME, 0);
     if (coid == -1) {
         door_err = errno;
         return -1;
     }
-    if (door_slots != NULL && !door_registered && door_register(coid) == -1) {
-        name_close(coid);
-        return -1;
-    }
-    reprieve_door_msg_t msg = {.type = REPRIEVE_MSG_DOOR};
+    reprieve_door_msg_t msg = {.type = REPRIEVE_MSG_DOOR, .known_id = door_id};
     reprieve_door_reply_t rep;
     long r = MsgSend(coid, &msg, sizeof(msg), &rep, sizeof(rep));
     door_err = errno;
@@ -78,46 +84,53 @@ static int door_subscribe(void) {
         name_close(coid);
         return -1;
     }
-    if (door != NULL && rep.handle == door_handle) {
-        name_close(coid);
-        return 0; /* the table already mapped: nothing to do */
-    }
-    /* A different table means a supervisor that was not running when this
-     * process registered: register the ledger slots with it too, so its crash
-     * path can still read them. (The first subscription has no old table and
-     * has just registered above.) */
-    if (door_handle != 0) {
-        door_registered = false;
-        if (door_slots != NULL) {
-            door_register(coid); /* the next tick retries if this fails */
-        }
+    /* The subscribe itself gave this supervisor a service entry, so a rewind
+     * report is authorized from here on; the slots are what a crash needs, and
+     * a supervisor that started after this process has none of them. */
+    if (door_slots != NULL && door_reg_id != rep.id && door_register(coid) == 0) {
+        door_reg_id = rep.id;
     }
     name_close(coid);
+    if (rep.handle == 0) {
+        return 0; /* the table already held is this supervisor's */
+    }
     int fd = shm_open_handle((shm_handle_t)rep.handle, O_RDONLY);
     if (fd == -1) {
         door_err = errno;
         return -1;
     }
+    /* Check the header through the descriptor first: a reply that is not a
+     * table must not cost this process the one it holds. */
+    reprieve_door_table_t hdr;
     struct stat st;
-    if (fstat(fd, &st) == -1 || st.st_size < (off_t)sizeof(reprieve_door_table_t)) {
+    if (fstat(fd, &st) == -1 || st.st_size < (off_t)sizeof(reprieve_door_table_t) ||
+        pread(fd, &hdr, offsetof(reprieve_door_table_t, entry), 0) !=
+            (ssize_t)offsetof(reprieve_door_table_t, entry) ||
+        !door_header_ok(&hdr, rep.id)) {
         door_err = EINVAL;
         close(fd);
         return -1;
     }
-    const reprieve_door_table_t *t = mmap(NULL, sizeof(*t), PROT_READ, MAP_SHARED, fd, 0);
+    const reprieve_door_table_t *cur = __atomic_load_n(&door, __ATOMIC_ACQUIRE);
+    int flags = MAP_SHARED;
+    if (cur != NULL) {
+        flags |= MAP_FIXED; /* measured: same addresses, one mapping, new table */
+    }
+    const reprieve_door_table_t *t = mmap((void *)cur, sizeof(*t), PROT_READ, flags, fd, 0);
     door_err = errno;
     close(fd);
     if (t == MAP_FAILED) {
         return -1;
     }
-    if (t->magic != REPRIEVE_DOOR_MAGIC || t->version != REPRIEVE_DOOR_VERSION || t->capacity != REPRIEVE_DOOR_MAX) {
+    if (!door_header_ok(t, rep.id)) {
         door_err = EINVAL;
         munmap((void *)t, sizeof(*t));
+        __atomic_store_n(&door, (const reprieve_door_table_t *)NULL, __ATOMIC_RELEASE);
         return -1;
     }
     /* the digest first: a reader has it before the table it is compared against */
     memcpy(door_binary, rep.binary_sha256, sizeof(door_binary));
-    door_handle = rep.handle;
+    door_id = rep.id;
     __atomic_store_n(&door, t, __ATOMIC_RELEASE);
     return 0;
 }
@@ -196,6 +209,7 @@ int reprieve_register(reprieve_slot_t *slots, unsigned nslots) {
     door_slots = slots;
     door_nslots = nslots;
     door_registered = false;
+    door_reg_id = 0;
     __atomic_store_n(&door_next_try, 0, __ATOMIC_RELAXED);
     /* best effort: a supervisor that is not up yet is picked up by the door
      * tick, and until then the service admits as it would without Reprieve */
@@ -218,6 +232,7 @@ int reprieve_unregister(void) {
     errno = saved;
     if (r != -1) {
         door_registered = false;
+        door_reg_id = 0;
     }
     return r == -1 ? -1 : 0;
 }

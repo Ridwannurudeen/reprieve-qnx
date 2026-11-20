@@ -74,17 +74,21 @@ reprieve_slot_t *reprieve_claim(reprieve_slot_t *slots, unsigned index);
  * Entries are only ever appended: the supervisor fills an entry, then publishes
  * it by storing count with release order.
  *
- * The subscription is checked again at a bounded rate (a few times a second,
- * never once per request), because the supervisor may not have been running
- * when the service started, or may have restarted since: each check asks for
- * the table again and remaps it if the supervisor now has a different one. A
- * service therefore follows a restarted supervisor's table, including the cases
- * that supervisor re-armed, without restarting itself.
+ * Every table carries the identity of the supervisor that made it (a random
+ * 64-bit id chosen at start, also in the reply), so a subscriber that already
+ * holds the current table says so in its message and gets no handle, no digest
+ * and no log line back: a refresh against the same supervisor costs one small
+ * message. When the id changes the supervisor has restarted, and the service
+ * maps the new table over the old one's addresses, so a process holds exactly
+ * one table mapping for its whole life however often the supervisor restarts.
+ * A request in flight during that replacement reads entries of one table or the
+ * other (never a mixture that matches: every entry it could return belongs to
+ * this same executable), so the swap cannot turn a refusal into an admit.
  */
 #define REPRIEVE_MSG_IMPORT 0x5252 /* reprieve-cases -> reprieved: store a validated case */
 #define REPRIEVE_MSG_DOOR 0x5253   /* subscribe to the refusal table */
 #define REPRIEVE_DOOR_MAGIC 0x52504452u /* "RPDR" */
-#define REPRIEVE_DOOR_VERSION 1
+#define REPRIEVE_DOOR_VERSION 2
 #define REPRIEVE_DOOR_MAX 256
 
 typedef struct {
@@ -99,6 +103,8 @@ typedef struct {
     uint32_t magic;
     uint32_t version;
     uint32_t capacity;
+    uint32_t pad;
+    uint64_t id;                 /* the supervisor that made this table; never 0 */
     uint32_t count;
     reprieve_door_entry_t entry[REPRIEVE_DOOR_MAX];
 } reprieve_door_table_t;
@@ -106,10 +112,13 @@ typedef struct {
 typedef struct {
     uint16_t type; /* REPRIEVE_MSG_DOOR */
     uint16_t pad;
+    uint64_t known_id; /* the table this process holds, or 0 for none */
 } reprieve_door_msg_t;
 
 typedef struct {
-    uint64_t handle; /* shm_handle_t, read-only, bound to the subscriber's pid */
+    uint64_t id;     /* the supervisor's identity, also in the table header */
+    uint64_t handle; /* shm_handle_t, read-only, bound to the subscriber's pid;
+                        0 when the subscriber already holds this table */
     uint8_t binary_sha256[32];
 } reprieve_door_reply_t;
 

@@ -23,10 +23,13 @@
  * fault, the service is alive, and the case is recorded and armed the same way
  * before the reply lets the service answer its sender.
  * Services subscribe to the refusal table by message (REPRIEVE_MSG_DOOR); the
- * supervisor digests the subscriber's running executable then, never during a
- * hold. One table entry per service, keyed by pid and the kernel's start time,
- * so a pid handed out again inherits nothing; an entry whose process is gone is
- * freed on the next look-up.
+ * supervisor digests the subscriber's running executable at its first
+ * subscription, never during a hold, and keeps that digest for the life of the
+ * process. One table entry per service, keyed by pid and the kernel's start
+ * time, so a pid handed out again inherits nothing; an entry whose process is
+ * gone is freed on the next look-up. Each table and reply carries this
+ * supervisor's identity (64 random bits at start), so a subscriber that already
+ * holds the current table is answered with one message and no new handle.
  * It also runs reprieve-cases, the /dev/reprieve resource manager, as a separate
  * process: untrusted case files are parsed there, not here, and only that child
  * may hand the supervisor a case to import (REPRIEVE_MSG_IMPORT).
@@ -59,6 +62,7 @@
 #include <sys/stat.h>
 #include <sys/states.h>
 #include <sys/uio.h>
+#include <time.h>
 #include <unistd.h>
 #include "reprieve.h"
 #include "sha256.h"
@@ -81,6 +85,10 @@ static int log_fd = -1;
 
 static reprieve_door_table_t *door;
 static int door_fd = -1;
+static uint64_t door_id; /* this supervisor's identity, in the table header and
+                            in every reply: a subscriber compares it before it
+                            maps anything, so a refresh against this same
+                            supervisor costs no handle and no digest */
 static uint8_t known[MAX_KNOWN][32]; /* executable digests seen on this machine */
 static int nknown;
 static char cases_path[PATH_MAX];
@@ -580,6 +588,28 @@ static void add_known(const uint8_t h[32]) {
     memcpy(known[nknown++], h, 32);
 }
 
+/* This supervisor's identity: 64 random bits where the guest has them, and the
+ * start time and pid otherwise. Two supervisors must never share one: a
+ * subscriber that already holds a table is told to keep it, so an identity a
+ * previous run could repeat would leave it holding a dead supervisor's table.
+ * 0 is never an identity; it is what a subscriber sends with no table. */
+static uint64_t new_door_id(void) {
+    uint64_t id = 0;
+    int f = open("/dev/urandom", O_RDONLY);
+    if (f != -1) {
+        if (read(f, &id, sizeof(id)) != (ssize_t)sizeof(id)) {
+            id = 0;
+        }
+        close(f);
+    }
+    if (id == 0) {
+        struct timespec ts;
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        id = ((uint64_t)ts.tv_sec << 32) ^ (uint64_t)ts.tv_nsec ^ ((uint64_t)getpid() << 16);
+    }
+    return id == 0 ? 1 : id;
+}
+
 static int door_init(void) {
     door_fd = shm_open(SHM_ANON, O_RDWR | O_CREAT, 0600);
     if (door_fd == -1) {
@@ -594,9 +624,11 @@ static int door_init(void) {
     if (door == MAP_FAILED) {
         return -1;
     }
+    door_id = new_door_id();
     door->magic = REPRIEVE_DOOR_MAGIC;
     door->version = REPRIEVE_DOOR_VERSION;
     door->capacity = REPRIEVE_DOOR_MAX;
+    door->id = door_id;
     door->count = 0;
     return 0;
 }
@@ -742,33 +774,42 @@ static int exec_digest(pid_t pid, uint8_t out[32]) {
 }
 
 /* A service subscribes to the door: digest the executable it is running (from
- * its own memory, here at subscription, never during a hold), and reply with a
- * read-only handle to the table that only that pid can open. Returns EOK once
- * replied, or an errno to reply with. */
-static int serve_door(rcvid_t rcvid, pid_t pid) {
+ * its own memory, at its first subscription, never during a hold), and reply
+ * with a read-only handle to the table that only that pid can open. A
+ * subscriber that already holds this supervisor's table (known_id) is answered
+ * without minting a handle, re-reading the digest or logging: its table is
+ * still this supervisor's, and the next restart changes the id. Returns EOK
+ * once replied, or an errno to reply with. */
+static int serve_door(rcvid_t rcvid, pid_t pid, uint64_t known_id) {
     uint64_t start_time;
-    uint8_t bin[32];
     if (!proc_identity(pid, &start_time)) {
         return ESRCH;
-    }
-    if (exec_digest(pid, bin) == -1) {
-        return errno;
     }
     reprieve_service_t *s = svc_acquire(services, SVC_SLOTS, pid, start_time, true, svc_alive);
     if (s == NULL) {
         return ENOSPC;
     }
+    /* the digest of a live process's code never changes: read it once */
+    if (!s->hashed) {
+        if (exec_digest(pid, s->binary) == -1) {
+            return errno;
+        }
+        s->hashed = true;
+        add_known(s->binary);
+    }
+    reprieve_door_reply_t rep = {.id = door_id};
+    memcpy(rep.binary_sha256, s->binary, 32);
+    if (known_id == door_id) {
+        MsgReply(rcvid, EOK, &rep, sizeof(rep));
+        return EOK;
+    }
     shm_handle_t h;
     if (shm_create_handle(door_fd, pid, O_RDONLY, &h, 0) == -1) {
         return errno;
     }
-    s->hashed = true;
-    memcpy(s->binary, bin, 32);
-    add_known(bin);
-    reprieve_door_reply_t rep = {.handle = (uint64_t)h};
-    memcpy(rep.binary_sha256, bin, 32);
+    rep.handle = (uint64_t)h;
     char hex[65];
-    sha256_hex(bin, hex);
+    sha256_hex(s->binary, hex);
     dprintf(log_fd, "  door: pid %d subscribed; executable sha256 %s; %u of %d slots used\n", pid, hex,
             svc_used(services, SVC_SLOTS, svc_alive), SVC_SLOTS);
     MsgReply(rcvid, EOK, &rep, sizeof(rep));
@@ -1132,6 +1173,7 @@ int main(int argc, char **argv) {
             uint16_t type;
             reprieve_register_msg_t reg;
             reprieve_import_msg_t imp;
+            reprieve_door_msg_t door;
             reprieve_rewound_msg_t rew;
             char raw[64];
         } msg;
@@ -1205,7 +1247,11 @@ int main(int argc, char **argv) {
                     svc_used(services, SVC_SLOTS, svc_alive), SVC_SLOTS);
             MsgReply(rcvid, EOK, NULL, 0);
         } else if (msg.type == REPRIEVE_MSG_DOOR) {
-            int err = serve_door(rcvid, info.pid);
+            if (info.msglen < (long)sizeof(msg.door)) {
+                MsgError(rcvid, EINVAL);
+                continue;
+            }
+            int err = serve_door(rcvid, info.pid, msg.door.known_id);
             if (err != EOK) {
                 MsgError(rcvid, err);
             }
