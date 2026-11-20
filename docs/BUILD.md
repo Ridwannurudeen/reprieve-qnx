@@ -218,7 +218,27 @@ exits non-zero when a check fails:
 - **A service that starts before the supervisor.** A case is made first; then a
   service starts with no supervisor (it now starts and admits), the supervisor
   comes back and re-arms the spool, and the still-running service refuses the
-  poison without restarting.
+  poison without restarting. The trial waits for the service's subscription line
+  before it sends the poison, and checks the head unit's counts either side: the
+  poison is refused *at the door* (one more door refusal) and *not rewound* (the
+  rewind count unchanged), so a rewound request cannot pass for a refused one.
+- **A refresh in a window.** `rewind_probe`'s `s` request sleeps 150 ms inside its
+  rewind window, longer than the door's 100 ms retry interval, so the door check
+  after it always finds a refresh due: it must return without asking (a message
+  would close the window) and without keeping the door's one-at-a-time flag. With
+  no supervisor that request is admitted; when the supervisor starts, the
+  service's next dispatch still subscribes, which is what a lost flag would make
+  impossible.
+- **A refresh costs nothing.** Ten seconds of steady traffic through a service
+  that already refuses the poison: exactly one subscription, exactly one ledger
+  registration and the same mapping count as before the traffic (read from
+  `/proc/<pid>/pmap`), and the poison is still refused at the end. A refresh that
+  mapped the table again would add one 20 KiB mapping every 250 ms and log every
+  time.
+- **An unopened handle is retried.** `door_handle_probe` injects resource
+  exhaustion (`EAGAIN`, `EMFILE`, `ENFILE`, `ENOMEM`) into handle opens, then opens
+  the real handle. The supervisor must log one subscription and one registration
+  throughout. Only `ESRCH` permits discarding a handle that no longer exists.
 - **A restarted supervisor.** A rewind-enabled service rewinds a poison; the
   supervisor is killed and started again (re-arming the case); the running
   service still refuses it, then rewinds a *new* poison, which can only have been
@@ -467,25 +487,42 @@ and the parse.
   blocked on the dead service. A hit-and-run sender has gone by then, so its
   identity is `unknown`. On an image without a security policy the type id is 0.
 - **How the table reaches the service:** `reprieved` keeps one anonymous
-  shared-memory table. A service subscribes by message (`reprieve_register()`
-  does it; otherwise the first door check does). `reprieved` then digests the
-  subscriber's running executable and replies with a `shm_create_handle()` handle
-  that only that pid can open, read-only. Entries are only appended: an entry is
-  written, then `count` is published with release order. The service maps the
-  table read-only, checks magic, version and capacity against the object's real
-  size, and clamps `count`. If it cannot subscribe or the table is bad, the door
-  admits everything, which is how a service behaves without Reprieve.
+  shared-memory table, stamped with its identity: 64 random bits chosen at start
+  (from `/dev/urandom`, or the start time and pid where it is not available),
+  written into the table header and into every reply. A service subscribes by
+  message (`reprieve_register()` does it; otherwise the first door check does)
+  and sends the id of the table it already holds. `reprieved` then digests the
+  subscriber's running executable, once per process, and replies with a
+  `shm_create_handle()` handle that only that pid can open, read-only. A reply
+  with no handle means "the table you hold is mine": nothing is mapped, nothing
+  is re-registered, no digest is read and nothing is logged, so a refresh against
+  the same supervisor costs one small message. Entries are only appended: an
+  entry is written, then `count` is published with release order. The service
+  checks magic, version, capacity and the id through the descriptor before
+  mapping anything, then maps read-only and clamps `count`. A handle the service
+  cannot open is kept and opened on the next try rather than asking for another:
+  unconsumed handles count against the creator's `RLIMIT_SHM_HANDLES_NP`
+  allowance. Opening consumes the handle. The library retains it on resource
+  exhaustion and requests another only if `ESRCH` says it no longer exists, so
+  failed opens cannot accumulate handles in the supervisor. If it cannot
+  subscribe or the table is bad, the door admits everything, which is how a
+  service behaves without Reprieve.
 - **The subscription is kept, not tried once.** A service that started before the
   supervisor, or one whose supervisor restarted, would otherwise keep an open
   door for the rest of its life. The door check therefore asks for the table
-  again at most every 250 ms (100 ms while it has none), and remaps when the
-  supervisor now has a different table: a running service follows a restarted
-  supervisor, including the cases that supervisor re-armed from the spool, and
-  needs no restart of its own. The admit path itself costs one clock read per
-  request, never a message. A replaced table's old mapping is left mapped (one
-  per supervisor restart): another thread may still be reading it. With rewind
-  enabled, the ask happens between windows (`reprieve_rewind_dispatch()`), never
-  inside one, because a message would close the window.
+  again at most every 250 ms (100 ms while it has none): a running service
+  follows a restarted supervisor, including the cases that supervisor re-armed
+  from the spool, and needs no restart of its own. When the identity differs the
+  new table is mapped separately. A write lock waits for current readers before
+  publishing the table and its digest and unmapping the old table. A check holds
+  the read lock for its whole traversal, so it cannot mix entries from different
+  tables. There are at most two mappings during replacement and one afterwards;
+  a refresh maps nothing at all. The admit path costs a clock read and a read
+  lock per request, never a message. With rewind enabled, the ask
+  happens between windows (`reprieve_rewind_dispatch()`), never inside one,
+  because a message would close the window; a check inside a window returns
+  without taking the door's one-at-a-time flag, so a handler that outlives the
+  retry interval cannot stop the door asking later.
 - **The service table.** One entry per process that registered a ledger slot or
   subscribed, keyed by pid *and* the kernel's start time for that process. A pid
   the kernel hands out again cannot match an old entry, so a new process never

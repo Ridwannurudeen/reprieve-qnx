@@ -11,6 +11,10 @@
 #                           a different program to the door
 #   before the supervisor   a service that starts first begins to refuse when
 #                           the supervisor comes up, without restarting
+#   a refresh in a window   a door check inside a rewind window that finds a
+#                           refresh due must not stop the door asking later
+#   a refresh costs nothing ten seconds of steady traffic: one subscription, one
+#                           registration, one table mapping, still refusing
 #   a restarted supervisor  a running service follows the new table: a case armed
 #                           only after the restart refuses its request
 #   service slots           more than 64 kill-and-restart cycles leave the table
@@ -64,8 +68,10 @@ alive() { kill -0 $1 2>/dev/null && echo yes || echo no; }
 
 # The service's status line, read by a short-lived client; sets ST.
 status() {
-  ./headunit 50 > status.log 2>&1 & h=$!
-  sleep 0.3
+  ./headunit 1000 > status.log 2>&1 & h=$!
+  # The screen is flushed after the poll. Stop during the long sleep after it,
+  # not during a later devctl, where SIGTERM could manufacture an "up=0".
+  k=0; while ! grep -q 'head unit reconnects:' status.log && [ $k -lt 100 ]; do sleep 0.02; k=$((k+1)); done
   kill -TERM $h 2>/dev/null; wait $h 2>/dev/null
   ST=$(grep '^HEADUNIT' status.log | tail -1)
 }
@@ -111,7 +117,6 @@ same() { cmp -s "$SPOOL/case-$1.bin" $2 && echo same || echo differs; }
 digest() { grep "door: pid $1 subscribed" "$LOG" | tail -1 | sed -n 's/.*sha256 \([0-9a-f]*\).*/\1/p'; }
 # The last "N of 64 slots used" the supervisor logged.
 used() { grep -o '[0-9]* of 64 slots used' "$LOG" | tail -1 | sed 's/ of .*//'; }
-
 # Door subscriptions, ledger registrations and mappings of one process.
 subs() { c=$(grep -c "door: pid $1 subscribed" "$LOG" 2>/dev/null); echo "${c:-0}"; }
 regs() { c=$(grep -c "service: pid $1 registered" "$LOG" 2>/dev/null); echo "${c:-0}"; }
@@ -182,9 +187,28 @@ start_holder
 check "rewind on, no supervisor: a good tag is admitted" ok "$(send good.id3 -1)"
 check "  and another, after the retry interval" ok "$(sleep 0.3; send good.id3 -1)"
 start_sup
-sleep 0.5
-check "the poison: refused by the rewind service that started first" refused "$(send poison-12.id3 -1)"
+# The running service asks for the new table at its next dispatch. Wait for that
+# subscription, so the poison meets a table: without it the poison would be
+# rewound instead of refused, and the two must not be confused below.
+k=0; while [ "$(subs $early)" -lt 1 ] && [ $k -lt 100 ]; do sleep 0.05; k=$((k+1)); done
+check "the rewind service that started first subscribed to the new supervisor" 1 "$(subs $early)"
 check "  and it is still the same process" yes "$(alive $early)"
+status
+refused_before=$(field "$ST" refused)
+rewound_before=$(field "$ST" rewound)
+check "  the status poll reached that same process" "$early" "$(field "$ST" pid)"
+check "  no request has been rewound" 0 "$rewound_before"
+check "the poison: refused by the rewind service that started first" refused "$(send poison-12.id3 -1)"
+status
+check "  the service answers the status poll" 1 "$(field "$ST" up)"
+check "  it was refused at the door, once" 1 "$(( $(field "$ST" refused) - refused_before ))"
+check "  and not rewound at all" "$rewound_before" "$(field "$ST" rewound)"
+check "  and it is still the same process" yes "$(alive $early)"
+if [ "$(alive $early)" != yes ]; then
+  echo "-- early rewind service output"; cat radio_rm.out
+  echo "-- early rewind supervisor log"; cat "$LOG"
+  echo "-- early rewind holder output"; cat holder.log
+fi
 stop_holder
 stop_svc
 
