@@ -1,5 +1,8 @@
-"""Write ID3v2.3 test tags: good.id3 (valid), poison.id3 (CVE-2017-11550 trigger) and
-big_poison.id3 (the same trigger behind a 6,000-byte title, larger than a 2 KB receive buffer).
+"""Write ID3v2.3 test tags: good.id3 (valid), poison.id3 (CVE-2017-11550 trigger),
+big_poison.id3 (the same trigger behind a 6,000-byte title, larger than a 2 KB
+receive buffer), max_poison.id3 (the trigger in a request of 65,535 bytes, just
+under the service's 65,536-byte request limit) and over_poison.id3 (one byte
+over that limit, which the service must refuse).
 
 The poison tag has a TYER frame whose text-encoding byte is 0x05, which no encoding
 uses. id3_parse_string() returns NULL and id3_compat_fixup() hands it to
@@ -25,11 +28,19 @@ def tag(frames: bytes) -> bytes:
     return b"ID3\x03\x00\x00" + syncsafe + frames
 
 
+def sized_poison(total: int) -> bytes:
+    """The trigger in a tag of exactly `total` bytes: the title carries the rest."""
+    head = 10 + 11 + 10 + 1 + len(b"2017")  # tag, TIT2, TYER header, encoding, year
+    return tag(frame(b"TIT2", b"\x00" + b"N" * (total - head)) + frame(b"TYER", b"\x052017"))
+
+
 out = sys.argv[1] if len(sys.argv) > 1 else "."
 tags = {
     "good.id3": tag(frame(b"TIT2", b"\x00Night Drive") + frame(b"TYER", b"\x002017")),
     "poison.id3": tag(frame(b"TIT2", b"\x00Night Drive") + frame(b"TYER", b"\x052017")),
     "big_poison.id3": tag(frame(b"TIT2", b"\x00" + b"N" * 6000) + frame(b"TYER", b"\x052017")),
+    "max_poison.id3": sized_poison(65535),
+    "over_poison.id3": sized_poison(65537),
 }
 for i in range(20):
     title = b"Night Drive %02d" % i

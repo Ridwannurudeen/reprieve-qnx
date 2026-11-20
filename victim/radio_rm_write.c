@@ -16,8 +16,9 @@
 #include <string.h>
 #include <unistd.h>
 #include "radio.h"
+#include "reprieve.h"
 
-static unsigned char buf[8192];
+static unsigned char buf[REPRIEVE_REQUEST_MAX + 1]; /* one byte over the service's limit, to try it */
 static size_t n;
 static int fd;
 static int use_devctl;
@@ -49,6 +50,11 @@ int main(int argc, char **argv) {
         return 1;
     }
     n = fread(buf, 1, sizeof(buf), f);
+    if (n == sizeof(buf) && fgetc(f) != EOF) {
+        fprintf(stderr, "%s: larger than one request plus one byte\n", argv[1]);
+        fclose(f);
+        return 1;
+    }
     fclose(f);
     long delay_us = atol(argv[2]);
     use_devctl = argc > 3 && strcmp(argv[3], "devctl") == 0;

@@ -42,7 +42,6 @@
 #include "reprieve.h"
 #include "sha256.h"
 
-#define CASE_FILE_MAX 65536
 #define CASE_LINE_MAX 320
 #define CASE_KEYS_MAX 64
 #define META_MAX 4096
@@ -163,7 +162,7 @@ static int build_case_file(int c, char **out, size_t *outlen) {
     if (strncmp(meta, META_TAG, taglen) != 0 || meta[mn - 1] != '\n') {
         return EINVAL;
     }
-    unsigned char request[REPRIEVE_LEDGER_BYTES];
+    unsigned char request[REPRIEVE_REQUEST_MAX];
     snprintf(path, sizeof(path), "%s/case-%d.bin", spool_dir, c);
     ssize_t bn = read_file(path, request, sizeof(request));
     if (bn < 0) {
@@ -206,7 +205,7 @@ static int hexval(char ch) {
 }
 
 struct parsed {
-    unsigned char request[REPRIEVE_LEDGER_BYTES];
+    unsigned char request[REPRIEVE_REQUEST_MAX];
     size_t reqlen;
     uint8_t request_sha[32];
     uint8_t binary_sha[32];
@@ -270,7 +269,7 @@ static int parse_case_file(const char *text, size_t len, struct parsed *p, const
                 return EINVAL;
             }
             if (p->reqlen + k > sizeof(p->request)) {
-                *why = "a request longer than 8192 bytes";
+                *why = "a request longer than 65536 bytes";
                 return EINVAL;
             }
             for (size_t j = 0; j < k; j++) {
@@ -340,14 +339,14 @@ static int parse_case_file(const char *text, size_t len, struct parsed *p, const
     }
     long declared = 0;
     for (size_t i = 0; i < bytes_len; i++) {
-        if (bytes_v[i] < '0' || bytes_v[i] > '9' || (i == 0 && bytes_v[i] == '0') || i >= 4) {
-            *why = "request-bytes is not a number from 1 to 8192";
+        if (bytes_v[i] < '0' || bytes_v[i] > '9' || (i == 0 && bytes_v[i] == '0') || i >= 5) {
+            *why = "request-bytes is not a number from 1 to 65536";
             return EINVAL;
         }
         declared = declared * 10 + (bytes_v[i] - '0');
     }
-    if (declared < 1 || declared > REPRIEVE_LEDGER_BYTES) {
-        *why = "request-bytes is not a number from 1 to 8192";
+    if (declared < 1 || declared > REPRIEVE_REQUEST_MAX) {
+        *why = "request-bytes is not a number from 1 to 65536";
         return EINVAL;
     }
     if ((size_t)declared != p->reqlen) {
@@ -522,12 +521,12 @@ static int io_write(resmgr_context_t *ctp, io_write_t *msg, RESMGR_OCB_T *ocb) {
         return ENOSYS;
     }
     size_t nbytes = _IO_WRITE_GET_NBYTES(msg);
-    if (o->len + nbytes > CASE_FILE_MAX) {
+    if (o->len + nbytes > REPRIEVE_CASE_FILE_MAX) {
         o->len = 0;
-        log_line("  import rejected: a case file over 65536 bytes\n");
+        log_line("  import rejected: a case file over %d bytes\n", REPRIEVE_CASE_FILE_MAX);
         return EFBIG;
     }
-    if (o->buf == NULL && (o->buf = malloc(CASE_FILE_MAX)) == NULL) {
+    if (o->buf == NULL && (o->buf = malloc(REPRIEVE_CASE_FILE_MAX)) == NULL) {
         return ENOMEM;
     }
     ssize_t got = resmgr_msgget(ctp, o->buf + o->len, nbytes, sizeof(msg->i));

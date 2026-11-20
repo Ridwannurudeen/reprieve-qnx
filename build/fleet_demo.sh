@@ -132,7 +132,7 @@ REJECTED the body does not decrypt
 REJECTED File exists
 REJECTED bad signature
 REJECTED bad signature
-REJECTED size 65537 outside 1 to 65536
+REJECTED size 270337 outside 1 to 270336
 REJECTED the peer closed
 REJECTED File exists
 STORED"
@@ -144,7 +144,7 @@ REJECTED Invalid argument" ;;
 REJECTED Bad message" ;;
     reject-ENOENT-*) expected="$expected
 REJECTED No such file or directory" ;;
-    # over 64 KiB: the sender will not send it, so nothing reaches the receiver
+    # over the case-file limit: the sender will not send it, so nothing reaches the receiver
     reject-EFBIG-*) ;;
     # no final end line: refused before the import sees it
     reject-ATCLOSE-*) expected="$expected

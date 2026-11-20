@@ -14,14 +14,22 @@
  *      (case-N.meta: sender, binary hash, route, bytes, digest, status) to the
  *      spool, fsynced, before letting termination continue
  *      (_PROC_COREDUMP_CONT_TERM);
- *   4. arms the door: appends the request's digest, bound to the hash of the
- *      executable that died, to the refusal table services check before parsing.
+ *   4. arms the door: appends the request's digest, bound to the digest of the
+ *      executable that died - read from that process's own mapped code, never
+ *      from a file at a path - to the refusal table services check before
+ *      parsing.
  * A service that rewinds a fault in place (reprieve_rewind_enable) reports it by
  * message instead (REPRIEVE_MSG_REWOUND): no dumper event fires for a handled
  * fault, the service is alive, and the case is recorded and armed the same way
  * before the reply lets the service answer its sender.
  * Services subscribe to the refusal table by message (REPRIEVE_MSG_DOOR); the
- * supervisor hashes the subscriber's executable then, never during a hold.
+ * supervisor digests the subscriber's running executable at its first
+ * subscription, never during a hold, and keeps that digest for the life of the
+ * process. One table entry per service, keyed by pid and the kernel's start
+ * time, so a pid handed out again inherits nothing; an entry whose process is
+ * gone is freed on the next look-up. Each table and reply carries this
+ * supervisor's identity (64 random bits at start), so a subscriber that already
+ * holds the current table is answered with one message and no new handle.
  * It also runs reprieve-cases, the /dev/reprieve resource manager, as a separate
  * process: untrusted case files are parsed there, not here, and only that child
  * may hand the supervisor a case to import (REPRIEVE_MSG_IMPORT).
@@ -31,6 +39,7 @@
  * Usage: reprieved [spool_dir]   (default /var/reprieve)
  */
 #include <dirent.h>
+#include <elfdefinitions.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -49,40 +58,43 @@
 #include <sys/neutrino.h>
 #include <sys/procfs.h>
 #include <sys/procmsg.h>
+#include <sys/procmgr.h>
 #include <sys/stat.h>
 #include <sys/states.h>
 #include <sys/uio.h>
+#include <time.h>
 #include <unistd.h>
 #include "reprieve.h"
 #include "sha256.h"
+#include "svcslot.h"
 
 #define DUMP_PULSE_CODE _PULSE_CODE_MINAVAIL
+#define DEATH_PULSE_CODE (_PULSE_CODE_MINAVAIL + 1)
 #define MAX_PARTS 16
-#define MAX_SERVICES 64
 #define MAX_KNOWN 64
 #define META_MAX 4096
 
 extern char **environ;
 
-static char req[REPRIEVE_LEDGER_BYTES];
+/* One request, plus the I/O header the client route reads in front of it: a
+ * write() reaches the supervisor's client read as one message, header and
+ * payload together, and the payload alone must still fit REPRIEVE_REQUEST_MAX. */
+static char req[REPRIEVE_REQUEST_MAX + 64];
 static char spool_dir[256];
 static int log_fd = -1;
 
 static reprieve_door_table_t *door;
 static int door_fd = -1;
-static uint8_t known[MAX_KNOWN][32]; /* executable hashes seen on this machine */
+static uint64_t door_id; /* this supervisor's identity, in the table header and
+                            in every reply: a subscriber compares it before it
+                            maps anything, so a refresh against this same
+                            supervisor costs no handle and no digest */
+static uint8_t known[MAX_KNOWN][32]; /* executable digests seen on this machine */
 static int nknown;
 static char cases_path[PATH_MAX];
 static pid_t cases_pid;
 
-static struct service {
-    pid_t pid;
-    uint64_t addr;
-    uint32_t stride;
-    uint16_t nslots;
-    bool hashed; /* binary holds the executable's SHA-256, taken at subscription */
-    uint8_t binary[32];
-} services[MAX_SERVICES];
+static reprieve_service_t services[SVC_SLOTS];
 
 /* Everything case-N.meta says about one case. */
 struct case_record {
@@ -123,6 +135,21 @@ static int register_dumper_event(int coid) {
     return MsgSend(PROCMGR_COID, &msg, sizeof(msg), NULL, 0);
 }
 
+/* The process manager can tell every registrant when a process dies. Ask for
+ * that on the channel the dumper event already uses: a service killed by a
+ * signal, or one that exits without unregistering, frees its slot then and
+ * there; the look-up sweep remains the backstop if the event cannot be
+ * registered. */
+static int register_death_event(int coid) {
+    struct sigevent ev;
+    SIGEV_PULSE_INIT(&ev, coid, -1, DEATH_PULSE_CODE, 0);
+    SIGEV_MAKE_UPDATEABLE(&ev);
+    if (MsgRegisterEvent(&ev, SYSMGR_COID) == -1) {
+        return -1;
+    }
+    return procmgr_event_notify(PROCMGR_EVENT_PROCESS_DEATH, &ev);
+}
+
 static int cont_term(pid64_t pid) {
     proc_coredump_t msg;
     memset(&msg, 0, sizeof(msg));
@@ -133,17 +160,51 @@ static int cont_term(pid64_t pid) {
     return MsgSend(PROCMGR_COID, &msg, sizeof(msg), NULL, 0);
 }
 
-static struct service *find_service(pid_t pid, bool create) {
-    struct service *free_slot = NULL;
-    for (int i = 0; i < MAX_SERVICES; i++) {
-        if (services[i].pid == pid) {
-            return &services[i];
-        }
-        if (services[i].pid == 0 && free_slot == NULL) {
-            free_slot = &services[i];
-        }
+/* A recorded process is the same service only while that pid still belongs to
+ * the process that started then: a pid the kernel hands out again is a
+ * different process, and inherits neither the ledger nor the executable digest. */
+static bool svc_alive(pid_t pid, uint64_t start_time) {
+    debug_process_t info;
+    if (introspection_get_proc_info((pid64_t)pid, &info) != 0) {
+        return false;
     }
-    return create ? free_slot : NULL;
+    return (uint64_t)info.start_time == start_time;
+}
+
+/* The kernel's start time for a live process: the half of the key a message
+ * cannot supply. */
+static bool proc_identity(pid_t pid, uint64_t *start_time) {
+    debug_process_t info;
+    if (introspection_get_proc_info((pid64_t)pid, &info) != 0) {
+        return false;
+    }
+    *start_time = (uint64_t)info.start_time;
+    return true;
+}
+
+/* The live process's own entry, if it has one. */
+static reprieve_service_t *service_of(pid_t pid) {
+    uint64_t start_time;
+    if (!proc_identity(pid, &start_time)) {
+        return NULL;
+    }
+    return svc_find(services, SVC_SLOTS, pid, start_time, svc_alive);
+}
+
+/* Free the entry of a process the process manager says has died. The pulse
+ * carries the pid, and no new process can be given it before this runs, so a
+ * match is the process that died; an entry already free, or already cleared by
+ * the crash path, is left alone. */
+static void service_died(pid_t pid) {
+    for (unsigned i = 0; i < SVC_SLOTS; i++) {
+        if (services[i].pid != pid) {
+            continue;
+        }
+        memset(&services[i], 0, sizeof(services[i]));
+        dprintf(log_fd, "  service: pid %d died; slot freed; %u of %d slots used\n", pid,
+                svc_used(services, SVC_SLOTS, svc_alive), SVC_SLOTS);
+        return;
+    }
 }
 
 /* introspection_read_process_memory can return fewer bytes than asked for on a
@@ -233,7 +294,7 @@ static long strip_io_header(char *buf, long n, const char **kind) {
 
 /* Ledger route: the slot owned by the faulting thread. */
 static long read_from_ledger(pid64_t dead, unsigned fault_tid, char *out, size_t outsz, int *slot_out) {
-    struct service *s = find_service((pid_t)(dead & 0xffffffff), false);
+    reprieve_service_t *s = service_of((pid_t)(dead & 0xffffffff));
     if (s == NULL) {
         return -1;
     }
@@ -527,6 +588,28 @@ static void add_known(const uint8_t h[32]) {
     memcpy(known[nknown++], h, 32);
 }
 
+/* This supervisor's identity: 64 random bits where the guest has them, and the
+ * start time and pid otherwise. Two supervisors must never share one: a
+ * subscriber that already holds a table is told to keep it, so an identity a
+ * previous run could repeat would leave it holding a dead supervisor's table.
+ * 0 is never an identity; it is what a subscriber sends with no table. */
+static uint64_t new_door_id(void) {
+    uint64_t id = 0;
+    int f = open("/dev/urandom", O_RDONLY);
+    if (f != -1) {
+        if (read(f, &id, sizeof(id)) != (ssize_t)sizeof(id)) {
+            id = 0;
+        }
+        close(f);
+    }
+    if (id == 0) {
+        struct timespec ts;
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        id = ((uint64_t)ts.tv_sec << 32) ^ (uint64_t)ts.tv_nsec ^ ((uint64_t)getpid() << 16);
+    }
+    return id == 0 ? 1 : id;
+}
+
 static int door_init(void) {
     door_fd = shm_open(SHM_ANON, O_RDWR | O_CREAT, 0600);
     if (door_fd == -1) {
@@ -541,9 +624,11 @@ static int door_init(void) {
     if (door == MAP_FAILED) {
         return -1;
     }
+    door_id = new_door_id();
     door->magic = REPRIEVE_DOOR_MAGIC;
     door->version = REPRIEVE_DOOR_VERSION;
     door->capacity = REPRIEVE_DOOR_MAX;
+    door->id = door_id;
     door->count = 0;
     return 0;
 }
@@ -628,54 +713,105 @@ static int exe_path(pid_t pid, char *out, size_t outsz) {
     return 0;
 }
 
-static int hash_file(const char *path, uint8_t out[32]) {
-    int f = open(path, O_RDONLY);
-    if (f == -1) {
+/* The digest of the executable a process is running: its ELF header and its
+ * executable (read-only, code) segments exactly as they are mapped in that
+ * process, read with the Introspection API. A file replaced at the same path
+ * after the process started changes nothing here, which is what the door binds
+ * a refusal to. A writable segment is not part of it: it is relocated state,
+ * not the program. */
+static int exec_digest(pid_t pid, uint8_t out[32]) {
+    debug_process_t info;
+    Elf64_Ehdr eh;
+    if (introspection_get_proc_info((pid64_t)pid, &info) != 0 ||
+        read_mem_full(pid, (uintptr_t)info.base_address, &eh, sizeof(eh)) != (int)sizeof(eh) ||
+        memcmp(eh.e_ident, ELFMAG, SELFMAG) != 0 || eh.e_ident[EI_CLASS] != ELFCLASS64 ||
+        eh.e_ident[EI_DATA] != ELFDATA2LSB || eh.e_phentsize != sizeof(Elf64_Phdr) || eh.e_phnum == 0 ||
+        eh.e_phnum > 32) {
+        errno = ENOEXEC;
+        return -1;
+    }
+    Elf64_Phdr ph[32];
+    size_t phlen = (size_t)eh.e_phnum * sizeof(Elf64_Phdr);
+    if (read_mem_full(pid, (uintptr_t)(info.base_address + eh.e_phoff), ph, phlen) != (int)phlen) {
+        errno = ENOEXEC;
         return -1;
     }
     sha256_ctx ctx;
     sha256_init(&ctx);
-    char buf[4096];
-    ssize_t n;
-    while ((n = read(f, buf, sizeof(buf))) > 0) {
-        sha256_update(&ctx, buf, (size_t)n);
+    sha256_update(&ctx, "REPRIEVE-EXEC 1", 15);
+    sha256_update(&ctx, eh.e_ident, EI_NIDENT); /* class, data, version: the ABI it runs */
+    static unsigned char chunk[65536];
+    unsigned segments = 0;
+    for (int i = 0; i < eh.e_phnum; i++) {
+        const Elf64_Phdr *p = &ph[i];
+        if (p->p_type != PT_LOAD || (p->p_flags & PF_X) == 0) {
+            continue;
+        }
+        sha256_update(&ctx, &p->p_vaddr, sizeof(p->p_vaddr));
+        sha256_update(&ctx, &p->p_filesz, sizeof(p->p_filesz));
+        sha256_update(&ctx, &p->p_memsz, sizeof(p->p_memsz));
+        sha256_update(&ctx, &p->p_flags, sizeof(p->p_flags));
+        uintptr_t at = (uintptr_t)(info.base_address + p->p_vaddr);
+        size_t left = (size_t)p->p_filesz;
+        while (left > 0) {
+            size_t want = left < sizeof(chunk) ? left : sizeof(chunk);
+            int n = read_mem_full(pid, at, chunk, want);
+            if (n <= 0) {
+                return -1;
+            }
+            sha256_update(&ctx, chunk, (size_t)n);
+            at += (size_t)n;
+            left -= (size_t)n;
+        }
+        segments++;
     }
-    int saved = errno;
-    close(f);
-    if (n < 0) {
-        errno = saved;
+    if (segments == 0) {
+        errno = ENOEXEC;
         return -1;
     }
     sha256_final(&ctx, out);
     return 0;
 }
 
-/* A service subscribes to the door: hash its executable (here, at subscription,
- * never during a hold), and reply with a read-only handle to the table that
- * only that pid can open. Returns EOK once replied, or an errno to reply with. */
-static int serve_door(rcvid_t rcvid, pid_t pid) {
-    char exe[PATH_MAX];
-    uint8_t bin[32];
-    if (exe_path(pid, exe, sizeof(exe)) == -1 || hash_file(exe, bin) == -1) {
-        return errno;
+/* A service subscribes to the door: digest the executable it is running (from
+ * its own memory, at its first subscription, never during a hold), and reply
+ * with a read-only handle to the table that only that pid can open. A
+ * subscriber that already holds this supervisor's table (known_id) is answered
+ * without minting a handle, re-reading the digest or logging: its table is
+ * still this supervisor's, and the next restart changes the id. Returns EOK
+ * once replied, or an errno to reply with. */
+static int serve_door(rcvid_t rcvid, pid_t pid, uint64_t known_id) {
+    uint64_t start_time;
+    if (!proc_identity(pid, &start_time)) {
+        return ESRCH;
     }
-    struct service *s = find_service(pid, true);
+    reprieve_service_t *s = svc_acquire(services, SVC_SLOTS, pid, start_time, true, svc_alive);
     if (s == NULL) {
         return ENOSPC;
+    }
+    /* the digest of a live process's code never changes: read it once */
+    if (!s->hashed) {
+        if (exec_digest(pid, s->binary) == -1) {
+            return errno;
+        }
+        s->hashed = true;
+        add_known(s->binary);
+    }
+    reprieve_door_reply_t rep = {.id = door_id};
+    memcpy(rep.binary_sha256, s->binary, 32);
+    if (known_id == door_id) {
+        MsgReply(rcvid, EOK, &rep, sizeof(rep));
+        return EOK;
     }
     shm_handle_t h;
     if (shm_create_handle(door_fd, pid, O_RDONLY, &h, 0) == -1) {
         return errno;
     }
-    s->pid = pid;
-    s->hashed = true;
-    memcpy(s->binary, bin, 32);
-    add_known(bin);
-    reprieve_door_reply_t rep = {.handle = (uint64_t)h};
-    memcpy(rep.binary_sha256, bin, 32);
+    rep.handle = (uint64_t)h;
     char hex[65];
-    sha256_hex(bin, hex);
-    dprintf(log_fd, "  door: pid %d subscribed; %s sha256 %s\n", pid, exe, hex);
+    sha256_hex(s->binary, hex);
+    dprintf(log_fd, "  door: pid %d subscribed; executable sha256 %s; %u of %d slots used\n", pid, hex,
+            svc_used(services, SVC_SLOTS, svc_alive), SVC_SLOTS);
     MsgReply(rcvid, EOK, &rep, sizeof(rep));
     return EOK;
 }
@@ -761,7 +897,7 @@ static void release_cases(pid64_t dead) {
  * everything about the process and the fault. */
 static void record_case(int c, struct case_record *rec, const char *route, long n, int fd) {
     rec->route = route != NULL ? route : "none";
-    struct service *s = find_service(rec->pid, false);
+    reprieve_service_t *s = service_of(rec->pid);
     if (s != NULL && s->hashed) {
         rec->hashed = true;
         memcpy(rec->binary, s->binary, 32);
@@ -788,7 +924,7 @@ static void record_case(int c, struct case_record *rec, const char *route, long 
     } else if (!saved) {
         rec->arming = "the request could not be written to the spool";
     } else if (rec->truncated) {
-        rec->arming = "the request filled the 8192-byte buffer and may be cut short";
+        rec->arming = "the request was longer than the buffer it was read into and may be cut short";
     } else if (!rec->hashed) {
         rec->arming = "the executable's hash is unknown: it never subscribed to the door";
     } else if (door->count == REPRIEVE_DOOR_MAX) {
@@ -858,6 +994,10 @@ static void handle_case(int c, pid64_t dead) {
                     if (n > 0) {
                         const char *kind;
                         n = strip_io_header(req, n, &kind);
+                        if (n > (long)REPRIEVE_REQUEST_MAX) {
+                            n = (long)REPRIEVE_REQUEST_MAX;
+                            rec.truncated = true;
+                        }
                         if (kind != NULL) {
                             dprintf(fd, "  %s header stripped; payload %ld bytes\n", kind, n);
                             client_io = strcmp(kind, "io_write") == 0 ? "write" : "devctl";
@@ -882,14 +1022,16 @@ static void handle_case(int c, pid64_t dead) {
         memset(req, 0, sizeof(req));
         n = read_from_ledger(dead, ftid, req, sizeof(req), &slot);
         dprintf(fd, "  ledger: slot %d, read %ld bytes\n", slot, n);
-        rec.truncated = n == (long)sizeof(req);
+        /* the ledger slot is REPRIEVE_REQUEST_MAX bytes and the service refuses
+         * a longer request, so this route never sees a cut-short request */
+        rec.truncated = false;
         if (n > 0) {
             route = "ledger";
         }
     }
     rec.io = route != NULL && strcmp(route, "client") == 0 ? client_io : "unknown";
     record_case(c, &rec, route, n, fd);
-    struct service *s = find_service(rec.pid, false);
+    reprieve_service_t *s = service_of(rec.pid);
     if (s != NULL) {
         memset(s, 0, sizeof(*s));
     }
@@ -914,7 +1056,7 @@ static const char *io_name(uint16_t type) {
  * lets the service answer its sender; the service is neither released nor
  * forgotten. Returns EOK, or an errno for the service. */
 static int rewound_case(rcvid_t rcvid, const struct _msg_info *info, const reprieve_rewound_msg_t *m, int c) {
-    if (find_service(info->pid, false) == NULL) {
+    if (service_of(info->pid) == NULL) {
         return EPERM;
     }
     if (m->len > sizeof(req) || info->srcmsglen != (long)(sizeof(*m) + m->len)) {
@@ -941,7 +1083,9 @@ static int rewound_case(rcvid_t rcvid, const struct _msg_info *info, const repri
     /* the sender from the service's own receive record; gone if it hit and ran */
     rec.sender_pid = m->sender_pid;
     rec.sender_known = m->sender_pid > 0 && introspection_get_proc_info(m->sender_pid, &rec.sender) == 0;
-    rec.truncated = m->len == sizeof(req);
+    /* the service's slot is REPRIEVE_REQUEST_MAX bytes and it refuses a longer
+     * request, so a rewound request is never cut short here */
+    rec.truncated = false;
     record_case(c, &rec, m->len > 0 ? "rewind" : NULL, (long)m->len, fd);
     return EOK;
 }
@@ -1015,6 +1159,10 @@ int main(int argc, char **argv) {
         }
         return 1;
     }
+    if (register_death_event(coid) == -1) {
+        dprintf(log_fd, "  process-death events not available: %s; a dead service's slot is freed on the next look-up\n",
+                strerror(errno));
+    }
     spawn_cases();
     printf("reprieved: holding the dumper slot; spool %s; next case %d\nREADY\n", spool_dir, c);
     fflush(stdout);
@@ -1025,6 +1173,7 @@ int main(int argc, char **argv) {
             uint16_t type;
             reprieve_register_msg_t reg;
             reprieve_import_msg_t imp;
+            reprieve_door_msg_t door;
             reprieve_rewound_msg_t rew;
             char raw[64];
         } msg;
@@ -1045,6 +1194,8 @@ int main(int argc, char **argv) {
                 } else {
                     handle_case(c++, dead);
                 }
+            } else if (msg.pulse.code == DEATH_PULSE_CODE) {
+                service_died((pid_t)msg.pulse.value.sival_int);
             }
             continue;
         }
@@ -1056,15 +1207,21 @@ int main(int argc, char **argv) {
                 MsgError(rcvid, EINVAL);
                 continue;
             }
-            struct service *s = find_service(info.pid, true);
+            uint64_t start_time;
+            if (!proc_identity(info.pid, &start_time)) {
+                MsgError(rcvid, ESRCH);
+                continue;
+            }
+            reprieve_service_t *s = svc_acquire(services, SVC_SLOTS, info.pid, start_time, true, svc_alive);
             if (s == NULL) {
                 MsgError(rcvid, ENOSPC);
                 continue;
             }
-            s->pid = info.pid;
             s->addr = msg.reg.addr;
             s->stride = msg.reg.stride;
             s->nslots = msg.reg.nslots;
+            dprintf(log_fd, "  service: pid %d registered %u ledger slot(s); %u of %d slots used\n", info.pid,
+                    msg.reg.nslots, svc_used(services, SVC_SLOTS, svc_alive), SVC_SLOTS);
             MsgReply(rcvid, EOK, NULL, 0);
         } else if (msg.type == REPRIEVE_MSG_REWOUND) {
             if (info.msglen < (long)sizeof(msg.rew)) {
@@ -1080,14 +1237,21 @@ int main(int argc, char **argv) {
             int32_t num = c++;
             MsgReply(rcvid, EOK, &num, sizeof(num));
         } else if (msg.type == REPRIEVE_MSG_UNREGISTER) {
-            /* a clean exit: free the entry, which otherwise only a crash does */
-            struct service *s = find_service(info.pid, false);
+            /* a clean exit: free the entry now, and any later look-up frees one
+             * whose process died without saying so */
+            reprieve_service_t *s = service_of(info.pid);
             if (s != NULL) {
                 memset(s, 0, sizeof(*s));
             }
+            dprintf(log_fd, "  service: pid %d unregistered; %u of %d slots used\n", info.pid,
+                    svc_used(services, SVC_SLOTS, svc_alive), SVC_SLOTS);
             MsgReply(rcvid, EOK, NULL, 0);
         } else if (msg.type == REPRIEVE_MSG_DOOR) {
-            int err = serve_door(rcvid, info.pid);
+            if (info.msglen < (long)sizeof(msg.door)) {
+                MsgError(rcvid, EINVAL);
+                continue;
+            }
+            int err = serve_door(rcvid, info.pid, msg.door.known_id);
             if (err != EOK) {
                 MsgError(rcvid, err);
             }

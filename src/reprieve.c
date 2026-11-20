@@ -4,68 +4,214 @@
 #include <fcntl.h>
 #include <pthread.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <string.h>
 #include <sys/dispatch.h>
 #include <sys/mman.h>
 #include <sys/neutrino.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 #include "sha256.h"
 
-static const reprieve_door_table_t *door;
+/* A subscribed service asks for the table again this often: the supervisor may
+ * have restarted, and a restarted one has a different table holding the cases
+ * it re-armed. A service without a table tries again this often, so one that
+ * started before the supervisor begins to refuse soon after it comes up. The
+ * admit path costs one clock read per request, never a message. */
+#define DOOR_REFRESH_MS 250
+#define DOOR_RETRY_MS 100
+
+static const reprieve_door_table_t *door; /* the mapped table, or NULL */
+static pthread_rwlock_t door_lock = PTHREAD_RWLOCK_INITIALIZER;
 static uint8_t door_binary[32];
 static int door_err;
-static pthread_once_t door_once = PTHREAD_ONCE_INIT;
+static uint64_t door_id;            /* the supervisor whose table is mapped, or 0 */
+static uint64_t door_reg_id;        /* the supervisor this process registered its slots with, or 0 */
+static shm_handle_t door_held;      /* a handle given but not opened yet, or 0 */
+static uint64_t door_held_id;       /* the supervisor whose table that handle carries */
+static uint8_t door_held_binary[32]; /* that table's executable digest, from the reply */
+static int64_t door_next_try;       /* CLOCK_MONOTONIC ns: no try before this */
+static int door_busy;               /* one thread is asking the supervisor */
+static reprieve_slot_t *door_slots; /* what reprieve_register() handed over */
+static unsigned door_nslots;
+static bool door_registered;        /* a registration has succeeded at least once */
 
-/* Map the refusal table read-only. The handle opens only for this pid and only
- * read-only, and the table is checked against the size of the object actually
- * mapped, so a bad or stale table can make the door admit, never fault. */
-static void door_subscribe(void) {
-    int coid = name_open(REPRIEVE_SUP_NAME, 0);
-    if (coid == -1) {
-        door_err = errno;
-        return;
-    }
-    reprieve_door_msg_t msg = {.type = REPRIEVE_MSG_DOOR};
-    reprieve_door_reply_t rep;
-    long r = MsgSend(coid, &msg, sizeof(msg), &rep, sizeof(rep));
+static int64_t now_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
+}
+
+/* Register the ledger slots with the supervisor this connection reaches.
+ * Returns 0, or -1 with door_err set. */
+static int door_register(int coid) {
+    reprieve_register_msg_t reg = {
+        .type = REPRIEVE_MSG_REGISTER,
+        .nslots = (uint16_t)door_nslots,
+        .stride = (uint32_t)sizeof(reprieve_slot_t),
+        .addr = (uint64_t)(uintptr_t)door_slots,
+    };
+    long r = MsgSend(coid, &reg, sizeof(reg), NULL, 0);
     door_err = errno;
-    name_close(coid);
     if (r == -1) {
-        return;
+        return -1;
     }
-    int fd = shm_open_handle((shm_handle_t)rep.handle, O_RDONLY);
+    door_registered = true;
+    return 0;
+}
+
+/* Whether a table's header describes a table this supervisor made. */
+static bool door_header_ok(const reprieve_door_table_t *t, uint64_t id) {
+    return t->magic == REPRIEVE_DOOR_MAGIC && t->version == REPRIEVE_DOOR_VERSION &&
+           t->capacity == REPRIEVE_DOOR_MAX && t->id == id;
+}
+
+/* Register the ledger slots with this supervisor if they are not registered
+ * with it yet, then ask it for the refusal table. A reply with no handle means
+ * the table this process holds is already this supervisor's: nothing is mapped,
+ * no registration is sent and the digest is not read again. A different
+ * supervisor's table replaces the one held after its readers finish, so a
+ * process keeps one table mapping however often the supervisor restarts.
+ * A handle that could not be opened is kept and opened on
+ * the next try instead of asking for another, so a process has at most one
+ * unopened handle at a time. Returns 0 once a table is mapped, or -1 with
+ * door_err. */
+static int door_subscribe(void) {
+    reprieve_door_reply_t rep;
+    memset(&rep, 0, sizeof(rep));
+    int fd = -1;
+    if (door_held != 0) {
+        /* Unopened handles count against their creator's allowance. Retry this
+         * one after resource exhaustion instead of asking for another. */
+        fd = shm_open_handle(door_held, O_RDONLY);
+        if (fd == -1) {
+            door_err = errno;
+            if (errno != ESRCH) {
+                return -1; /* still exists: open this one later */
+            }
+            door_held = 0; /* the object went with the supervisor that made it */
+        } else {
+            rep.id = door_held_id;
+            memcpy(rep.binary_sha256, door_held_binary, sizeof(rep.binary_sha256));
+            door_held = 0; /* opening consumes the handle, even if mapping fails */
+        }
+    }
     if (fd == -1) {
+        int coid = name_open(REPRIEVE_SUP_NAME, 0);
+        if (coid == -1) {
+            door_err = errno;
+            return -1;
+        }
+        reprieve_door_msg_t msg = {.type = REPRIEVE_MSG_DOOR, .known_id = door_id};
+        long r = MsgSend(coid, &msg, sizeof(msg), &rep, sizeof(rep));
         door_err = errno;
-        return;
+        if (r == -1) {
+            name_close(coid);
+            return -1;
+        }
+        /* The subscribe itself gave this supervisor a service entry, so a rewind
+         * report is authorized from here on; the slots are what a crash needs, and
+         * a supervisor that started after this process has none of them. */
+        if (door_slots != NULL && door_reg_id != rep.id && door_register(coid) == 0) {
+            door_reg_id = rep.id;
+        }
+        name_close(coid);
+        if (rep.handle == 0) {
+            return 0; /* the table already held is this supervisor's */
+        }
+        fd = shm_open_handle((shm_handle_t)rep.handle, O_RDONLY);
+        if (fd == -1) {
+            door_err = errno;
+            /* kept, not discarded: a retry opens this handle, not a new one */
+            door_held = (shm_handle_t)rep.handle;
+            door_held_id = rep.id;
+            memcpy(door_held_binary, rep.binary_sha256, sizeof(door_held_binary));
+            return -1;
+        }
     }
+    /* Check the header through the descriptor first: a reply that is not a
+     * table must not cost this process the one it holds. */
+    reprieve_door_table_t hdr;
     struct stat st;
-    if (fstat(fd, &st) == -1 || st.st_size < (off_t)sizeof(reprieve_door_table_t)) {
+    if (fstat(fd, &st) == -1 || st.st_size < (off_t)sizeof(reprieve_door_table_t) ||
+        pread(fd, &hdr, offsetof(reprieve_door_table_t, entry), 0) !=
+            (ssize_t)offsetof(reprieve_door_table_t, entry) ||
+        !door_header_ok(&hdr, rep.id)) {
         door_err = EINVAL;
         close(fd);
-        return;
+        return -1;
     }
     const reprieve_door_table_t *t = mmap(NULL, sizeof(*t), PROT_READ, MAP_SHARED, fd, 0);
     door_err = errno;
     close(fd);
     if (t == MAP_FAILED) {
-        return;
+        return -1;
     }
-    if (t->magic != REPRIEVE_DOOR_MAGIC || t->version != REPRIEVE_DOOR_VERSION || t->capacity != REPRIEVE_DOOR_MAX) {
+    if (!door_header_ok(t, rep.id)) {
         door_err = EINVAL;
         munmap((void *)t, sizeof(*t));
+        return -1;
+    }
+    /* A reader traverses one whole table. Wait for those using the old one,
+     * publish its replacement with its digest, then release the old mapping.
+     * At most two mappings exist during replacement, one between restarts. */
+    pthread_rwlock_wrlock(&door_lock);
+    const reprieve_door_table_t *cur = __atomic_load_n(&door, __ATOMIC_ACQUIRE);
+    memcpy(door_binary, rep.binary_sha256, sizeof(door_binary));
+    door_id = rep.id;
+    door_held = 0; /* opened: nothing is pending for this table */
+    __atomic_store_n(&door, t, __ATOMIC_RELEASE);
+    if (cur != NULL) {
+        munmap((void *)cur, sizeof(*cur));
+    }
+    pthread_rwlock_unlock(&door_lock);
+    return 0;
+}
+
+/* Ask the supervisor, if this thread may and the last try is old enough, and
+ * never inside a rewind window: the message would close the window and the
+ * request in it could no longer be rewound. rewind.c calls this once per
+ * dispatched message, outside the window, so a rewind-enabled service still
+ * follows a restarted supervisor. */
+void reprieve_door_tick(void) {
+    int64_t now = now_ns();
+    if (now < __atomic_load_n(&door_next_try, __ATOMIC_RELAXED)) {
         return;
     }
-    memcpy(door_binary, rep.binary_sha256, sizeof(door_binary));
-    door = t;
+    /* The window is checked before the flag is taken: a tick that cannot ask
+     * must not keep the flag, or no later tick could ever ask again. A door
+     * check inside a window (a handler that outlives the retry interval) meets
+     * exactly that, and it used to leave the flag set for the life of the
+     * process. */
+    if (reprieve_rewind_window_open()) {
+        return; /* the next window-closed point asks */
+    }
+    if (__atomic_exchange_n(&door_busy, 1, __ATOMIC_ACQUIRE)) {
+        return; /* another thread is already asking */
+    }
+    if (reprieve_rewind_window_open()) {
+        __atomic_store_n(&door_busy, 0, __ATOMIC_RELEASE);
+        return; /* the window opened between the check and the flag */
+    }
+    int r = door_subscribe();
+    int64_t next = r == 0 ? DOOR_REFRESH_MS : DOOR_RETRY_MS;
+    __atomic_store_n(&door_next_try, now + next * 1000000, __ATOMIC_RELEASE);
+    __atomic_store_n(&door_busy, 0, __ATOMIC_RELEASE);
 }
 
 long reprieve_door_check(const void *req, size_t len) {
-    pthread_once(&door_once, door_subscribe);
-    if (door == NULL) {
+    if (__atomic_load_n(&door, __ATOMIC_ACQUIRE) == NULL ||
+        now_ns() >= __atomic_load_n(&door_next_try, __ATOMIC_RELAXED)) {
+        reprieve_door_tick();
+    }
+    pthread_rwlock_rdlock(&door_lock);
+    const reprieve_door_table_t *t = __atomic_load_n(&door, __ATOMIC_ACQUIRE);
+    if (t == NULL) {
+        pthread_rwlock_unlock(&door_lock);
         return -1;
     }
-    uint32_t count = __atomic_load_n(&door->count, __ATOMIC_ACQUIRE);
+    uint32_t count = __atomic_load_n(&t->count, __ATOMIC_ACQUIRE);
     if (count > REPRIEVE_DOOR_MAX) {
         count = REPRIEVE_DOOR_MAX;
     }
@@ -74,7 +220,7 @@ long reprieve_door_check(const void *req, size_t len) {
     uint64_t fnv = 0;
     uint8_t sha[32];
     for (uint32_t i = 0; i < count; i++) {
-        const reprieve_door_entry_t *e = &door->entry[i];
+        const reprieve_door_entry_t *e = &t->entry[i];
         if (e->len != len || memcmp(e->binary_sha256, door_binary, sizeof(door_binary)) != 0) {
             continue;
         }
@@ -90,9 +236,12 @@ long reprieve_door_check(const void *req, size_t len) {
             have_sha = true;
         }
         if (memcmp(e->request_sha256, sha, sizeof(sha)) == 0) {
-            return (long)e->case_no;
+            long c = (long)e->case_no;
+            pthread_rwlock_unlock(&door_lock);
+            return c;
         }
     }
+    pthread_rwlock_unlock(&door_lock);
     return -1;
 }
 
@@ -106,32 +255,21 @@ int reprieve_register(reprieve_slot_t *slots, unsigned nslots) {
         slots[i].len = 0;
         slots[i].tid = 0;
     }
-    int coid = name_open(REPRIEVE_SUP_NAME, 0);
-    if (coid == -1) {
-        return -1;
-    }
-    reprieve_register_msg_t msg = {
-        .type = REPRIEVE_MSG_REGISTER,
-        .nslots = (uint16_t)nslots,
-        .stride = (uint32_t)sizeof(reprieve_slot_t),
-        .addr = (uint64_t)(uintptr_t)slots,
-    };
-    long r = MsgSend(coid, &msg, sizeof(msg), NULL, 0);
-    int saved = errno;
-    name_close(coid);
-    errno = saved;
-    if (r == -1) {
-        return -1;
-    }
-    pthread_once(&door_once, door_subscribe);
-    if (door == NULL) {
-        errno = door_err;
-        return -1;
-    }
+    door_slots = slots;
+    door_nslots = nslots;
+    door_registered = false;
+    door_reg_id = 0;
+    __atomic_store_n(&door_next_try, 0, __ATOMIC_RELAXED);
+    /* best effort: a supervisor that is not up yet is picked up by the door
+     * tick, and until then the service admits as it would without Reprieve */
+    reprieve_door_tick();
     return 0;
 }
 
 int reprieve_unregister(void) {
+    if (!door_registered) {
+        return 0; /* the supervisor never heard from this process */
+    }
     int coid = name_open(REPRIEVE_SUP_NAME, 0);
     if (coid == -1) {
         return -1;
@@ -141,6 +279,10 @@ int reprieve_unregister(void) {
     int saved = errno;
     name_close(coid);
     errno = saved;
+    if (r != -1) {
+        door_registered = false;
+        door_reg_id = 0;
+    }
     return r == -1 ? -1 : 0;
 }
 

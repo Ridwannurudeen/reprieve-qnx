@@ -46,7 +46,8 @@ ar rcs libreprieve.a reprieve.o rewind.o sha256.o
 # reprieved: the supervisor daemon. Depends on reprieve.h for the shared layout
 # only; it links the introspection library, not libreprieve.
 $CC -I. -c reprieved.c -o reprieved.o
-$CC -o reprieved reprieved.o sha256.o -lintrospection
+$CC -I. -c svcslot.c -o svcslot.o
+$CC -o reprieved reprieved.o svcslot.o sha256.o -lintrospection
 
 # reprieve-cases: the /dev/reprieve case-file resource manager reprieved starts.
 $CC -I. -o reprieve-cases reprieve_cases.c sha256.o
@@ -66,6 +67,10 @@ $CC -O2 -I. -I"$ID3DIR" -o radio_rm_rebuilt radio_rm.c libreprieve.a "$ID3DIR"/.
 python3 make_tags.py . >/dev/null
 
 ssh $SSHOPT -p "$PORT" "$GUEST" "mkdir -p $GDIR"
+# A binary that is still running cannot be overwritten on QNX. A suite that just
+# ended may still be releasing its processes, so stop what an earlier run left
+# before copying over it; every suite starts by starting its own anyway.
+ssh $SSHOPT -p "$PORT" "$GUEST" "slay -f reprieved reprieve-cases radio_rm radio_rm_write 2>/dev/null" || true
 scp $SSHOPT -P "$PORT" reprieved reprieve-cases radio_rm radio_rm_fixed radio_rm_rebuilt radio_rm_write *.id3 \
     "$GUEST":"$GDIR"/ >/dev/null
 echo "BUILT and copied to guest $GDIR: reprieved reprieve-cases radio_rm radio_rm_fixed radio_rm_rebuilt radio_rm_write and the .id3 fixtures"

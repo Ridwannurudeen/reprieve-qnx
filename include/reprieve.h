@@ -12,7 +12,16 @@
 #include <sys/dispatch.h>
 
 #define REPRIEVE_LEDGER_MAGIC 0x52505256u /* "RPRV" */
-#define REPRIEVE_LEDGER_BYTES 8192
+/*
+ * The largest request the service's resource manager accepts, and the size of
+ * one ledger slot, the supervisor's recovery buffer and every copy of a request.
+ * The victim sizes its resmgr receive buffer from this and refuses a larger
+ * write (EMSGSIZE) instead of truncating it, so a request that reaches the
+ * ledger is always whole. A case file carries the request as hex, so its limit
+ * follows from this one.
+ */
+#define REPRIEVE_REQUEST_MAX 65536
+#define REPRIEVE_CASE_FILE_MAX (REPRIEVE_REQUEST_MAX * 4 + 8192)
 #define REPRIEVE_MAX_SLOTS 64
 #define REPRIEVE_MSG_REGISTER 0x5250      /* outside the _IO_* range */
 #define REPRIEVE_SUP_NAME "reprieve_sup"
@@ -22,7 +31,7 @@ typedef struct {
     uint32_t len;  /* bytes of the request currently in data */
     uint32_t tid;  /* thread that owns this slot */
     uint32_t pad;
-    unsigned char data[REPRIEVE_LEDGER_BYTES];
+    unsigned char data[REPRIEVE_REQUEST_MAX];
 } reprieve_slot_t;
 
 typedef struct {
@@ -36,19 +45,20 @@ typedef struct {
  * Usage contract:
  *   - The service owns the slots array for its whole lifetime (static or heap).
  *   - For each request, the handling thread receives the request bytes straight
- *     into its slot's data[] and sets len to the byte count, before parsing. A
- *     request longer than REPRIEVE_LEDGER_BYTES is truncated to that size.
+ *     into its slot's data[] and sets len to the byte count, before parsing. The
+ *     service accepts a request of up to REPRIEVE_REQUEST_MAX bytes and refuses
+ *     a larger one (EMSGSIZE) rather than truncating it, so a slot always holds
+ *     the whole request.
  *   - reprieve_claim() must run on the thread that will handle requests in that
  *     slot; the supervisor matches the faulting thread to its slot by tid.
- *   - reprieved must already be running: reprieve_register() fails if the
- *     supervisor name cannot be opened.
  */
 
 /* Mark every slot and register the array with the supervisor by message, then
  * subscribe to the refusal table (see reprieve_door_check).
- * Returns 0, or -1 with errno set (EINVAL for bad arguments; the name_open or
- * MsgSend errno if the supervisor is unreachable; the subscription's errno if
- * the table could not be mapped). */
+ * A service may start before the supervisor: registration and subscription are
+ * remembered and retried, at a bounded rate, by the door check, so a service
+ * that came up first begins to refuse as soon as the supervisor is running.
+ * Returns 0, or -1 with errno set (EINVAL for bad arguments). */
 int reprieve_register(reprieve_slot_t *slots, unsigned nslots);
 
 /* Bind slot index to the calling thread and return it, so requests on this
@@ -59,13 +69,25 @@ reprieve_slot_t *reprieve_claim(reprieve_slot_t *slots, unsigned index);
  * The door. reprieved keeps one refusal table in an anonymous shared-memory
  * object. A service subscribes by message and gets back a handle that only its
  * own pid can open, read-only, plus the SHA-256 of its own executable as the
- * supervisor hashed it. Entries are only ever appended: the supervisor fills an
- * entry, then publishes it by storing count with release order.
+ * supervisor reads it from the process's mapped executable segments (never from
+ * a path), so replacing the file on disk cannot change what the door binds to.
+ * Entries are only ever appended: the supervisor fills an entry, then publishes
+ * it by storing count with release order.
+ *
+ * Every table carries the identity of the supervisor that made it (a random
+ * 64-bit id chosen at start, also in the reply), so a subscriber that already
+ * holds the current table says so in its message and gets no handle, no digest
+ * and no log line back: a refresh against the same supervisor costs one small
+ * message. When the id changes the supervisor has restarted, and the service
+ * maps the new table, waits for readers of the old one, publishes the new table
+ * and unmaps the old one under a write lock. A reader holds the read lock for
+ * its whole check, so it traverses one table with its matching digest. There
+ * are at most two mappings during replacement, one between restarts.
  */
 #define REPRIEVE_MSG_IMPORT 0x5252 /* reprieve-cases -> reprieved: store a validated case */
 #define REPRIEVE_MSG_DOOR 0x5253   /* subscribe to the refusal table */
 #define REPRIEVE_DOOR_MAGIC 0x52504452u /* "RPDR" */
-#define REPRIEVE_DOOR_VERSION 1
+#define REPRIEVE_DOOR_VERSION 2
 #define REPRIEVE_DOOR_MAX 256
 
 typedef struct {
@@ -80,6 +102,8 @@ typedef struct {
     uint32_t magic;
     uint32_t version;
     uint32_t capacity;
+    uint32_t pad;
+    uint64_t id;                 /* the supervisor that made this table; never 0 */
     uint32_t count;
     reprieve_door_entry_t entry[REPRIEVE_DOOR_MAX];
 } reprieve_door_table_t;
@@ -87,10 +111,13 @@ typedef struct {
 typedef struct {
     uint16_t type; /* REPRIEVE_MSG_DOOR */
     uint16_t pad;
+    uint64_t known_id; /* the table this process holds, or 0 for none */
 } reprieve_door_msg_t;
 
 typedef struct {
-    uint64_t handle; /* shm_handle_t, read-only, bound to the subscriber's pid */
+    uint64_t id;     /* the supervisor's identity, also in the table header */
+    uint64_t handle; /* shm_handle_t, read-only, bound to the subscriber's pid;
+                        0 when the subscriber already holds this table */
     uint8_t binary_sha256[32];
 } reprieve_door_reply_t;
 
@@ -114,14 +141,17 @@ static inline uint64_t reprieve_fnv64(const void *p, size_t n) {
 /* Check one request against the refusal table before parsing it. Returns -1 to
  * admit the request, or the number of the case that refuses it. A request is
  * refused only when it is byte-identical to a recovered request that killed
- * this same executable (same SHA-256). The first call subscribes if
- * reprieve_register() has not; when the supervisor cannot be reached or the
- * table is not valid, every request is admitted, which is the crash-and-restart
- * behaviour a service has without Reprieve. */
+ * this same executable (same SHA-256 of the mapped executable). When the
+ * supervisor cannot be reached or the table is not valid, every request is
+ * admitted, which is the crash-and-restart behaviour a service has without
+ * Reprieve; the subscription is retried later, so the service refuses again
+ * once the supervisor is up. */
 long reprieve_door_check(const void *req, size_t len);
 
 /* Tell the supervisor this process is going away cleanly, so its service entry
- * is freed (a crash frees it in the crash path). Returns 0, or -1 with errno. */
+ * is freed at once (the supervisor frees the entry of any dead service it looks
+ * up, so a death by signal costs it nothing). Returns 0, or -1 with errno; a
+ * service that never reached the supervisor has nothing to unregister. */
 int reprieve_unregister(void);
 
 /*
@@ -199,5 +229,13 @@ int reprieve_rewind_dispatch(dispatch_context_t *ctp);
 int reprieve_rewind_restart_due(void);
 
 void reprieve_rewind_stats(reprieve_rewind_stats_t *out);
+
+/* Library-internal, used between reprieve.c and rewind.c, not by services.
+ * reprieve_rewind_window_open() is 1 while a rewind window is armed, so the
+ * door never asks the supervisor for its table inside one (a message would
+ * close the window). reprieve_door_tick() is that ask, rate-bounded, at a point
+ * where nothing has left the process. */
+int reprieve_rewind_window_open(void);
+void reprieve_door_tick(void);
 
 #endif
