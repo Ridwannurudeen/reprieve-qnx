@@ -145,11 +145,20 @@ void reprieve_door_tick(void) {
     if (now < __atomic_load_n(&door_next_try, __ATOMIC_RELAXED)) {
         return;
     }
+    /* The window is checked before the flag is taken: a tick that cannot ask
+     * must not keep the flag, or no later tick could ever ask again. A door
+     * check inside a window (a handler that outlives the retry interval) meets
+     * exactly that, and it used to leave the flag set for the life of the
+     * process. */
+    if (reprieve_rewind_window_open()) {
+        return; /* the next window-closed point asks */
+    }
     if (__atomic_exchange_n(&door_busy, 1, __ATOMIC_ACQUIRE)) {
         return; /* another thread is already asking */
     }
     if (reprieve_rewind_window_open()) {
-        return; /* the next window-closed point asks */
+        __atomic_store_n(&door_busy, 0, __ATOMIC_RELEASE);
+        return; /* the window opened between the check and the flag */
     }
     int r = door_subscribe();
     int64_t next = r == 0 ? DOOR_REFRESH_MS : DOOR_RETRY_MS;
