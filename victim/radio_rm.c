@@ -40,6 +40,7 @@ static reprieve_slot_t ledger;
 static unsigned char plain[REPRIEVE_REQUEST_MAX];
 static int use_ledger;
 static int ack_first;
+static const char *mnt_path = "/dev/radio";
 
 static resmgr_connect_funcs_t connect_funcs;
 static resmgr_io_funcs_t io_funcs;
@@ -177,8 +178,10 @@ int main(int argc, char **argv) {
             rewind_flags |= REPRIEVE_REWIND_UCONTEXT;
         } else if (strcmp(argv[i], "ackfirst") == 0) {
             ack_first = 1;
+        } else if (strncmp(argv[i], "dev=", 4) == 0) {
+            mnt_path = argv[i] + 4;
         } else {
-            fprintf(stderr, "usage: radio_rm [ledger] [rewind[=budget]] [ucontext] [ackfirst]\n");
+            fprintf(stderr, "usage: radio_rm [ledger] [rewind[=budget]] [ucontext] [ackfirst] [dev=<path>]\n");
             return 2;
         }
     }
@@ -203,7 +206,7 @@ int main(int argc, char **argv) {
     /* the resource manager's receive buffer, and so the largest request it
      * accepts whole; the handlers enforce the same bound */
     rattr.msg_max_size = REPRIEVE_REQUEST_MAX;
-    if (resmgr_attach(dpp, &rattr, "/dev/radio", _FTYPE_ANY, 0, &connect_funcs, &io_funcs, &attr) == -1) {
+    if (resmgr_attach(dpp, &rattr, mnt_path, _FTYPE_ANY, 0, &connect_funcs, &io_funcs, &attr) == -1) {
         perror("resmgr_attach");
         return 1;
     }
