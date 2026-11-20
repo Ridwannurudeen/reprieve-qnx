@@ -223,8 +223,10 @@ exits non-zero when a check fails:
   supervisor is killed and started again (re-arming the case); the running
   service still refuses it, then rewinds a *new* poison, which can only have been
   armed by the new table, and refuses that one too with no second fault.
-- **Service slots.** 70 start-and-`SIGKILL` cycles leave the table small, and a
-  crash after them still recovers through the ledger.
+- **Service slots.** A `SIGKILL` frees the service's slot at once (the process
+  manager's death event), and 70 start-and-`SIGKILL` cycles leave the table small
+  with every death logged as a freed slot; a crash after them still recovers
+  through the ledger.
 - **The service key.** `build/slot_probe.c` drives the supervisor's table code on
   the guest: the same pid with another start time is a different service and
   inherits nothing, and a dead process's slot is freed. A literal pid collision
@@ -487,10 +489,12 @@ and the parse.
 - **The service table.** One entry per process that registered a ledger slot or
   subscribed, keyed by pid *and* the kernel's start time for that process. A pid
   the kernel hands out again cannot match an old entry, so a new process never
-  inherits a dead service's ledger address or executable digest. An entry whose
-  process is gone is freed on the next look-up, so a service killed by a signal,
-  or one that exits without unregistering, costs no slot; 64 such deaths do not
-  fill the table.
+  inherits a dead service's ledger address or executable digest. `reprieved` asks
+  the process manager for `PROCMGR_EVENT_PROCESS_DEATH`, so a service killed by a
+  signal, or one that exits without unregistering, frees its slot the moment it
+  dies; an entry whose process is gone is also freed on the next look-up, which
+  is the backstop if the image cannot deliver that event. 64 such deaths, or
+  more, cannot fill the table.
 - **When a case is armed:** a local case is armed when its request was recovered
   and written, is within `REPRIEVE_REQUEST_MAX` (65,536 bytes) and complete, and
   the executable's digest is known (the service subscribed). Arming happens

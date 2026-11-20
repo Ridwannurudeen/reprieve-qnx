@@ -190,6 +190,14 @@ stop_svc
 
 echo "== service slots are freed on every death"
 start_sup fresh
+start_svc radio_rm ledger
+sleep 0.2
+kill -9 $SVC 2>/dev/null
+wait $SVC 2>/dev/null
+k=0; while [ -e /dev/radio ] && [ $k -lt 100 ]; do sleep 0.02; k=$((k+1)); done
+sleep 0.2
+check "a SIGKILL: the supervisor saw the death" 1 "$(grep -c 'died; slot freed' $LOG)"
+check "  its slot is free again" 0 "$(used)"
 i=0
 while [ $i -lt 70 ]; do
   start_svc radio_rm ledger
@@ -198,8 +206,10 @@ while [ $i -lt 70 ]; do
   k=0; while [ -e /dev/radio ] && [ $k -lt 100 ]; do sleep 0.02; k=$((k+1)); done
   i=$((i+1))
 done
+sleep 0.3
 check "70 kill-and-restart cycles: the table stays small" 0 \
-  "$( [ "$(used)" -le 2 ] && echo 0 || echo "$(used)" )"
+  "$([ "$(used)" -le 2 ] && echo 0 || echo "$(used)")"
+check "  every one of the 71 deaths freed a slot" 71 "$(grep -c 'died; slot freed' $LOG)"
 start_svc radio_rm ledger
 check "a service still registers" yes "$(alive $SVC)"
 check "a crash after them still recovers via the ledger" lost "$(send poison-17.id3 100)"

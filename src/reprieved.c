@@ -55,6 +55,7 @@
 #include <sys/neutrino.h>
 #include <sys/procfs.h>
 #include <sys/procmsg.h>
+#include <sys/procmgr.h>
 #include <sys/stat.h>
 #include <sys/states.h>
 #include <sys/uio.h>
@@ -64,6 +65,7 @@
 #include "svcslot.h"
 
 #define DUMP_PULSE_CODE _PULSE_CODE_MINAVAIL
+#define DEATH_PULSE_CODE (_PULSE_CODE_MINAVAIL + 1)
 #define MAX_PARTS 16
 #define MAX_KNOWN 64
 #define META_MAX 4096
@@ -125,6 +127,21 @@ static int register_dumper_event(int coid) {
     return MsgSend(PROCMGR_COID, &msg, sizeof(msg), NULL, 0);
 }
 
+/* The process manager can tell every registrant when a process dies. Ask for
+ * that on the channel the dumper event already uses: a service killed by a
+ * signal, or one that exits without unregistering, frees its slot then and
+ * there; the look-up sweep remains the backstop if the event cannot be
+ * registered. */
+static int register_death_event(int coid) {
+    struct sigevent ev;
+    SIGEV_PULSE_INIT(&ev, coid, -1, DEATH_PULSE_CODE, 0);
+    SIGEV_MAKE_UPDATEABLE(&ev);
+    if (MsgRegisterEvent(&ev, SYSMGR_COID) == -1) {
+        return -1;
+    }
+    return procmgr_event_notify(PROCMGR_EVENT_PROCESS_DEATH, &ev);
+}
+
 static int cont_term(pid64_t pid) {
     proc_coredump_t msg;
     memset(&msg, 0, sizeof(msg));
@@ -164,6 +181,22 @@ static reprieve_service_t *service_of(pid_t pid) {
         return NULL;
     }
     return svc_find(services, SVC_SLOTS, pid, start_time, svc_alive);
+}
+
+/* Free the entry of a process the process manager says has died. The pulse
+ * carries the pid, and no new process can be given it before this runs, so a
+ * match is the process that died; an entry already free, or already cleared by
+ * the crash path, is left alone. */
+static void service_died(pid_t pid) {
+    for (unsigned i = 0; i < SVC_SLOTS; i++) {
+        if (services[i].pid != pid) {
+            continue;
+        }
+        memset(&services[i], 0, sizeof(services[i]));
+        dprintf(log_fd, "  service: pid %d died; slot freed; %u of %d slots used\n", pid,
+                svc_used(services, SVC_SLOTS, svc_alive), SVC_SLOTS);
+        return;
+    }
 }
 
 /* introspection_read_process_memory can return fewer bytes than asked for on a
@@ -1085,6 +1118,10 @@ int main(int argc, char **argv) {
         }
         return 1;
     }
+    if (register_death_event(coid) == -1) {
+        dprintf(log_fd, "  process-death events not available: %s; a dead service's slot is freed on the next look-up\n",
+                strerror(errno));
+    }
     spawn_cases();
     printf("reprieved: holding the dumper slot; spool %s; next case %d\nREADY\n", spool_dir, c);
     fflush(stdout);
@@ -1115,6 +1152,8 @@ int main(int argc, char **argv) {
                 } else {
                     handle_case(c++, dead);
                 }
+            } else if (msg.pulse.code == DEATH_PULSE_CODE) {
+                service_died((pid_t)msg.pulse.value.sival_int);
             }
             continue;
         }
