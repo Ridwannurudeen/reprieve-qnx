@@ -4,22 +4,23 @@ This is how to put a QNX server of your own behind Reprieve, in three levels.
 Each level costs more than the one before and gives more. For each level, this
 page says what it gives and what it does not. The worked example is
 `examples/pool_rm.c`, a resource manager on the SDP's thread pool, the shape
-most QNX servers have. Its four builds are the four rows of the table below,
-and `build/pool_trials.sh` checks each statement on this page against them on
-a QEMU guest (see `docs/BUILD.md`).
+most QNX servers have. Its four builds are the four rows of the table below.
+`build/pool_trials.sh` runs them on a QEMU guest and checks which requests
+become cases and which are refused. `build/door_trials.sh` and
+`build/hardening_trials.sh` check the door's binding to the executable and its
+behaviour with the supervisor down (see `docs/BUILD.md`).
 
 | Level | What you change | What you get |
 |---|---|---|
 | 0. Nothing | | a crash, a restart, and the same request kills it again |
-| 1. Capture | nothing: run `reprieved` | a case for the request that killed it, when the supervisor can tell which one |
+| 1. Capture | run `reprieved` | a case for the request that killed it, when the supervisor can tell which one |
 | 2. One call | relink, and one door check before the parse | that request is refused from then on, for this executable |
 | 3. The ledger | a slot per worker thread | the faulting worker's own request, however many are in flight |
 
 ## Level 1: capture only
 
-Run `reprieved` (see `README.md`). It takes the dumper slot, so it hears about
-every process that dies by a fault, yours included, with no change to your
-code. When your server dies, the supervisor looks for the request that was in
+Run `reprieved` (see `README.md`). It takes the dumper slot, so it is told of
+every process that dies by a fault, yours included. When your server dies, the supervisor looks for the request that was in
 flight. It records a case only when exactly one client is REPLY-blocked on the
 dead process, since that client's request was in flight when it died. It reads
 that request back from the client.
@@ -57,12 +58,12 @@ if (reprieve_door_check(buf, n) != -1) {
 
 `-lintrospection` is required: the library reads its own process through the
 Introspection API, and the link fails without it. Linking `libreprieve.a`
-also brings in its rewind object. That object defines pass-through wrappers
-for the message-passing and mapping calls (`MsgSend`, `MsgReply`, `mmap` and
-others), which forward to libc through `dlsym(RTLD_NEXT, ...)`. So your server
-must link libc dynamically, the SDP default, and a wrapper of your own with
-one of those names will clash at link time. Rewind itself stays off unless you
-call `reprieve_rewind_enable()`.
+also brings in its rewind object. That object defines `MsgSend`, `MsgReply`,
+`mmap` and other message-passing and mapping calls in your executable, as
+pass-through wrappers that find libc's own through `dlsym(RTLD_NEXT, ...)`, so
+they rely on dynamic linking, the SDP default. If your server defines any of
+those names itself, check its link. Rewind itself stays off unless you call
+`reprieve_rewind_enable()`.
 
 The first door check subscribes your process to the supervisor's refusal
 table. The supervisor then reads the SHA-256 of your mapped executable from
@@ -156,16 +157,16 @@ that faulted. The client route ignores it, and so does this table.
 **A server that answers before it parses can have the wrong request armed.**
 Suppose a handler replies to its client, then goes on working on the request.
 That is an early acknowledgement (`ack=` in the example). If it faults after
-the reply, its client is no longer REPLY-blocked. If exactly one other client
-is in flight, the client route sees one REPLY-blocked client and takes that
-client's request. This happens at level 3 too, because the client route comes
-first. The case then holds an innocent request, and it is armed. That request
-is refused from then on, while the request that faulted is still admitted and
-kills the server again. Its next case comes through the ledger, when no other
-client is in flight. With two or more others in flight, the route is ambiguous
-and the ledger gives the right request. `build/pool_trials.sh` shows all three
-outcomes (scenarios 5 to 7). If your server answers early, the client route
-cannot be trusted for it. Until the supervisor can prefer a service's ledger
+the reply, its client is no longer REPLY-blocked. The supervisor tries the
+client route first, at every level, and takes it whenever exactly one client
+is REPLY-blocked. So with exactly one other client in flight, it takes that
+client's request, even with a ledger. The case then holds an innocent request,
+and it is armed: that request is refused from then on, while the request that
+faulted is still admitted and kills the server again. Its next case comes
+through the ledger, when no other client is in flight. With two or more others
+in flight, the client route is ambiguous and the ledger gives the right
+request. The last two scenarios of `build/pool_trials.sh` check both cases. If
+your server answers early, the client route cannot be trusted for it. Until the supervisor can prefer a service's ledger
 over the client route, reply only after the parse.
 
 **The case is the request, not the bug.** A case is one exact byte string, and
