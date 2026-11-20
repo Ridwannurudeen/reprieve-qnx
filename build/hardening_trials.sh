@@ -168,6 +168,20 @@ sleep 0.5
 check "the poison: refused by the service that started first" refused "$(send poison-12.id3 -1)"
 check "  and it is still the same process" yes "$(alive $early)"
 stop_svc
+# The same with rewind on: its door checks run inside a rewind window, where the
+# door must not ask the supervisor, and that must not stop it asking later.
+stop_sup
+start_svc radio_rm ledger rewind=5
+early=$SVC
+start_holder
+check "rewind on, no supervisor: a good tag is admitted" ok "$(send good.id3 -1)"
+check "  and another, after the retry interval" ok "$(sleep 0.3; send good.id3 -1)"
+start_sup
+sleep 0.5
+check "the poison: refused by the rewind service that started first" refused "$(send poison-12.id3 -1)"
+check "  and it is still the same process" yes "$(alive $early)"
+stop_holder
+stop_svc
 
 echo "== a restarted supervisor's table reaches a running service"
 start_sup fresh
