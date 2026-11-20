@@ -580,6 +580,100 @@ roster, and with an intruder key under a pinned name, are both refused.
 | `tamper` | `relay`, with one byte of the first body ciphertext changed: the tag check fails |
 | `impostor` | greets as a named vehicle and answers the handshake with its own key: the sender refuses it and sends nothing |
 
+## The antidote: one case, one way, from the operator
+
+`reprieve-antidote` (`src/reprieve_antidote.c`, format in `src/antidote.h`)
+carries one case file from the operator to every unit as a single signed
+datagram on the operator's own multicast group (`239.255.20.1:5020`), or as the
+same bytes in a file. There is no handshake and no return path: a unit never
+answers, so a transmitter learns nothing from sending.
+
+```sh
+reprieve-antidote keygen <keyfile>      # new operator Ed25519 key, mode 0600; prints the public key
+reprieve-antidote pubkey <keyfile>
+reprieve-antidote sign -n <operator> -k <keyfile> -q <sequence> -t <target sha256> <case file> <out>
+reprieve-antidote send [-g group] [-p port] [-I if_addr] <antidote>...
+reprieve-antidote receive -o <operators> -s <state> [-g group] [-p port] [-I if_addr]
+reprieve-antidote receive -o <operators> -s <state> --from <path>
+```
+
+- **What is signed.** Every byte but the signature: the `REPRIEVE-ANTIDOTE 1`
+  line, the operator's name, a sequence number, the SHA-256 of the executable
+  the case is for, the case length and the case file itself. The first line is
+  signed too, so nothing the Herd signs can verify as an antidote. Operator keys
+  are pinned in their own operators file (`<name> <public key hex>
+  [active|revoked]`), never in the vehicles' roster, so a vehicle key cannot sign
+  an antidote.
+- **What a unit takes, in this order.** At most 8192 bytes from the group (one
+  datagram; a file may carry any case up to `REPRIEVE_CASE_FILE_MAX`), in
+  exactly the layout; an operator pinned `active` whose key verifies the
+  signature; a sequence above the last one this unit took from that operator; a
+  case that ends in its `end` line and whose `binary-sha256` is the signed
+  target. Anything else is dropped with one log line that says why. The sequence
+  is read only after the signature verifies.
+- **Where it goes.** The case goes unchanged to `/dev/reprieve/import`, which
+  parses it strictly and stores it `IMPORTED, UNPROVEN`, not armed, only for an
+  executable this unit has run. A case the unit already holds, or one for a binary
+  it has never run, is refused there and logged as such. The sequence advances
+  once the import has answered and is written fsynced, then renamed into place.
+  If the import node is not there (the supervisor is down), the antidote is held
+  back and the sequence stays, so the next transmission still counts.
+- **The log.** One line per antidote, two spaces first, naming its source
+  (`from <ip>` or the file): `dropped: <why>`, `stored: operator <name> sequence
+  <n> target <16 hex>, IMPORTED, UNPROVEN, not armed`, or `held back: <why>`. On
+  SIGTERM the receiver prints `ANTIDOTE received= stored= dropped= held=`. With
+  `--from` the exit status is 0 stored, 1 dropped or held back, 2 usage or I/O.
+- **Unarmed, like every import.** An imported case arms only after a re-proof on
+  the unit (item 3), which is not built. Until then an antidote does not stop the
+  poison: the unit dies once and its own case refuses it from then on.
+- **On an enforcing image** the receiver runs as uid 1019 in
+  `reprieve_antidote_t`: it may read its own files on `/data`, hear the group and
+  connect to the case resource manager, and nothing else.
+
+`tools/antidote_forge.c` (built as `antidote_forge`) makes what a unit must drop:
+
+| Mode | What it makes |
+|---|---|
+| `signature` | the last signature byte changed |
+| `case` | the first case byte changed, the signature left as it was |
+| `sequence` | the sequence raised to 999999999999999999, the signature left as it was |
+| `short` | the last byte cut off |
+| `long` | one byte added after the signature |
+| `version` | the format line says version 2 |
+| `oversize` | the antidote and filler, one byte over the datagram limit |
+| `pad <case> <bytes> <out>` | the case padded with note lines to exactly that size, to sign an antidote of an exact size |
+| `send <file>` | the file as one raw datagram on the group via 127.0.0.1, whatever its size |
+
+The antidote trials run on one guest, on the plain image and on the enforcing
+ones (`build/build_secpol_image.sh`'s images, moved with `REPRIEVE_SECPOL_VM`,
+`REPRIEVE_SECPOL_PORT` and `REPRIEVE_SECPOL_MEM`). Each round runs every case in
+`build/antidote_trials.sh`; the enforcing images also run its denials. Then the
+guest reboots and the unit's state is checked again:
+
+```sh
+bash build/run_antidote_trials.sh plain 3
+bash build/run_antidote_trials.sh secure 3
+bash build/run_antidote_trials.sh test-secure 3
+```
+
+The demo puts four units on one segment: a QEMU socket multicast network that
+every guest joins (`10.78.0.N`, SSH on `2239+N`), each guest a qcow2 overlay on
+one base image. Unit 1 is the station's tower and the operator; units 2 and 3 are
+on the air for the first poison and each dies once; unit 4 comes on later and
+takes the antidote the operator signed from unit 2's case. Then the forged copy,
+the replay and an antidote at the datagram limit cross the segment, and the
+poison comes again:
+
+```sh
+for n in 1 2 3 4; do bash build/antidote_vm.sh create $n; bash build/antidote_vm.sh boot $n segment; done
+bash build/antidote_demo.sh
+for n in 1 2 3 4; do bash build/antidote_vm.sh stop $n; done
+```
+
+`build/antidote_vm.sh boot <n> cable` instead gives units 1 and 2 the fleet
+demo's two-guest cable, so `REPRIEVE_FLEET_PORT_A=2240 REPRIEVE_FLEET_PORT_B=2241
+bash build/fleet_demo.sh` runs on them.
+
 ## The door (refusal at the door)
 
 A service checks every request before parsing it, and answers `EBADMSG` when it
