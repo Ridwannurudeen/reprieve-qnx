@@ -47,10 +47,13 @@ request into a ledger slot the supervisor reads instead.
   not inject itself into code that did not ask for it. Without the library the
   supervisor still recovers requests through the blocked client.
 - **Exact bytes only.** The door refuses a request only when it is byte-identical to a
-  recovered request that killed the same executable (same SHA-256). It never matches
-  patterns, and it never invents a return value: a refused request gets `EBADMSG`.
-- **A fixed build is never bound.** Refusals are tied to the executable's hash, so a
-  patched or rebuilt binary starts with no refusals.
+  recovered request that killed the same executable (same digest of its running
+  code). It never matches patterns, and it never invents a return value: a refused
+  request gets `EBADMSG`.
+- **A fixed build is never bound.** Refusals are tied to the digest of the
+  executable's own mapped code, taken from the process, not to a file at a path, so
+  a patched or rebuilt binary starts with no refusals and replacing the file under
+  a running service changes nothing.
 - **What a local crash proves.** Today a case arms when this machine saw that request
   in flight as the service died. A request that happened to be in flight when the
   service died for some other reason is refused too, until the executable changes.
@@ -69,7 +72,7 @@ request into a ledger slot the supervisor reads instead.
 | 1. `reprieved` holds the dumper slot; the case is on disk before termination continues | done |
 | 2. `libreprieve` ledger: each request received into memory the supervisor can read | done |
 | 3. Proof on a sandbox copy before arming, with a three-way verdict | designed, not built |
-| 4. Refusal at the door: exact bytes, bound to the executable's hash | done |
+| 4. Refusal at the door: exact bytes, bound to the digest of the running executable, kept across a supervisor restart | done |
 | 5. Case files: `/dev/reprieve/cases/N`, export, import, forged-case rejection | done (imports stay unarmed until 3) |
 | 6. Demonstration stack: tower, untrusted tuner, `/dev/radio`, head unit | done |
 

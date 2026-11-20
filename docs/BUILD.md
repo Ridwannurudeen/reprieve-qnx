@@ -47,12 +47,14 @@ This produces, from this repository's sources:
 - `libreprieve.a` — the in-service ledger, the door and the opt-in rewind, a
   static library (`src/reprieve.c`, `src/rewind.c`, `src/sha256.c`); a service
   that uses rewind links it with `-lintrospection`.
-- `reprieved` — the supervisor daemon (`src/reprieved.c`, linked with
-  `-lintrospection`).
+- `reprieved` — the supervisor daemon (`src/reprieved.c` and the service table
+  it keys on pid and start time, `src/svcslot.c`; linked with `-lintrospection`).
 - `reprieve-cases` — the `/dev/reprieve` case-file resource manager
   (`src/reprieve_cases.c`); `reprieved` starts it from its own directory.
 - `radio_rm`, `radio_rm_write` — the demonstration victim stack (`victim/`),
-  with `radio_rm` linking `libreprieve.a` and the vulnerable libid3tag.
+  with `radio_rm` linking `libreprieve.a` and the vulnerable libid3tag. The
+  resmgr's receive buffer is `REPRIEVE_REQUEST_MAX` (65,536 bytes) and a longer
+  write is refused with `EMSGSIZE` rather than parsed cut short.
 - `radio_rm_fixed` (the same source linked with the patched libid3tag) and
   `radio_rm_rebuilt` (the same source, still vulnerable, built with `-O2`): two
   rebuilds whose executables hash differently, for the door's binding trials.
@@ -197,6 +199,44 @@ writes nothing, so its trials would pass even if the restore never happened.
 it serves must show the values the previous request left. That is the check that
 the copy is actually put back.
 
+## Supervisor and door hardening trials
+
+```sh
+bash build/run_hardening_trials.sh
+```
+
+`build/hardening_trials.sh` runs on the guest and checks each hardening limit
+directly, with one section per limit; it prints `expected | got | PASS/FAIL` and
+exits non-zero when a check fails:
+
+- **The executable digest, not a path.** A service is started from a copy of
+  `radio_rm`; the file at that path is then replaced with `radio_rm_rebuilt`
+  while the service runs. The poison still kills it, and its case is bound to the
+  digest the supervisor logged for the *running* process, not to the replaced
+  file. A service started from the replaced bytes has a different digest, is not
+  refused, and makes its own case.
+- **A service that starts before the supervisor.** A case is made first; then a
+  service starts with no supervisor (it now starts and admits), the supervisor
+  comes back and re-arms the spool, and the still-running service refuses the
+  poison without restarting.
+- **A restarted supervisor.** A rewind-enabled service rewinds a poison; the
+  supervisor is killed and started again (re-arming the case); the running
+  service still refuses it, then rewinds a *new* poison, which can only have been
+  armed by the new table, and refuses that one too with no second fault.
+- **Service slots.** 70 start-and-`SIGKILL` cycles leave the table small, and a
+  crash after them still recovers through the ledger.
+- **The service key.** `build/slot_probe.c` drives the supervisor's table code on
+  the guest: the same pid with another start time is a different service and
+  inherits nothing, and a dead process's slot is freed. A literal pid collision
+  needs the kernel to hand a dead pid out again, one full generation of the pid
+  counter (measured on the guest: 2^19 process starts); the probe drives the same
+  key with the kernel's own start times instead.
+- **The request bound.** A 65,535-byte request (`max_poison.id3`) kills the
+  service, is recorded whole (`request-bytes: 65535`, `truncated: no`) and
+  byte-identical, and is refused by `write()` and `devctl()` afterwards. One byte
+  over the bound (`over_poison.id3`, 65,537 bytes) is refused with `EMSGSIZE`
+  and the service stays up.
+
 ## Running the daemon directly
 
 ```sh
@@ -321,8 +361,9 @@ so all three commands take the roster and a private key.
   hand a case to an impostor.
 - **What a receiver accepts.** The sender must be pinned in its roster as
   `active`, must not be the receiver itself, its signature must verify over that
-  transcript, and the body must be 1 to 65536 bytes that decrypt and end in the
-  case file's `end` line.
+  transcript, and the body must be a case file of 1 to `REPRIEVE_CASE_FILE_MAX`
+  bytes (270,336 by default, four bytes per request byte plus record room) that
+  decrypts and ends in the case file's `end` line.
 - **One answer, and where the reasons go.** Whatever happened — stored, already
   known, refused by the import, refused long before it — the wire gets the same
   line, `RECEIVED`. The import's own verdict (`File exists`, `No such file or
@@ -405,10 +446,19 @@ and the parse.
 
 - **What is refused:** the exact bytes of a recovered request (compared by length,
   then FNV-1a, then SHA-256), and only while the service's own executable has the
-  SHA-256 of the executable that died. A rebuilt or fixed executable hashes
+  digest of the executable that died. A rebuilt or fixed executable digests
   differently and is not bound by old cases, so a fixed build retires them without
   anyone acting. Saying a refusal was retired *because a fixed build survives the
   request* needs item 3's re-proof, which is not built.
+- **What the executable digest is.** `reprieved` reads the ELF header at the
+  process's load base (`debug_process_t.base_address`) and each read-only,
+  executable `PT_LOAD` segment from the process's own address space with the
+  Introspection API, and hashes those bytes (plus each segment's address, size
+  and flags). It never opens `/proc/<pid>/exefile`'s path, so replacing the file
+  on disk after the service started cannot change what the door binds to; the
+  running process keeps the bytes it mapped. Two builds of the same source at
+  different addresses (ASLR, or `-O2`) digest the same only when their code is
+  identical.
 - **The sender is recorded, not matched.** A request that kills a clean copy kills
   it whoever sends it. The case record holds the sender's pid, uid, euid and
   security type id (`introspection_get_proc_info()`) when exactly one client was
@@ -416,21 +466,46 @@ and the parse.
   identity is `unknown`. On an image without a security policy the type id is 0.
 - **How the table reaches the service:** `reprieved` keeps one anonymous
   shared-memory table. A service subscribes by message (`reprieve_register()`
-  does it; otherwise the first door check does). `reprieved` then hashes the
-  subscriber's executable (`/proc/<pid>/exefile`) and replies with a
-  `shm_create_handle()` handle that only that pid can open, read-only. Entries are
-  only appended: an entry is written, then `count` is published with release
-  order. The service maps the table read-only, checks magic, version and capacity
-  against the object's real size, and clamps `count`. If it cannot subscribe or
-  the table is bad, the door admits everything, which is how a service behaves
-  without Reprieve.
+  does it; otherwise the first door check does). `reprieved` then digests the
+  subscriber's running executable and replies with a `shm_create_handle()` handle
+  that only that pid can open, read-only. Entries are only appended: an entry is
+  written, then `count` is published with release order. The service maps the
+  table read-only, checks magic, version and capacity against the object's real
+  size, and clamps `count`. If it cannot subscribe or the table is bad, the door
+  admits everything, which is how a service behaves without Reprieve.
+- **The subscription is kept, not tried once.** A service that started before the
+  supervisor, or one whose supervisor restarted, would otherwise keep an open
+  door for the rest of its life. The door check therefore asks for the table
+  again at most every 250 ms (100 ms while it has none), and remaps when the
+  supervisor now has a different table: a running service follows a restarted
+  supervisor, including the cases that supervisor re-armed from the spool, and
+  needs no restart of its own. The admit path itself costs one clock read per
+  request, never a message. A replaced table's old mapping is left mapped (one
+  per supervisor restart): another thread may still be reading it. With rewind
+  enabled, the ask happens between windows (`reprieve_rewind_dispatch()`), never
+  inside one, because a message would close the window.
+- **The service table.** One entry per process that registered a ledger slot or
+  subscribed, keyed by pid *and* the kernel's start time for that process. A pid
+  the kernel hands out again cannot match an old entry, so a new process never
+  inherits a dead service's ledger address or executable digest. An entry whose
+  process is gone is freed on the next look-up, so a service killed by a signal,
+  or one that exits without unregistering, costs no slot; 64 such deaths do not
+  fill the table.
 - **When a case is armed:** a local case is armed when its request was recovered
-  and written, is under 8192 bytes, and the executable's hash is known (the
-  service subscribed). Arming happens before termination continues, so the
-  restarted service already sees it. The case is marked `LOCAL, UNPROVEN`: this
-  machine saw the crash, and nothing has re-proved it. A request that was in
-  flight when the service died for some other reason is refused too, until the
-  executable changes. Telling those apart is item 3's job.
+  and written, is within `REPRIEVE_REQUEST_MAX` (65,536 bytes) and complete, and
+  the executable's digest is known (the service subscribed). Arming happens
+  before termination continues, so the restarted service already sees it. The
+  case is marked `LOCAL, UNPROVEN`: this machine saw the crash, and nothing has
+  re-proved it. A request that was in flight when the service died for some other
+  reason is refused too, until the executable changes. Telling those apart is
+  item 3's job.
+- **The request bound.** A ledger slot is `REPRIEVE_REQUEST_MAX` bytes, and so is
+  `reprieved`'s recovery buffer and the victim's resmgr receive buffer
+  (`resmgr_attr_t.msg_max_size`, the largest message the resource manager takes
+  in one piece). The victim refuses a larger request with `EMSGSIZE` instead of
+  parsing a cut-short one, so a slot and a case always hold the whole request.
+  The case-file limit follows from the same constant (hex is three bytes per
+  request byte); the Herd's body limit follows from the case-file limit.
 
 ## The case-file resource manager
 
@@ -451,7 +526,7 @@ untrusted text is never parsed inside the process that holds the dumper slot. It
 checks printable ASCII, line length, the format line, `key: value` syntax with
 each key once, one hex block in canonical form, `request-bytes` equal to the
 decoded length, and the SHA-256 of the decoded bytes equal to `request-sha256`
-(`EINVAL`, `EBADMSG`, or `EFBIG` over 64 KiB). Only that child may hand a case to
+(`EINVAL`, `EBADMSG`, or `EFBIG` over the case-file limit). Only that child may hand a case to
 `reprieved`. The daemon re-checks length and digest, then checks what only it
 knows: that the binary hash belongs to an executable that has run on this machine
 (`ENOENT`), and that the case is new (`EEXIST`). Rejections are logged. A file

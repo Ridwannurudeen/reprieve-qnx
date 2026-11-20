@@ -1,0 +1,238 @@
+#!/bin/sh
+# Reprieve supervisor and door hardening trials, run inside the QNX guest.
+# Counts only. Each check prints "label | expected | got" and PASS or FAIL;
+# the suite exits non-zero when any check fails.
+# Usage: sh hardening_trials.sh <dir>
+#
+# One section per limit:
+#   the executable digest   the door binds to the bytes the process runs, not to
+#                           the file at its path: the file is replaced under a
+#                           running service, and the same path's new bytes are
+#                           a different program to the door
+#   before the supervisor   a service that starts first begins to refuse when
+#                           the supervisor comes up, without restarting
+#   a restarted supervisor  a running service follows the new table: a case armed
+#                           only after the restart refuses its request
+#   service slots           more than 64 kill-and-restart cycles leave the table
+#                           small, and a crash after them still recovers
+#   the service key         build/slot_probe: same pid with another start time is
+#                           another service; a dead service's slot is freed
+#   the request bound       a 65,535-byte request recovers and is refused
+#                           byte-identical; 65,537 bytes is refused whole
+DIR=$1
+cd "$DIR"
+SPOOL=$DIR/reprieve-hardening
+LOG=$SPOOL/reprieved.log
+fails=0
+
+check() { # $1 label, $2 expected, $3 got
+  if [ "$2" = "$3" ]; then r=PASS; else r=FAIL; fails=$((fails+1)); fi
+  printf '%-62s | expected %6s | got %6s | %s\n' "$1" "$2" "$3" "$r"
+}
+
+start_sup() { # $1 "fresh" empties the spool first
+  slay -f reprieved 2>/dev/null
+  slay -f dumper 2>/dev/null
+  k=0; while [ -e /dev/reprieve/import ] && [ $k -lt 50 ]; do sleep 0.02; k=$((k+1)); done
+  [ "$1" = fresh ] && rm -rf "$SPOOL"
+  ./reprieved "$SPOOL" > reprieved.out 2>&1 &
+  SUP=$!
+  k=0
+  while { ! grep -q READY reprieved.out 2>/dev/null || [ ! -e /dev/reprieve/import ]; } && [ $k -lt 100 ]; do
+    sleep 0.05; k=$((k+1))
+  done
+}
+
+stop_sup() {
+  kill "$SUP" 2>/dev/null
+  wait "$SUP" 2>/dev/null
+  k=0; while [ -e /dev/reprieve/import ] && [ $k -lt 50 ]; do sleep 0.02; k=$((k+1)); done
+}
+
+start_svc() { # $1 binary, then its arguments
+  bin=$1; shift
+  ./$bin "$@" > radio_rm.out 2>&1 & SVC=$!
+  k=0; while [ ! -e /dev/radio ] && [ $k -lt 100 ]; do sleep 0.02; k=$((k+1)); done
+}
+
+stop_svc() {
+  kill $SVC 2>/dev/null; wait $SVC 2>/dev/null
+  k=0; while [ -e /dev/radio ] && [ $k -lt 100 ]; do sleep 0.02; k=$((k+1)); done
+}
+
+alive() { kill -0 $1 2>/dev/null && echo yes || echo no; }
+
+# The service's status line, read by a short-lived client; sets ST.
+status() {
+  ./headunit 50 > status.log 2>&1 & h=$!
+  sleep 0.3
+  kill -TERM $h 2>/dev/null; wait $h 2>/dev/null
+  ST=$(grep '^HEADUNIT' status.log | tail -1)
+}
+field() { echo "$1" | sed -n "s/.* $2=\([^ ]*\).*/\1/p"; }
+
+# A client that holds one connection open, so a rewind-enabled service does not
+# take its restart-at-idle exit in the middle of a check.
+start_holder() { ./headunit 50 > holder.log 2>&1 & HU=$!; sleep 0.3; }
+stop_holder() { kill -TERM $HU 2>/dev/null; wait $HU 2>/dev/null; }
+
+# Send one tag; prints ok, refused (EBADMSG), too-large (the service refused the
+# request whole) or lost (the service died under it).
+send() { # $1 tag, $2 delay_us, $3 "":/devctl
+  out=$(./radio_rm_write $1 $2 $3 2>&1)
+  case "$out" in
+    *"Bad message"*) echo refused ;;
+    *"Message too l"*) echo too-large ;;
+    *"wrote"*|*"devctl ok"*) echo ok ;;
+    *) echo lost ;;
+  esac
+}
+
+send_n() { # $1 n, $2 tag, $3 delay_us, $4 "":/devctl
+  ok=0; refused=0; lost=0; i=0
+  while [ $i -lt $1 ]; do
+    case $(send $2 $3 "$4") in ok) ok=$((ok+1)) ;; refused) refused=$((refused+1)) ;; *) lost=$((lost+1)) ;; esac
+    i=$((i+1))
+  done
+}
+
+# Wait for the service to die; sets STATUS to its exit status (139 = SIGSEGV).
+died() {
+  k=0; while kill -0 $SVC 2>/dev/null && [ $k -lt 50 ]; do sleep 0.04; k=$((k+1)); done
+  if kill -0 $SVC 2>/dev/null; then STATUS=alive; else wait $SVC 2>/dev/null; STATUS=$?; fi
+  k=0; while [ -e /dev/radio ] && [ $k -lt 100 ]; do sleep 0.02; k=$((k+1)); done
+}
+
+cases() { grep -c "^case" "$LOG" 2>/dev/null; }
+metas() { ls "$SPOOL" | grep -c '^case-[0-9]*\.meta$'; }
+key() { grep "^$2: " "$SPOOL/case-$1.meta" | sed "s/^$2: //"; }
+same() { cmp -s "$SPOOL/case-$1.bin" $2 && echo same || echo differs; }
+# The digest the supervisor logged for the door subscription of pid $1.
+digest() { grep "door: pid $1 subscribed" "$LOG" | tail -1 | sed -n 's/.*sha256 \([0-9a-f]*\).*/\1/p'; }
+# The last "N of 64 slots used" the supervisor logged.
+used() { grep -o '[0-9]* of 64 slots used' "$LOG" | tail -1 | sed 's/ of .*//'; }
+
+echo "== the executable digest, not the file at the path"
+rm -rf swap
+mkdir -p swap
+cp radio_rm swap/radio_rm
+cp radio_rm_rebuilt swap/rebuilt
+start_sup fresh
+start_svc swap/radio_rm ledger
+first=$SVC
+digest_before=$(digest $first)
+check "the service subscribed with a digest" 64 "$(echo -n "$digest_before" | wc -c | tr -d ' ')"
+check "a good tag: admitted" ok "$(send good.id3 -1)"
+rm -f swap/radio_rm
+cp swap/rebuilt swap/radio_rm
+check "the file at that path is now a different program" differs "$(cmp -s swap/radio_rm radio_rm || echo differs)"
+check "poison under the running service: it dies" lost "$(send poison-11.id3 -1)"
+died
+check "  case 0 armed" yes "$(key 0 armed)"
+check "  case 0 bound to the digest the process ran" "$digest_before" "$(key 0 binary-sha256)"
+start_svc swap/radio_rm ledger
+new=$SVC
+check "the replaced file's digest is a different one" differs \
+  "$( [ "$(digest $new)" != "$digest_before" ] && echo differs || echo same)"
+check "the same poison under the new bytes: not refused (they differ)" lost "$(send poison-11.id3 -1)"
+died
+check "  its own case is bound to the new digest" differs \
+  "$( [ "$(key 1 binary-sha256)" != "$(key 0 binary-sha256)" ] && echo differs || echo same)"
+start_svc swap/radio_rm ledger
+send_n 3 poison-11.id3 -1
+check "restarted on the new bytes: refused" 3 $refused
+stop_svc
+
+echo "== a service that starts before the supervisor"
+start_sup fresh
+start_svc radio_rm ledger
+check "a poison kills the first service and arms a case" lost "$(send poison-12.id3 -1)"
+died
+check "  case 0 armed" yes "$(key 0 armed)"
+stop_svc
+stop_sup
+start_svc radio_rm ledger
+early=$SVC
+check "with no supervisor running, the service starts" yes "$(alive $early)"
+check "  and serves: a good tag is admitted" ok "$(send good.id3 -1)"
+start_sup
+check "the supervisor is back and re-armed the case" 1 \
+  "$(grep 'spool:' $LOG | tail -1 | sed 's/.*spool: \([0-9]*\) case.*/\1/')"
+sleep 0.5
+check "the poison: refused by the service that started first" refused "$(send poison-12.id3 -1)"
+check "  and it is still the same process" yes "$(alive $early)"
+stop_svc
+
+echo "== a restarted supervisor's table reaches a running service"
+start_sup fresh
+start_svc radio_rm ledger rewind=5
+svc=$SVC
+start_holder
+check "poison-15 rewound in place" refused "$(send poison-15.id3 -1)"
+check "  case 0 armed" yes "$(key 0 armed)"
+check "  cases so far" 1 $(cases)
+stop_sup
+start_sup
+check "the new supervisor re-armed the spool" 1 \
+  "$(grep 'spool:' $LOG | tail -1 | sed 's/.*spool: \([0-9]*\) case.*/\1/')"
+sleep 0.5
+check "poison-15 (re-armed) still refused by the running service" refused "$(send poison-15.id3 -1)"
+check "poison-16 (new) rewound: a case the old table never had" refused "$(send poison-16.id3 -1)"
+check "  case 1 recorded after the restart" 2 $(cases)
+sleep 0.5
+check "poison-16 again: refused at the door, no second fault" refused "$(send poison-16.id3 -1)"
+check "  the service still up" yes "$(alive $svc)"
+status
+check "  rewound twice, not three times" 2 "$(field "$ST" rewound)"
+check "  cases, still" 2 $(cases)
+stop_holder
+stop_svc
+
+echo "== service slots are freed on every death"
+start_sup fresh
+i=0
+while [ $i -lt 70 ]; do
+  start_svc radio_rm ledger
+  kill -9 $SVC 2>/dev/null
+  wait $SVC 2>/dev/null
+  k=0; while [ -e /dev/radio ] && [ $k -lt 100 ]; do sleep 0.02; k=$((k+1)); done
+  i=$((i+1))
+done
+check "70 kill-and-restart cycles: the table stays small" 0 \
+  "$( [ "$(used)" -le 2 ] && echo 0 || echo "$(used)" )"
+start_svc radio_rm ledger
+check "a service still registers" yes "$(alive $SVC)"
+check "a crash after them still recovers via the ledger" lost "$(send poison-17.id3 100)"
+died
+check "  its case says ledger" ledger "$(key 0 route)"
+check "  and is armed" yes "$(key 0 armed)"
+stop_svc
+
+echo "== the service key (pid plus start time)"
+./slot_probe > slot.out 2>&1
+cat slot.out
+check "slot_probe rows failed" 0 "$(grep -c FAIL slot.out)"
+
+echo "== the request bound"
+start_sup fresh
+start_svc radio_rm ledger
+check "a 65,535-byte request kills the service" lost "$(send max_poison.id3 -1)"
+died
+check "  case 0 request-bytes" 65535 "$(key 0 request-bytes)"
+check "  case 0 not truncated" no "$(key 0 truncated)"
+check "  case 0 armed" yes "$(key 0 armed)"
+check "  case 0 byte-identical to the request sent" same "$(same 0 max_poison.id3)"
+start_svc radio_rm ledger
+send_n 3 max_poison.id3 -1
+check "the restarted service refuses the same 65,535 bytes" 3 $refused
+send_n 3 max_poison.id3 -1 devctl
+check "  and refuses it by devctl too" 3 $refused
+check "one byte over the bound: the service refuses the request whole" too-large "$(send over_poison.id3 -1)"
+check "  the service is still up" yes "$(alive $SVC)"
+check "  no case for it" 1 $(cases)
+check "  and good tags still pass" ok "$(send good.id3 -1)"
+stop_svc
+stop_sup
+
+echo "== hardening: $fails failed"
+[ "$fails" -eq 0 ]
