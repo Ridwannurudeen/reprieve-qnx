@@ -5,7 +5,7 @@ SRC=$(cd "$(dirname "$0")/.." && pwd)
 export REPRIEVE_WORK=${REPRIEVE_WORK:-/home/arsandbox/work/reprieve-secpol-build}
 export REPRIEVE_GUEST_PORT=${REPRIEVE_GUEST_PORT:-2223}
 export REPRIEVE_GUEST_DIR=${REPRIEVE_GUEST_DIR:-/tmp/secpol}
-case "$REPRIEVE_GUEST_PORT" in 2223|2227) ;; *) echo 'secpol tests require port 2223 or 2227' >&2; exit 2 ;; esac
+case "$REPRIEVE_GUEST_PORT" in 2223|2227|"${REPRIEVE_SECPOL_PORT:-2223}") ;; *) echo 'secpol tests require port 2223, 2227 or REPRIEVE_SECPOL_PORT' >&2; exit 2 ;; esac
 SSHOPT='-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR'
 bash "$SRC/build/build_stack.sh"
 source /home/arsandbox/qnx800/qnxsdp-env.sh >/dev/null

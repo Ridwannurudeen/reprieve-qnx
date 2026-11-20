@@ -9,13 +9,16 @@
 # checks that the hashes match on both. Guests: vehicle-a on 127.0.0.1:2224 and
 # vehicle-b on :2225 (build/fleet_vm.sh); guest directory REPRIEVE_GUEST_DIR,
 # default /tmp/fleet; host work directory REPRIEVE_WORK, default
-# ~/work/reprieve-fleet-build.
+# ~/work/reprieve-fleet-build. REPRIEVE_FLEET_PORT_A and REPRIEVE_FLEET_PORT_B move
+# the two ssh ports for a lane that runs the fleet on its own guests.
 set -e
 
 SRC="$(cd "$(dirname "$0")/.." && pwd)"
 export REPRIEVE_WORK=${REPRIEVE_WORK:-/home/arsandbox/work/reprieve-fleet-build}
 export REPRIEVE_GUEST_DIR=${REPRIEVE_GUEST_DIR:-/tmp/fleet}
-export REPRIEVE_GUEST_PORT=2224
+PORT_A=${REPRIEVE_FLEET_PORT_A:-2224}
+PORT_B=${REPRIEVE_FLEET_PORT_B:-2225}
+export REPRIEVE_GUEST_PORT=$PORT_A
 GDIR=$REPRIEVE_GUEST_DIR
 GUEST=root@127.0.0.1
 SSHOPT="-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR"
@@ -37,7 +40,7 @@ $CC -I. -o herd_forge herd_forge.c herd.o -lsocket -lcrypto
 $CC -I. -o herd_proxy herd_proxy.c herd.o -lsocket -lcrypto
 
 FILES="reprieved reprieve-cases reprieve-herd herd_forge herd_proxy radio_rm radio_rm_write tower tuner headunit poison.id3 good.id3"
-scp $SSHOPT -P 2224 reprieve-herd herd_forge herd_proxy "$SRC/build/fleet_guest.sh" "$GUEST":"$GDIR"/ >/dev/null
-ssh $SSHOPT -p 2225 "$GUEST" "mkdir -p $GDIR"
-scp $SSHOPT -P 2225 $FILES "$SRC/build/fleet_guest.sh" "$GUEST":"$GDIR"/ >/dev/null
-echo "BUILT once; copied to vehicle-a (2224) and vehicle-b (2225) $GDIR: $FILES fleet_guest.sh"
+scp $SSHOPT -P $PORT_A reprieve-herd herd_forge herd_proxy "$SRC/build/fleet_guest.sh" "$GUEST":"$GDIR"/ >/dev/null
+ssh $SSHOPT -p $PORT_B "$GUEST" "mkdir -p $GDIR"
+scp $SSHOPT -P $PORT_B $FILES "$SRC/build/fleet_guest.sh" "$GUEST":"$GDIR"/ >/dev/null
+echo "BUILT once; copied to vehicle-a ($PORT_A) and vehicle-b ($PORT_B) $GDIR: $FILES fleet_guest.sh"

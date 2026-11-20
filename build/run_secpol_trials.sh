@@ -11,6 +11,7 @@ case "$MODE" in
     baseline) PORT=2227; DEFAULT_WORK=$HOME/work/reprieve-secpol-baseline ;;
     *) echo "usage: $0 [secure|test-secure|baseline] [rounds]" >&2; exit 2 ;;
 esac
+PORT=${REPRIEVE_SECPOL_PORT:-$PORT}
 [[ "$ROUNDS" =~ ^[1-9][0-9]*$ ]] || { echo 'rounds must be a positive integer' >&2; exit 2; }
 ROUNDS=$((10#$ROUNDS))
 SRC=$(cd "$(dirname "$0")/.." && pwd)
