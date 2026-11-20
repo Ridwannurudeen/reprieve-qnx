@@ -1,0 +1,247 @@
+"""Tests for verify.py on synthetic packs: no QNX run and no SDK needed.
+
+Run: python3 -m unittest discover -s evidence -p 'test_*.py'
+"""
+
+import hashlib
+import os
+import tempfile
+import unittest
+from pathlib import Path
+
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+
+import verify
+
+REQUEST = bytes(range(47))
+
+
+def public_hex(key):
+    return key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw).hex()
+
+
+def case_lines(origin, status, armed, request, extra=()):
+    lines = [
+        "case: 0",
+        f"origin: {origin}",
+        f"status: {status}",
+        f"armed: {armed}",
+        "route: client",
+    ]
+    lines += list(extra)
+    lines += [
+        f"request-bytes: {len(request)}",
+        "truncated: no",
+        "binary-sha256: " + "ab" * 32,
+        "request-sha256: " + hashlib.sha256(request).hexdigest(),
+    ]
+    return lines
+
+
+def export_of(lines, request):
+    hexed = [" ".join(f"{b:02x}" for b in request[i : i + 16]) for i in range(0, len(request), 16)]
+    body = ["REPRIEVE-CASE 1"] + lines + ["request:"] + [" " + h for h in hexed] + ["end"]
+    return ("\n".join(body) + "\n").encode()
+
+
+class Pack:
+    """A valid pack: unit-a saw the crash, sent the case to unit-b, and sealed it."""
+
+    def __init__(self, root):
+        self.dir = Path(root) / "pack"
+        self.dir.mkdir()
+        self.roster = Path(root) / "roster"
+        self.a, self.b = Ed25519PrivateKey.generate(), Ed25519PrivateKey.generate()
+        self.signer = self.a
+        self.request = REQUEST
+        local = case_lines("local", "LOCAL, UNPROVEN", "yes", REQUEST)
+        self.files = {
+            "demo.txt": b"a demonstration run\n",
+            "case.meta": ("reprieve-meta: 1\n" + "\n".join(local) + "\n").encode(),
+            "request.bin": REQUEST,
+            "export.case": export_of(local, REQUEST),
+            "reprieved.log": (
+                "case 0: pid 77 (radio_rm) faulted\n"
+                f"  RECOVERED via client: {len(REQUEST)} bytes -> /tmp/spool/case-0.bin\n"
+                "  record case-0.meta: LOCAL, UNPROVEN, armed yes: this machine saw it\n"
+            ).encode(),
+            "received.meta": (
+                "reprieve-meta: 1\n"
+                + "\n".join(case_lines("import", "IMPORTED, UNPROVEN", "no", REQUEST))
+                + "\n"
+            ).encode(),
+        }
+        self.herd()
+        self.roster_text = (
+            f"unit-a {public_hex(self.a)} active\nunit-b {public_hex(self.b)} active\n"
+        )
+
+    def herd(self, sender=b"unit-a", receiver=b"unit-b", body_len=None, receiver_key=None):
+        nonce = os.urandom(16).hex().encode()
+        reph, seph = os.urandom(32).hex().encode(), os.urandom(32).hex().encode()
+        rsig = (
+            (receiver_key or self.b)
+            .sign(verify.transcript(sender, receiver, nonce, reph, seph))
+            .hex()
+            .encode()
+        )
+        ssig = self.a.sign(verify.transcript(receiver, sender, nonce, reph, seph)).hex().encode()
+        n = len(self.files["export.case"]) if body_len is None else body_len
+        self.files["herd.up"] = (
+            b"HERD-HELLO "
+            + sender
+            + b" "
+            + seph
+            + b"\nHERD-AUTH "
+            + ssig
+            + b"\n"
+            + n.to_bytes(4, "big")
+            + os.urandom(n + 16)
+        )
+        self.files["herd.down"] = (
+            b"REPRIEVE-HERD 2 "
+            + receiver
+            + b" "
+            + nonce
+            + b"\nHERD-HELLO "
+            + receiver
+            + b" "
+            + reph
+            + b"\nHERD-AUTH "
+            + rsig
+            + b"\nRECEIVED\n"
+        )
+
+    def write(self, names=None):
+        names = verify.FILES if names is None else names
+        for name, data in self.files.items():
+            (self.dir / name).write_bytes(data)
+        manifest = "REPRIEVE-EVIDENCE 1\nsigner: unit-a\n" + "".join(
+            f"{hashlib.sha256(self.files[n]).hexdigest()}  {n}\n" for n in names
+        )
+        (self.dir / "MANIFEST").write_bytes(manifest.encode())
+        (self.dir / "MANIFEST.sig").write_bytes(
+            self.signer.sign(manifest.encode()).hex().encode() + b"\n"
+        )
+        self.roster.write_text(self.roster_text)
+        return self
+
+
+class VerifyTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.pack = Pack(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def verdict(self):
+        verify.verify(self.pack.dir, self.pack.roster, say=lambda line: None)
+
+    def refused(self, fragment):
+        with self.assertRaises(verify.Refused) as caught:
+            self.verdict()
+        self.assertIn(fragment, str(caught.exception))
+
+    def test_valid_pack_verifies(self):
+        self.pack.write()
+        self.verdict()
+
+    def test_each_changed_file_is_refused(self):
+        for name in verify.FILES:
+            with self.subTest(name=name):
+                self.pack.write()
+                path = self.pack.dir / name
+                data = bytearray(path.read_bytes())
+                data[-2] ^= 1
+                path.write_bytes(bytes(data))
+                self.refused(f"{name}: its SHA-256 is not the one signed")
+
+    def test_changed_manifest_is_refused(self):
+        self.pack.write()
+        m = self.pack.dir / "MANIFEST"
+        m.write_bytes(m.read_bytes().replace(b"signer: unit-a", b"signer: unit-b"))
+        self.refused("MANIFEST: no key pinned for unit-b verifies it")
+
+    def test_signer_not_in_roster(self):
+        self.pack.roster_text = f"unit-b {public_hex(self.pack.b)} active\n"
+        self.pack.write()
+        self.refused("no key pinned for unit-a")
+
+    def test_revoked_signer(self):
+        self.pack.roster_text = (
+            f"unit-a {public_hex(self.pack.a)} revoked\nunit-b {public_hex(self.pack.b)} active\n"
+        )
+        self.pack.write()
+        self.refused("revoked key")
+
+    def test_mistyped_status_is_no_entry(self):
+        self.pack.roster_text = (
+            f"unit-a {public_hex(self.pack.a)} actve\nunit-b {public_hex(self.pack.b)} active\n"
+        )
+        self.pack.write()
+        self.refused("no key pinned for unit-a")
+
+    def test_signed_by_another_key(self):
+        self.pack.signer = Ed25519PrivateKey.generate()
+        self.pack.write()
+        self.refused("MANIFEST: no key pinned for unit-a verifies it")
+
+    def test_missing_file_in_manifest(self):
+        self.pack.write(names=[n for n in verify.FILES if n != "demo.txt"])
+        self.refused("MANIFEST: lists")
+
+    def test_request_differs_from_export(self):
+        self.pack.files["request.bin"] = REQUEST[:-1] + b"\xff"
+        self.pack.write()
+        self.refused("request.bin: differs")
+
+    def test_export_digest_wrong(self):
+        local = case_lines("local", "LOCAL, UNPROVEN", "yes", REQUEST)
+        self.pack.files["export.case"] = export_of(local, REQUEST[:-1] + b"\x00")
+        self.pack.herd()
+        self.pack.write()
+        self.refused("request-sha256 disagrees")
+
+    def test_log_without_the_recovery(self):
+        self.pack.files["reprieved.log"] = (
+            b"case 0: pid 77 (radio_rm) faulted\n  LOST: request not recovered\n"
+        )
+        self.pack.write()
+        self.refused("reprieved.log: no recovery")
+
+    def test_receiver_armed(self):
+        self.pack.files["received.meta"] = (
+            "reprieve-meta: 1\n"
+            + "\n".join(case_lines("import", "IMPORTED, UNPROVEN", "yes", REQUEST))
+            + "\n"
+        ).encode()
+        self.pack.write()
+        self.refused("received.meta: not stored IMPORTED, UNPROVEN and unarmed")
+
+    def test_receiver_signature_by_another_key(self):
+        self.pack.herd(receiver_key=Ed25519PrivateKey.generate())
+        self.pack.write()
+        self.refused("herd receiver signature")
+
+    def test_body_length_not_the_case(self):
+        self.pack.herd(body_len=len(self.pack.files["export.case"]) + 1)
+        self.pack.write()
+        self.refused("herd: the body is")
+
+    def test_sender_is_not_the_signer(self):
+        self.pack.herd(sender=b"unit-c")
+        self.pack.roster_text += f"unit-c {public_hex(self.pack.a)} active\n"
+        self.pack.write()
+        self.refused("herd: sent by unit-c")
+
+    def test_trailing_bytes_after_the_answer(self):
+        self.pack.write()
+        self.pack.files["herd.down"] += b"STORED\n"
+        self.pack.write()
+        self.refused("herd.down: not greeting, hello, auth, RECEIVED")
+
+
+if __name__ == "__main__":
+    unittest.main()
