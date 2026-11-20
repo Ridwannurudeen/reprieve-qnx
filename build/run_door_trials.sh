@@ -33,8 +33,12 @@ if [ "$PHASE" = door ]; then
     # SHA-256 wrote, and must be the poison fixture that was sent.
     want=$(sha256sum "$WORK/poison.id3" | cut -d' ' -f1)
     got=$(grep '^request-sha256: ' "$EXPORT" | cut -d' ' -f2)
-    [ "$want" = "$got" ] && echo "host check: exported request-sha256 = sha256sum of poison.id3 | PASS" ||
+    if [ "$want" = "$got" ]; then
+        echo "host check: exported request-sha256 = sha256sum of poison.id3 | PASS"
+    else
         echo "host check: exported request-sha256 = sha256sum of poison.id3 | FAIL"
+        exit 1
+    fi
     rm -rf "$WORK/forged"
     mkdir -p "$WORK/forged"
     python3 "$SRC/tools/make_case_files.py" "$EXPORT" "$WORK/good.id3" "$WORK/forged"

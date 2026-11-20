@@ -1,0 +1,4 @@
+# A separate filesystem channel prevents network-facing types opening the spool.
+# The backing file stays root-owned, so its bytes cannot bypass the channel gate.
+[num_sectors=64k]
+[uid=1010 gid=1010 dperms=750 type=dir] /

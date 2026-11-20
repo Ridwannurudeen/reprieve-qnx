@@ -11,8 +11,9 @@
 # status. Only the make_tags.py fixtures are sent.
 DIR=$1
 UC=$2
-cd "$DIR"
-SPOOL=$DIR/reprieve-rewind
+cd "$DIR" || exit 1
+. ./runtime_types.sh
+SPOOL=${REPRIEVE_SPOOL_ROOT:-$DIR}/reprieve-rewind
 LOG=$SPOOL/reprieved.log
 fails=0
 
@@ -26,7 +27,7 @@ start_sup() { # $1 "fresh" empties the spool first
   slay -f dumper 2>/dev/null
   k=0; while [ -e /dev/reprieve/import ] && [ $k -lt 50 ]; do sleep 0.02; k=$((k+1)); done
   [ "$1" = fresh ] && rm -rf "$SPOOL"
-  ./reprieved "$SPOOL" > reprieved.out 2>&1 &
+  $R_SUP ./reprieved "$SPOOL" > reprieved.out 2>&1 &
   SUP=$!
   k=0
   while { ! grep -q READY reprieved.out 2>/dev/null || [ ! -e /dev/reprieve/import ]; } && [ $k -lt 100 ]; do
@@ -40,7 +41,7 @@ stop_sup() {
 }
 
 start_svc() { # radio_rm arguments
-  ./radio_rm "$@" > radio_rm.out 2>&1 & SVC=$!
+  $R_RADIO ./radio_rm "$@" > radio_rm.out 2>&1 & SVC=$!
   k=0; while [ ! -e /dev/radio ] && [ $k -lt 50 ]; do sleep 0.02; k=$((k+1)); done
 }
 
@@ -52,7 +53,7 @@ stop_svc() {
 alive() { kill -0 $1 2>/dev/null && echo yes || echo no; }
 
 start_holder() {
-  ./headunit 50 > holder.log 2>&1 & HU=$!
+  $R_HEAD ./headunit 50 > holder.log 2>&1 & HU=$!
   sleep 0.3
 }
 
@@ -64,7 +65,7 @@ stop_holder() {
 
 # The service's status, read by a short-lived second client; ST is its summary.
 status() {
-  ./headunit 50 > status.log 2>&1 & h=$!
+  $R_HEAD ./headunit 50 > status.log 2>&1 & h=$!
   sleep 0.3
   kill -TERM $h; wait $h
   ST=$(grep '^HEADUNIT' status.log | tail -1)
@@ -243,7 +244,7 @@ start_sup fresh
 printf 'd1\n' > d1.req
 printf 'c1\n' > c1.req
 printf 'e1\n' > e1.req
-./rewind_probe 8 > probe.out 2>&1 & PROBE=$!
+$R_PROBE ./rewind_probe 8 > probe.out 2>&1 & PROBE=$!
 k=0; while [ ! -e /dev/rprobe ] && [ $k -lt 50 ]; do sleep 0.02; k=$((k+1)); done
 probe() { # $1 payload line, e.g. d1; prints refused or ok
   # stderr is captured before stdout goes to the device: the write error is

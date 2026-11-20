@@ -65,6 +65,89 @@ and copies the binaries and fixtures to the guest directory. Environment
 overrides: `REPRIEVE_WORK` (host build directory), `REPRIEVE_GUEST_DIR` (guest
 directory, default `/tmp`), `REPRIEVE_GUEST_PORT` (default 2222).
 
+## Enforcing security policy
+
+Run these commands inside WSL Ubuntu-24.04 as `arsandbox`, from this repository.
+The image builder owns only `~/vm-secpol` on SSH port 2223 and the optional
+`~/vm-secpol-baseline` on port 2227. It checks a running QEMU's disk ownership
+before stopping it. Building recreates that image's disk, including its data
+partition; stop the image before building.
+
+```sh
+bash build/build_secpol_image.sh stop secure
+bash build/build_secpol_image.sh build secure
+bash build/build_secpol_image.sh boot secure
+bash build/run_secpol_trials.sh secure 3
+```
+
+The builder concatenates `build/secpol/platform.policy` and
+`build/secpol/reprieve.policy`, validates them with `secpolcompile`, and builds
+with `mkqnximage --secpol=secure --policy=...`. No mutable-policy option is used.
+`secpol -Q` in the guest must report an immutable policy. Compiled policies,
+filesystem images and executables remain under the WSL VM/build directories.
+The checked-in policy contains the reasons for the component grants.
+
+The platform policy starts from the SDP generator's QEMU boot policy. To examine
+new workload requirements, build and boot mode `develop` instead of `secure`;
+this uses the SDP's `open` mode with the same initial policy and component
+launches. Read `/dev/secpolgenerate/policy`, `unused` and `errors`, then review
+each proposed rule. Open mode permits policy generation and is not an enforcing
+deployment. In secure mode, the monitor starts after `secpolpush`, as UID 40,
+without the generator's `-u` or `-t` options, and only observes errors.
+
+`build/runtime_types.sh` selects typed launches from the image marker. The test
+drivers remain administrative processes; the product processes use these
+identities:
+
+| Component | Security type | UID:GID |
+|---|---|---|
+| Supervisor | `reprieved_t` | `1010:1010` |
+| Case manager | `reprieve_cases_t` | `1011:1010` |
+| Herd | `reprieve_herd_t` | `1012:1010` |
+| Radio resource manager | `radio_rm_t` | `1013:1013` |
+| Tuner | `radio_tuner_t` | `1009:1009` |
+| Tower | `tower_t` | `1014:1014` |
+| Head unit | `headunit_t` | `1015:1015` |
+
+The supervisor's child type is forced by `default_spawn_type`; its spawn
+attributes give the parser its separate UID. The shared spool group permits
+reading evidence and appending to the log. The parser cannot modify evidence
+files or remove them from the supervisor-owned directory. The group-writable
+import node permits the Herd to submit cases without granting it the spool.
+
+The spool is a separate QNX6 filesystem served by `reprieve_spool_t` at
+`/var/reprieve`, backed by a root-owned mode-0600 image. QNX channel permissions
+operate per resource-manager channel, not per filename. A separate filesystem
+channel therefore prevents the Herd and network-facing components from opening
+spool files even if their DAC credentials would permit a read. Ordinary
+filesystem access for the Herd's UID-owned keys/roster and the tower's fixtures
+still follows DAC. Rewind's memory-read ability is bounded by UID 1013; this also
+permits reads of other processes using that UID. Give unrelated services
+different UIDs.
+
+`run_secpol_trials.sh` builds with `-Wall`, runs regression, door/rejection,
+import after an actual QEMU restart, both rewind paths, hardening, stack, Herd
+and typed denial trials. It stops on failure and keeps logs beside its WSL build
+directory. The denial harness checks a real permission error and a matching
+PID/type/ability audit entry, with valid-object positive controls. The stack
+checks the case's sender UID and numeric security type against `radio_tuner_t`
+and checks refusal of the repeated poison. Sender identity is recorded; the door
+continues to match request bytes and the running executable's digest.
+
+For the non-policy comparison:
+
+```sh
+bash build/build_secpol_image.sh build baseline
+bash build/build_secpol_image.sh boot baseline
+bash build/run_secpol_trials.sh baseline 3
+```
+
+To build only the stack, Herd and policy test tools for the enforcing guest,
+run `bash build/build_secpol_tests.sh`. The normal host suite wrappers also work
+with `REPRIEVE_GUEST_PORT=2223`, `REPRIEVE_GUEST_DIR=/tmp/secpol` and
+`REPRIEVE_WORK=$HOME/work/reprieve-secpol-build`. Never publish the resulting QNX
+binaries or evaluation logs; keep local results in `docs/*-private.md`.
+
 ## Run the end-to-end recovery trials
 
 ```sh
@@ -554,7 +637,7 @@ and the parse.
 |---|---|
 | `/dev/reprieve/cases/` | lists the case numbers that have a record |
 | `/dev/reprieve/cases/<n>` | read-only: case n as a case file, generated at `open()` |
-| `/dev/reprieve/import` | write-only, owner only: write a case file to import it |
+| `/dev/reprieve/import` | write-only, owner/group: write a case file to import it |
 
 A case file is ASCII: `REPRIEVE-CASE 1`, then the case record's `key: value` lines
 (case, origin, status, armed, route, sender, binary and request digests, and so

@@ -1,0 +1,127 @@
+#!/bin/sh
+# Run in the enforcing guest; retain each exact probe and audit record for review.
+[ "$#" = 1 ] || { echo 'usage: sh secpol_denials.sh <guest-dir>'; exit 2; }
+DIR=$1
+cd "$DIR" || exit 1
+. ./runtime_types.sh
+[ "$REPRIEVE_TYPED" = 1 ] || { echo 'FAIL: enforcing image marker absent'; exit 1; }
+[ -r /dev/secpolgenerate/errors ] || { echo 'FAIL: policy audit unavailable'; exit 1; }
+SPOOL=/var/reprieve/denials
+fails=0
+passes=0
+SUP=
+HOLD=
+
+cleanup() {
+    [ -z "$SUP" ] || kill "$SUP" 2>/dev/null
+    [ -z "$HOLD" ] || kill "$HOLD" 2>/dev/null
+    slay -f reprieve-cases 2>/dev/null
+    wait 2>/dev/null
+}
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+
+fail() {
+    echo "FAIL: $*"
+    fails=$((fails+1))
+}
+
+# A positive control must succeed on the exact object used by the denied trial.
+allowed() {
+    "$@" > secpol-control.out 2>&1
+    status=$?
+    if [ "$status" != 1 ] || ! grep -q '^ALLOWED ' secpol-control.out; then
+        cat secpol-control.out
+        fail "positive control: $*"
+        return 1
+    fi
+}
+
+denied() { # type, uid, audit operation, then probe arguments
+    type=$1; uid=$2; operation=$3
+    shift 3
+    case "$type" in
+        reprieved_t|reprieve_cases_t|reprieve_herd_t) gid=1010 ;;
+        *) gid=$uid ;;
+    esac
+    out=secpol-denial-$type.out
+    audit=secpol-denial-$type.audit
+    if ! secpolgenerate -C clear errors; then
+        fail "$type: cannot clear policy audit"
+        return
+    fi
+    on -T "$type" -u "$uid:$gid" ./secpol_probe "$@" > "$out" 2>&1
+    status=$?
+    cat "$out"
+    pid=$(sed -n 's/^TYPE pid=\([0-9][0-9]*\) type=[0-9][0-9]* uid=[0-9][0-9]*$/\1/p' "$out")
+    typeid=$(sed -n 's/^TYPE pid=[0-9][0-9]* type=\([0-9][0-9]*\) uid=[0-9][0-9]*$/\1/p' "$out")
+    if [ "$status" != 0 ] || [ -z "$pid" ] || [ -z "$typeid" ] || [ "$typeid" = 0 ] ||
+       ! grep -q "^TYPE pid=$pid type=$typeid uid=$uid\$" "$out" ||
+       ! grep -Eq '^DENIED .* (EACCES|EPERM) errno=' "$out"; then
+        fail "$type: probe did not prove a typed permission denial"
+        return
+    fi
+    # The monitor flushes asynchronously. A missing audit is a failed trial.
+    k=0
+    while [ "$k" -lt 40 ]; do
+        sleep 0.1
+        if ! cat /dev/secpolgenerate/errors > "$audit"; then
+            fail "$type: cannot read policy audit"
+            return
+        fi
+        if grep -F "pid:$pid type:$type)" "$audit" | grep -F "failed to use ability $operation" > /dev/null; then
+            echo "PASS: $type denied $* with matching pid/type/operation audit"
+            passes=$((passes+1))
+            return
+        fi
+        k=$((k+1))
+    done
+    cat "$audit"
+    fail "$type: no matching policy audit for pid $pid and $operation"
+}
+
+# Stale product instances must not supply the paths or hold the dumper slot.
+slay -f reprieved reprieve-cases radio_rm radio_rm_fixed radio_rm_rebuilt radio_rm_write tuner tower headunit reprieve-herd dumper 2>/dev/null
+k=0
+while [ -e /dev/reprieve/import ] && [ "$k" -lt 100 ]; do sleep 0.05; k=$((k+1)); done
+[ ! -e /dev/reprieve/import ] || { echo 'FAIL: stale case resource manager'; exit 1; }
+mkdir -p "$SPOOL" || exit 1
+chown 1010:1010 "$SPOOL" || exit 1
+chmod 750 "$SPOOL" || exit 1
+printf 'secpol denial fixture\n' > "$SPOOL/protected" || exit 1
+chown 1010:1010 "$SPOOL/protected" || exit 1
+chmod 640 "$SPOOL/protected" || exit 1
+$R_SUP ./reprieved "$SPOOL" > secpol-denials-supervisor.out 2>&1 &
+SUP=$!
+k=0
+while { ! grep -q READY secpol-denials-supervisor.out || [ ! -e /dev/reprieve/import ]; } && [ "$k" -lt 100 ]; do
+    sleep 0.05; k=$((k+1))
+done
+if ! grep -q READY secpol-denials-supervisor.out || [ ! -e /dev/reprieve/import ]; then
+    cat secpol-denials-supervisor.out
+    echo 'FAIL: denial supervisor not ready'
+    exit 1
+fi
+on -T user_root_t -u 1015:1015 ./secpol_probe hold > secpol-denials-hold.out 2>&1 &
+HOLD=$!
+k=0
+while ! grep -q '^HOLD ' secpol-denials-hold.out && [ "$k" -lt 50 ]; do sleep 0.05; k=$((k+1)); done
+target=$(sed -n 's/^HOLD pid=\([0-9][0-9]*\) address=.*/\1/p' secpol-denials-hold.out)
+address=$(sed -n 's/^HOLD pid=[0-9][0-9]* address=\(.*\)$/\1/p' secpol-denials-hold.out)
+[ -n "$target" ] && [ -n "$address" ] || { echo 'FAIL: live memory fixture unavailable'; exit 1; }
+grep -q "^TYPE pid=$target type=[0-9][0-9]* uid=1015\$" secpol-denials-hold.out ||
+    { echo 'FAIL: memory fixture uid is not 1015'; exit 1; }
+
+allowed ./secpol_probe memory "$target" "$address" && denied reprieved_t 1010 xprocess_mem_read memory "$target" "$address"
+denied reprieve_cases_t 1011 dumper dumper
+# Same DAC identity, broader administrative type: the file is genuinely readable.
+allowed on -T user_root_t -u 1012:1010 ./secpol_probe open "$SPOOL/protected" r &&
+    denied reprieve_herd_t 1012 channel_connect:reprieve_spool_t open "$SPOOL/protected" r
+allowed ./secpol_probe memory "$target" "$address" && denied radio_rm_t 1013 xprocess_mem_read memory "$target" "$address"
+if allowed ./secpol_probe open /dev/reprieve/import w; then
+    denied radio_tuner_t 1009 channel_connect:reprieve_cases_t open /dev/reprieve/import w
+    denied tower_t 1014 channel_connect:reprieve_cases_t open /dev/reprieve/import w
+    denied headunit_t 1015 channel_connect:reprieve_cases_t open /dev/reprieve/import w
+fi
+echo "secpol denials: $passes passed, $fails failed"
+[ "$passes" = 7 ] && [ "$fails" = 0 ]

@@ -10,13 +10,22 @@
 # door; a plain relaunch loop restarts the service; the head unit and the tuner
 # reconnect. After REBROADCAST_AT good tags the tower sends the same poison again:
 # the restarted service refuses it at the door and stays up.
-cd "$(dirname "$0")"
-SPOOL=$PWD/stack-spool
+cd "$(dirname "$0")" || exit 1
+. ./runtime_types.sh
+SPOOL=${REPRIEVE_SPOOL_ROOT:-$PWD}/stack-spool
 TUNER_UID=1009
 TUNER_TYPE=radio_tuner_t
 GOOD_BEFORE=4
 REBROADCAST_AT=7
 GOOD_TOTAL=10
+fails=0
+
+check() { # $1 label, $2 expected, $3 got
+  if [ "$2" = "$3" ]; then r=PASS; else r=FAIL; fails=$((fails+1)); fi
+  printf '%-58s | expected %4s | got %4s | %s\n' "$1" "$2" "$3" "$r"
+}
+
+field() { echo "$1" | sed -n "s/.* $2=\([^ ]*\).*/\1/p"; }
 
 # Leftovers from an earlier run, then the stock dumper, which holds the slot.
 for p in tower tuner headunit radio_rm reprieved dumper; do
@@ -24,7 +33,7 @@ for p in tower tuner headunit radio_rm reprieved dumper; do
 done
 rm -rf "$SPOOL" stop radio_exits.log reprieved.out radio_rm.out headunit.log tuner.log tower.log
 
-./reprieved "$SPOOL" > reprieved.out 2>&1 &
+$R_SUP ./reprieved "$SPOOL" > reprieved.out 2>&1 &
 SUP=$!
 k=0
 while ! grep -q READY reprieved.out 2>/dev/null && [ $k -lt 100 ]; do sleep 0.05; k=$((k+1)); done
@@ -35,20 +44,22 @@ fi
 # A plain relaunch loop, standing in for any supervisor that restarts a dead
 # service. It is not part of Reprieve. Each exit status is recorded
 # (139 = SIGSEGV), an independent crash count to set against reprieved's cases.
-( while [ ! -e stop ]; do ./radio_rm ledger; echo $? >> radio_exits.log; done ) > radio_rm.out 2>&1 &
+( while [ ! -e stop ]; do $R_RADIO ./radio_rm ledger; echo $? >> radio_exits.log; done ) > radio_rm.out 2>&1 &
 LOOP=$!
 k=0
 while [ ! -e /dev/radio ] && [ $k -lt 100 ]; do sleep 0.05; k=$((k+1)); done
 
-./headunit > headunit.log 2>&1 &
+$R_HEAD ./headunit > headunit.log 2>&1 &
 HU=$!
 
 # The tuner is the untrusted sender: a dedicated non-root uid, and on a secpol
-# image its own type (develop mode creates the type on first use).
-if on -T $TUNER_TYPE true 2>/dev/null; then
+# image its own type. Typed suites must never fall back to the harness type.
+if [ "$REPRIEVE_TYPED" = 1 ]; then
   TYPEOPT="-T $TUNER_TYPE"
+  tuner_type_id=$(secpol -t "$TUNER_TYPE") || { echo "cannot resolve tuner security type" >&2; exit 1; }
 else
   TYPEOPT=""
+  tuner_type_id=0
   echo "note: no secpol type on this image; the tuner runs under its uid only"
 fi
 on $TYPEOPT -u $TUNER_UID:$TUNER_UID ./tuner > tuner.log 2>&1 &
@@ -58,12 +69,14 @@ while ! grep -q "/dev/radio open" tuner.log 2>/dev/null && [ $k -lt 100 ]; do sl
 echo "== the untrusted tuner"
 pidin -p tuner -F "%a %n %_ %U %V"
 
-./tower -n $GOOD_TOTAL -x poison.id3 -a $GOOD_BEFORE > tower.log 2>&1 &
+$R_TOWER ./tower -n $GOOD_TOTAL -x poison.id3 -a $GOOD_BEFORE > tower.log 2>&1 &
 TW=$!
 k=0
 while ! grep -q "^tower: good tag $REBROADCAST_AT:" tower.log 2>/dev/null && [ $k -lt 200 ]; do sleep 0.05; k=$((k+1)); done
 kill -USR1 $TW
+check "tower accepted poison rebroadcast signal" 0 "$?"
 wait $TW
+check "tower completed" 0 "$?"
 sent=$(sed -n 's/^TOWER good=\([0-9]*\) poison=\([0-9]*\)$/\1 \2/p' tower.log)
 total=$(echo $sent | awk '{print $1 + $2}')
 k=0
@@ -72,8 +85,10 @@ sleep 0.5
 
 slay -s SIGTERM -f tuner
 wait $TU
+check "tuner stopped cleanly" 0 "$?"
 kill -TERM $HU
 wait $HU
+check "head unit stopped cleanly" 0 "$?"
 touch stop
 slay -f radio_rm
 wait $LOOP
@@ -114,3 +129,26 @@ printf 'reprieved: cases %s, recovered %s (client route %s, ledger route %s), lo
   "$cases" "$rec" "$cl" "$lg" "$lost" "$same"
 grep "^TUNER received" tuner.log
 grep "^HEADUNIT" headunit.log
+
+check "tower sent every good tag and both poison broadcasts" "$GOOD_TOTAL 2" "$sent"
+check "service runs (one crash, one final stop)" 2 "$exits"
+check "service SIGSEGV" 1 "$segv"
+check "one case recorded" 1 "$cases"
+check "one request recovered" 1 "$rec"
+check "no request lost" 0 "$lost"
+check "recovered poison byte-identical" 1 "$same"
+check "case sender uid is the untrusted tuner" "$TUNER_UID" "$(sed -n 's/^sender-uid: //p' "$SPOOL/case-0.meta")"
+check "case sender type is the untrusted tuner" "$tuner_type_id" "$(sed -n 's/^sender-type: //p' "$SPOOL/case-0.meta")"
+TUNER=$(grep '^TUNER received' tuner.log)
+HEADUNIT=$(grep '^HEADUNIT' headunit.log)
+check "tuner received every broadcast" "$((GOOD_TOTAL+2))" "$(field "$TUNER" received)"
+check "tuner good tags admitted" "$GOOD_TOTAL" "$(field "$TUNER" ok)"
+check "tuner repeat poison refused" 1 "$(field "$TUNER" refused)"
+check "tuner first poison lost to crash" 1 "$(field "$TUNER" errors)"
+check "tuner reconnected after crash" 1 "$(field "$TUNER" reconnects)"
+check "head unit observed one restart" 1 "$(field "$HEADUNIT" restarts)"
+check "head unit reconnected once" 1 "$(field "$HEADUNIT" reconnects)"
+check "head unit sees live service" 1 "$(field "$HEADUNIT" up)"
+check "head unit sees refused poison" 1 "$(field "$HEADUNIT" refused)"
+echo "== stack: $fails failed"
+[ "$fails" -eq 0 ]

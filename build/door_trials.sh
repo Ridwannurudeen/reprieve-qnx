@@ -7,8 +7,9 @@
 #   import   on a fresh boot: import <dir>/export-0.case into an empty spool
 DIR=$1
 PHASE=$2
-cd "$DIR"
-SPOOL=$DIR/reprieve-door
+cd "$DIR" || exit 1
+. ./runtime_types.sh
+SPOOL=${REPRIEVE_SPOOL_ROOT:-$DIR}/reprieve-door
 LOG=$SPOOL/reprieved.log
 fails=0
 
@@ -22,7 +23,7 @@ start_sup() { # $1 "fresh" empties the spool first
   slay -f dumper 2>/dev/null
   k=0; while [ -e /dev/reprieve/import ] && [ $k -lt 50 ]; do sleep 0.02; k=$((k+1)); done
   [ "$1" = fresh ] && rm -rf "$SPOOL"
-  ./reprieved "$SPOOL" > reprieved.out 2>&1 &
+  $R_SUP ./reprieved "$SPOOL" > reprieved.out 2>&1 &
   SUP=$!
   k=0
   while { ! grep -q READY reprieved.out 2>/dev/null || [ ! -e /dev/reprieve/import ]; } && [ $k -lt 100 ]; do
@@ -36,7 +37,7 @@ stop_sup() {
 }
 
 start_svc() { # $1 binary; the service runs in ledger mode, as in the stack
-  ./$1 ledger 2>/dev/null & SVC=$!
+  $R_RADIO ./$1 ledger 2>/dev/null & SVC=$!
   k=0; while [ ! -e /dev/radio ] && [ $k -lt 50 ]; do sleep 0.02; k=$((k+1)); done
 }
 
@@ -125,7 +126,16 @@ if [ "$PHASE" = door ]; then
   check "non-root sender (uid 1001), new poison: service dies" lost $(send poison-06.id3 -1 "" 1001:1001)
   died; check "  exit status" 139 $STATUS
   check "  case 2 sender uid" 1001 "$(key 2 sender-uid)"
-  check "  case 2 sender type id (no policy on this image)" 0 "$(key 2 sender-type)"
+  # radio_rm_write inherits the harness type; changing its uid does not choose
+  # a security type. Resolve the kernel-reported name instead of assuming id 0.
+  if [ "$REPRIEVE_TYPED" = 0 ]; then
+    sender_type_id=0
+  else
+    sender_type=$(pidin -p $$ -f _ | tail -1 | tr -d ' ')
+    sender_type_id=$(secpol -t "$sender_type") || { echo "cannot resolve sender security type" >&2; exit 1; }
+  fi
+  check "  launching security type resolved" yes "$([ -n "$sender_type_id" ] && echo yes)"
+  check "  case 2 sender type matches launching type" "$sender_type_id" "$(key 2 sender-type)"
   start_svc radio_rm
   send_n 5 poison-06.id3 -1; check "same poison from root: refused (bytes, not sender)" 5 $refused
 

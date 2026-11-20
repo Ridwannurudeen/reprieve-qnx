@@ -1,0 +1,135 @@
+# SPDX-License-Identifier: MIT
+# Component types have no default abilities, unrestricted access or DAC overrides.
+type reprieved_t;
+type reprieve_cases_t;
+type reprieve_herd_t;
+type radio_rm_t;
+type radio_tuner_t;
+type tower_t;
+type headunit_t;
+type reprieve_probe_t;
+type reprieve_spool_t;
+type reprieve_spool_t__run;
+type secpolgen_t;
+
+# The operator runs test drivers, deploys files, signals children and assigns
+# types. No shipped component executes as this administrative login type.
+allow user_root_t self:ability { default_priv };
+allow user_root_t self:ability {
+    nonroot spawn fork prot_exec map_fixed pgrp channel_connect
+    setuid:0 setgid:0 # PAM's administrative login credential setup
+};
+allow_attach user_root_t /...;
+allow_link user_root_t /...;
+# SSH may enter the administrative login type; components cannot enter it.
+allow sshd_t self:ability { gain_priv:default_priv,channel_connect };
+
+# Executable mappings and anonymous mappings, including rewind's fixed restore.
+allow { reprieved_t reprieve_cases_t reprieve_herd_t radio_rm_t radio_tuner_t
+        tower_t headunit_t reprieve_probe_t } self:ability {
+    nonroot prot_exec map_fixed
+};
+
+# Supervisor owns the named service, dumper event and read-only door handles.
+allow_attach reprieved_t /dev/name/local/reprieve_sup;
+allow reprieved_t self:ability {
+    nonroot
+    pathspace       # name_attach above
+    public_channel  # receives registrations, reports, imports and pulses
+    dumper          # register event and continue held termination
+    spawn           # exactly the case manager; its type is forced below
+    spawn_setuid:1011 # isolate the case parser from daemon-owned evidence
+    settypeid:reprieve_cases_t # authorize the forced child type transition
+    # Thread enumeration discovers blocked senders across the installed OS uids.
+    # UID 40 is the secure image's audit observer, absent from open-mode boot.
+    xprocess_query:0,15,20-22,24-25,29-30,33-34,37-38,40,43-44,47-48,1001,1009-1015
+    # Read the registered victim/probe and blocked regression/tuner senders.
+    xprocess_mem_read:0,1001,1009,1013
+    channel_connect:reprieved_t,reprieve_spool_t,random_t
+};
+# Untrusted text is parsed by a child with no dumper or peer-memory privileges.
+default_spawn_type reprieved_t reprieve_cases_t;
+allow_attach reprieve_cases_t { /dev/reprieve/cases /dev/reprieve/import };
+allow reprieve_cases_t self:ability {
+    nonroot pathspace public_channel # publishes case/export and import nodes
+    channel_connect:reprieved_t,reprieve_spool_t # decoded imports; spool/log I/O
+};
+
+# Herd reads its uid-owned key/roster on /data, gets random bytes for OpenSSL,
+# uses TCP 5011, and exports/imports solely through the case resource manager.
+allow reprieve_herd_t self:ability {
+    nonroot
+    channel_connect:devb_t,random_t,io_sock_t,reprieve_cases_t
+    network/jailroot # socket open checks PRIV_JAIL_ROOT for unjailed prison0
+};
+
+# Victim owns /dev/radio and asks the supervisor for its own door/ledger.
+# Rewind's self-read is authorized by uid; the SDP cannot express self-only.
+allow_attach radio_rm_t /dev/radio;
+allow radio_rm_t self:ability {
+    nonroot pathspace public_channel
+    xprocess_mem_read:1013 # rewind copies its own registered memory region
+    channel_connect:reprieved_t
+};
+
+# UDP multicast reception and a connection to /dev/radio, no filesystem or import.
+allow radio_tuner_t self:ability {
+    nonroot channel_connect:io_sock_t,radio_rm_t
+    network/jailroot # socket open checks PRIV_JAIL_ROOT for unjailed prison0
+};
+# Tower reads a public fixture and sends UDP multicast; it cannot reach the radio.
+allow tower_t self:ability {
+    nonroot channel_connect:devb_t,io_sock_t
+    network/jailroot # socket open checks PRIV_JAIL_ROOT for unjailed prison0
+};
+# The head unit only connects to the radio service; no network or spool channel.
+allow headunit_t self:ability {
+    nonroot channel_connect:radio_rm_t
+};
+
+# A test-only service exercises actual restore writes and handle exhaustion.
+allow_attach reprieve_probe_t /dev/rprobe;
+allow reprieve_probe_t self:ability {
+    nonroot pathspace public_channel channel_connect:reprieved_t
+    xprocess_mem_read:1013 # rewind probe copies its own registered region
+};
+
+# The backing image is root:root 0600. Only this trusted filesystem driver can
+# open it; runtime users cannot bypass channel isolation through its raw bytes.
+allow_attach reprieve_spool_t { mount:/ /dev/reprieve0 /var/reprieve };
+allow reprieve_spool_t self:ability {
+    pathspace       # attach the block device and spool mount
+    rsrcdbmgr       # io-blk device allocation
+    mem_lock        # io-blk buffer cache
+    prot_exec       # load io-blk and fs-qnx6 modules
+    map_fixed       # module mappings
+    public_channel  # filesystem requests
+    channel_connect:fsevmgr_t,devb_t # filesystem notifications and backing file
+    settypeid:reprieve_spool_t__run # io-blk's post-initialization transition
+};
+derive_type reprieve_spool_t run reprieve_spool_t__run;
+allow_attach reprieve_spool_t__run /var/reprieve;
+allow reprieve_spool_t__run self:ability {
+    channel_connect:devb_t # backing image remains open during operation
+};
+# The OS filesystem notifier observes the new mount through its own channel.
+allow { fsevmgr_t fsevmgr_t__run } self:ability {
+    nonroot channel_connect:reprieve_spool_t
+};
+# The pipe manager sends SIGPIPE to closed-reader pipeline writers across uids.
+allow { pipe_t pipe_t__run } self:ability { nonroot signal:13 };
+
+# Secure-image observer from the SDP's monitoring recipe: it never gets -t/-u
+# and starts AFTER secpolpush, so it cannot add privileges to the loaded policy.
+allow secpolgen_t self:ability {
+    nonroot         # monitor runs as the SDP recipe's dedicated uid 40
+    pathspace       # audit resource-manager paths below
+    mem_phys        # trace-buffer mappings
+    prot_exec       # trace-monitor module
+    interrupt:2147418112 # trace-monitor pseudo interrupt (SDP recipe)
+    io              # kernel trace capture (SDP recipe)
+    trace           # observe policy denials
+    map_fixed       # trace-buffer mappings
+    public_channel  # audit-control channel
+};
+allow_attach secpolgen_t { /dev/secpolgenerate/... /dev/name/local/_tracelog };

@@ -24,8 +24,9 @@
 #   the request bound       a 65,535-byte request recovers and is refused
 #                           byte-identical; 65,537 bytes is refused whole
 DIR=$1
-cd "$DIR"
-SPOOL=$DIR/reprieve-hardening
+cd "$DIR" || exit 1
+. ./runtime_types.sh
+SPOOL=${REPRIEVE_SPOOL_ROOT:-$DIR}/reprieve-hardening
 LOG=$SPOOL/reprieved.log
 fails=0
 
@@ -39,7 +40,7 @@ start_sup() { # $1 "fresh" empties the spool first
   slay -f dumper 2>/dev/null
   k=0; while [ -e /dev/reprieve/import ] && [ $k -lt 50 ]; do sleep 0.02; k=$((k+1)); done
   [ "$1" = fresh ] && rm -rf "$SPOOL"
-  ./reprieved "$SPOOL" > reprieved.out 2>&1 &
+  $R_SUP ./reprieved "$SPOOL" > reprieved.out 2>&1 &
   SUP=$!
   k=0
   while { ! grep -q READY reprieved.out 2>/dev/null || [ ! -e /dev/reprieve/import ]; } && [ $k -lt 100 ]; do
@@ -55,7 +56,7 @@ stop_sup() {
 
 start_svc() { # $1 binary, then its arguments
   bin=$1; shift
-  ./$bin "$@" > radio_rm.out 2>&1 & SVC=$!
+  $R_RADIO ./$bin "$@" > radio_rm.out 2>&1 & SVC=$!
   k=0; while [ ! -e /dev/radio ] && [ $k -lt 100 ]; do sleep 0.02; k=$((k+1)); done
 }
 
@@ -68,7 +69,7 @@ alive() { kill -0 $1 2>/dev/null && echo yes || echo no; }
 
 # The service's status line, read by a short-lived client; sets ST.
 status() {
-  ./headunit 1000 > status.log 2>&1 & h=$!
+  $R_HEAD ./headunit 1000 > status.log 2>&1 & h=$!
   # The screen is flushed after the poll. Stop during the long sleep after it,
   # not during a later devctl, where SIGTERM could manufacture an "up=0".
   k=0; while ! grep -q 'head unit reconnects:' status.log && [ $k -lt 100 ]; do sleep 0.02; k=$((k+1)); done
@@ -79,7 +80,7 @@ field() { echo "$1" | sed -n "s/.* $2=\([^ ]*\).*/\1/p"; }
 
 # A client that holds one connection open, so a rewind-enabled service does not
 # take its restart-at-idle exit in the middle of a check.
-start_holder() { ./headunit 50 > holder.log 2>&1 & HU=$!; sleep 0.3; }
+start_holder() { $R_HEAD ./headunit 50 > holder.log 2>&1 & HU=$!; sleep 0.3; }
 stop_holder() { kill -TERM $HU 2>/dev/null; wait $HU 2>/dev/null; }
 
 # Send one tag; prints ok, refused (EBADMSG), too-large (the service refused the
@@ -220,7 +221,7 @@ echo "== a door check inside a rewind window that finds a refresh due"
 # 150 ms inside the window, longer than the 100 ms retry interval, so the check
 # after it is always due.
 stop_sup
-./rewind_probe 8 > probe.out 2>&1 &
+$R_PROBE ./rewind_probe 8 > probe.out 2>&1 &
 P=$!
 k=0; while [ ! -e /dev/rprobe ] && [ $k -lt 100 ]; do sleep 0.02; k=$((k+1)); done
 check "with no supervisor: a slow request inside a window is admitted" ok \
@@ -270,7 +271,7 @@ stop_svc
 
 echo "== a subscriber keeps an unopened handle across resource exhaustion"
 start_sup fresh
-./door_handle_probe > handle.out 2>&1
+$R_PROBE ./door_handle_probe > handle.out 2>&1
 check "sixty failed opens, then the original handle opens" 0 "$?"
 cat handle.out
 hp=$(sed -n 's/HANDLE pid=\([0-9]*\).*/\1/p' handle.out)

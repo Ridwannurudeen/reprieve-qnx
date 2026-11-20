@@ -5,7 +5,7 @@
  *   /dev/reprieve/cases/<n>   read-only: case n as a self-describing case file,
  *                             generated from the spool at open(), so a reader
  *                             sees one consistent snapshot
- *   /dev/reprieve/import      write-only, owner only: write one case file to
+ *   /dev/reprieve/import      write-only, owner/group: write one case file to
  *                             import it; the write() that delivers its "end"
  *                             line returns the result, so cat and cp report it
  *
@@ -559,7 +559,7 @@ int main(int argc, char **argv) {
     snprintf(spool_dir, sizeof(spool_dir), "%s", argv[1]);
     char logpath[320];
     snprintf(logpath, sizeof(logpath), "%s/reprieved.log", spool_dir);
-    log_fd = open(logpath, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+    log_fd = open(logpath, O_WRONLY | O_APPEND | O_CLOEXEC);
     if (log_fd == -1) {
         perror(logpath);
         return 1;
@@ -592,7 +592,9 @@ int main(int argc, char **argv) {
     io_funcs.write = io_write;
     io_funcs.close_ocb = io_close;
     iofunc_attr_init(&cases_attr, S_IFDIR | 0555, NULL, NULL);
-    iofunc_attr_init(&import_attr, S_IFREG | 0200, NULL, NULL);
+    /* The Herd runs as its own uid, in the importer's group. It needs this
+     * endpoint, never the supervisor's spool filesystem channel. */
+    iofunc_attr_init(&import_attr, S_IFREG | 0220, NULL, NULL);
     import_attr.nlink = 1;
     if (resmgr_attach(dpp, NULL, "/dev/reprieve/cases", _FTYPE_ANY, _RESMGR_FLAG_DIR, &cases_connect, &io_funcs,
                       &cases_attr) == -1 ||
