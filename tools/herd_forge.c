@@ -9,7 +9,7 @@
  *   flip      sign and seal the case, then change one byte of the ciphertext
  *   replay    a whole transfer captured on one connection, sent again on a new one
  *   relay     a transfer sealed and signed for <other receiver>, sent to this one
- *   oversize  declare 65537 bytes
+ *   oversize  declare one byte more than a body may be
  *   truncate  declare the case's size, send half of it, close
  *   slow      open a channel, then say nothing more, for <seconds>
  * Unknown signers and impersonation need no tool: reprieve-herd send with a key

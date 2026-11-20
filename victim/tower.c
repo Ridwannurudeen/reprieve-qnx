@@ -35,7 +35,7 @@ static const struct song {
 };
 #define PLAYLIST_LEN (sizeof(playlist) / sizeof(playlist[0]))
 
-static unsigned char poison[8192];
+static unsigned char poison[65536]; /* one request: the service refuses anything larger */
 static volatile sig_atomic_t poison_requested;
 static sigset_t usr1_mask;
 
@@ -144,6 +144,11 @@ int main(int argc, char **argv) {
             return 1;
         }
         poison_len = fread(poison, 1, sizeof(poison), f);
+        if (poison_len == sizeof(poison) && fgetc(f) != EOF) {
+            fprintf(stderr, "tower: %s is larger than one request\n", poison_path);
+            fclose(f);
+            return 1;
+        }
         fclose(f);
         if (poison_len == 0) {
             fprintf(stderr, "tower: %s is empty\n", poison_path);

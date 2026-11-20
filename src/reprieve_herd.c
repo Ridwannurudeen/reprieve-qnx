@@ -21,8 +21,7 @@
  * the case until the receiver has authenticated itself.
  *
  * What a receiver accepts: a sender pinned in its roster (not itself, not a
- * revoked key) whose signature verifies over the transcript, a body of 1 to
- * 65536 bytes that decrypts and ends in the case file's end line. Only then are
+ * revoked key) whose signature verifies over the transcript, a body of 1 to REPRIEVE_CASE_FILE_MAX bytes that decrypts and ends in the case file's end line. Only then are
  * the bytes written, unchanged, to /dev/reprieve/import.
  *
  * The answer on the wire is always the same line, RECEIVED. The import's own

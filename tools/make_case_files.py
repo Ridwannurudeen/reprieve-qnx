@@ -78,8 +78,8 @@ files = {
         [k for k in keys if not k.startswith("binary-sha256: ")], request
     ),
     "reject-EINVAL-two-request-blocks": valid.replace("end\n", "request:\n 00\nend\n"),
-    "reject-EFBIG-over-64KiB": render(
-        [*keys, *(f"note-{i}: " + "x" * 300 for i in range(220))], request
+    "reject-EFBIG-over-256KiB": render(
+        [*keys, *(f"note-{i}: " + "x" * 300 for i in range(900))], request
     ),
     # a well-formed forgery: the good tag dressed as an armed case, digests recomputed.
     # It must be stored unarmed, and the good tag must still be admitted.

@@ -32,5 +32,9 @@ $CC -I. -o headunit headunit.c
 # own data, bss and heap, so the trial can read back what the restore undid.
 $CC -I. -o rewind_probe "$SRC"/build/rewind_probe.c libreprieve.a -lintrospection
 
-scp $SSHOPT -P "$PORT" tower tuner headunit rewind_probe "$SRC/build/stack_guest.sh" "$GUEST":"$GDIR"/ >/dev/null
-echo "BUILT and copied to guest $GDIR: tower tuner headunit rewind_probe stack_guest.sh"
+# The service-table key: one process, one child, the start times the kernel gave
+# them, and the slots freed as they die (build/slot_probe.c).
+$CC -I. -o slot_probe "$SRC"/build/slot_probe.c svcslot.o -lintrospection
+
+scp $SSHOPT -P "$PORT" tower tuner headunit rewind_probe slot_probe "$SRC/build/stack_guest.sh" "$GUEST":"$GDIR"/ >/dev/null
+echo "BUILT and copied to guest $GDIR: tower tuner headunit rewind_probe slot_probe stack_guest.sh"

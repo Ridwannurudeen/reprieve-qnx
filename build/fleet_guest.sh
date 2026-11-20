@@ -196,7 +196,7 @@ forge)
   check "one ciphertext byte changed" RECEIVED "$(forge flip export.case)"
   check "a captured transfer replayed" RECEIVED "$(forge replay export.case)"
   check "a transfer sealed for vehicle-c, relayed" RECEIVED "$(forge relay export.case vehicle-c)"
-  check "65537 bytes declared" RECEIVED "$(forge oversize export.case)"
+  check "one byte over the body limit declared" RECEIVED "$(forge oversize export.case)"
   check "half the body, then the connection closes" RECEIVED "$(forge truncate export.case)"
   echo "-- signed by $me, so each one reaches /dev/reprieve/import"
   check "the peer's own case sent back" RECEIVED "$(send $me $me export.case)"
@@ -204,8 +204,8 @@ forge)
   for f in forged/reject-*.case; do
     name=$(basename $f .case)
     case $name in
-      # over 64 KiB: the sender will not send it at all
-      reject-EFBIG-*) check "$name" "NOT SENT $f is over 65536 bytes" "$(send $me $me $f)" ;;
+      # over the case-file limit: the sender will not send it at all
+      reject-EFBIG-*) check "$name" "NOT SENT $f is over 270336 bytes" "$(send $me $me $f)" ;;
       *) check "$name" RECEIVED "$(send $me $me $f)" ;;
     esac
   done

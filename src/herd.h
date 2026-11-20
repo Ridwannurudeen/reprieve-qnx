@@ -42,6 +42,7 @@
 #include <stddef.h>
 #include <stdio.h>
 #include <openssl/evp.h>
+#include "reprieve.h"
 
 #define HERD_PORT 5011
 #define HERD_NAME_MAX 32
@@ -49,7 +50,7 @@
 #define HERD_NONCE_HEX (2 * HERD_NONCE_BYTES)
 #define HERD_SIG_HEX 128
 #define HERD_KEY_HEX 64          /* an Ed25519 or X25519 public key, hex */
-#define HERD_BODY_MAX 65536      /* the case-file limit /dev/reprieve/import enforces */
+#define HERD_BODY_MAX REPRIEVE_CASE_FILE_MAX /* the case-file limit /dev/reprieve/import enforces */
 #define HERD_TAG_BYTES 16        /* ChaCha20-Poly1305 */
 #define HERD_LINE_MAX 256
 #define HERD_TIMEOUT_S 5         /* one read completes within this, or the peer is gone */

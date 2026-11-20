@@ -37,7 +37,7 @@ static reprieve_slot_t ledger;
 
 #define REWIND_BUDGET 3
 
-static unsigned char plain[8192];
+static unsigned char plain[REPRIEVE_REQUEST_MAX];
 static int use_ledger;
 static int ack_first;
 
@@ -85,8 +85,10 @@ static int radio_write(resmgr_context_t *ctp, io_write_t *msg, RESMGR_OCB_T *ocb
     }
     unsigned char *buf = use_ledger ? ledger.data : plain;
     size_t nbytes = _IO_WRITE_GET_NBYTES(msg);
-    if (nbytes > sizeof(plain)) {
-        nbytes = sizeof(plain);
+    /* The resmgr's receive buffer is sized to REPRIEVE_REQUEST_MAX, and so is
+     * the ledger: a longer request is refused whole rather than parsed cut short. */
+    if (nbytes > REPRIEVE_REQUEST_MAX || nbytes > ctp->msg_max_size) {
+        return EMSGSIZE;
     }
     ssize_t got = resmgr_msgget(ctp, buf, nbytes, sizeof(msg->i));
     if (got < 0) {
@@ -137,8 +139,8 @@ static int radio_devctl(resmgr_context_t *ctp, io_devctl_t *msg, RESMGR_OCB_T *o
     }
     unsigned char *buf = use_ledger ? ledger.data : plain;
     size_t nbytes = msg->i.nbytes;
-    if (nbytes > sizeof(plain)) {
-        nbytes = sizeof(plain);
+    if (nbytes > REPRIEVE_REQUEST_MAX || nbytes > ctp->msg_max_size) {
+        return EMSGSIZE;
     }
     ssize_t got = resmgr_msgget(ctp, buf, nbytes, sizeof(msg->i));
     if (got < 0) {
@@ -198,11 +200,16 @@ int main(int argc, char **argv) {
     resmgr_attr_t rattr;
     memset(&rattr, 0, sizeof(rattr));
     rattr.nparts_max = 1;
-    rattr.msg_max_size = 2048;
+    /* the resource manager's receive buffer, and so the largest request it
+     * accepts whole; the handlers enforce the same bound */
+    rattr.msg_max_size = REPRIEVE_REQUEST_MAX;
     if (resmgr_attach(dpp, &rattr, "/dev/radio", _FTYPE_ANY, 0, &connect_funcs, &io_funcs, &attr) == -1) {
         perror("resmgr_attach");
         return 1;
     }
+    /* the dispatch context is the service's largest long-lived allocation, and
+     * it is made before rewind sizes its snapshot, so the store covers it */
+    dispatch_context_t *ctp = dispatch_context_alloc(dpp);
     if (use_ledger) {
         if (reprieve_register(&ledger, 1) == -1) {
             perror("reprieve_register");
@@ -214,7 +221,6 @@ int main(int argc, char **argv) {
             return 1;
         }
     }
-    dispatch_context_t *ctp = dispatch_context_alloc(dpp);
     for (;;) {
         if ((ctp = dispatch_block(ctp)) == NULL) {
             perror("dispatch_block");

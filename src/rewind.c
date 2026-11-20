@@ -359,7 +359,7 @@ static void on_fault(int signo, siginfo_t *si, void *ctx) {
 /* Tell the supervisor: it records the case and arms the door before replying.
  * The request is the worker's ledger slot, which the restore left alone. */
 static int report(const struct rewind_state *s) {
-    uint32_t len = s->slot->len < REPRIEVE_LEDGER_BYTES ? s->slot->len : REPRIEVE_LEDGER_BYTES;
+    uint32_t len = s->slot->len < REPRIEVE_REQUEST_MAX ? s->slot->len : REPRIEVE_REQUEST_MAX;
     reprieve_rewound_msg_t m = {
         .type = REPRIEVE_MSG_REWOUND,
         .io = s->io,
@@ -408,6 +408,9 @@ int reprieve_rewind_dispatch(dispatch_context_t *ctp) {
     if (s == NULL || s->budget == 0 || ctp->resmgr_context.rcvid == 0) {
         return dispatch_handler(ctp);
     }
+    /* nothing has left the process since the last window closed: the one safe
+     * point to ask the supervisor for its table again */
+    reprieve_door_tick();
     s->rcvid = ctp->resmgr_context.rcvid;
     s->sender = ctp->resmgr_context.info.pid;
     s->io = ctp->resmgr_context.msg->type;
@@ -547,6 +550,10 @@ unmap_state:
     munmap(base, len);
     errno = saved;
     return -1;
+}
+
+int reprieve_rewind_window_open(void) {
+    return rw != NULL && rw->window;
 }
 
 int reprieve_rewind_restart_due(void) {

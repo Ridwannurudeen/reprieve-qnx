@@ -48,7 +48,7 @@ static int probe_write(resmgr_context_t *ctp, io_write_t *msg, RESMGR_OCB_T *ocb
         return ENOSYS;
     }
     size_t nbytes = _IO_WRITE_GET_NBYTES(msg);
-    if (nbytes == 0 || nbytes > REPRIEVE_LEDGER_BYTES) {
+    if (nbytes == 0 || nbytes > REPRIEVE_REQUEST_MAX) {
         return EINVAL;
     }
     ssize_t got = resmgr_msgget(ctp, ledger.data, nbytes, sizeof(msg->i));

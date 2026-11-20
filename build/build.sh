@@ -46,7 +46,8 @@ ar rcs libreprieve.a reprieve.o rewind.o sha256.o
 # reprieved: the supervisor daemon. Depends on reprieve.h for the shared layout
 # only; it links the introspection library, not libreprieve.
 $CC -I. -c reprieved.c -o reprieved.o
-$CC -o reprieved reprieved.o sha256.o -lintrospection
+$CC -I. -c svcslot.c -o svcslot.o
+$CC -o reprieved reprieved.o svcslot.o sha256.o -lintrospection
 
 # reprieve-cases: the /dev/reprieve case-file resource manager reprieved starts.
 $CC -I. -o reprieve-cases reprieve_cases.c sha256.o
