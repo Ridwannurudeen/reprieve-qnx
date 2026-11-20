@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: MIT
+# TEST IMAGE ONLY. The secure product image never includes this file.
+# Harness senders use dedicated non-root UID 1016; the door suite also checks
+# a distinct sender at UID 1001. Neither policy permits supervisor root reads.
+allow reprieved_t self:ability {
+    nonroot
+    xprocess_query:1001,1016 # identify the two trial-only sender identities
+    xprocess_mem_read:1001,1016 # recover blocked trial writers, never root
+};
+
+# Only trials run these services: restore-write and door-handle exhaustion probes.
+type reprieve_probe_t;
+allow_attach reprieve_probe_t /dev/rprobe; # the restore probe's test device
+allow reprieve_probe_t self:ability {
+    nonroot prot_exec map_fixed # executable/runtime and rewind restore mappings
+    pathspace public_channel # publish the test device and accept trial requests
+    channel_connect:reprieved_t # register test ledger and subscribe to its door
+    xprocess_mem_read:1013 # probe's own snapshot, under the victim's test UID
+};
+
+# Harness pipelines close readers early; io-pipe sends SIGPIPE across UIDs.
+allow { pipe_t pipe_t__run } self:ability { nonroot signal:13 };

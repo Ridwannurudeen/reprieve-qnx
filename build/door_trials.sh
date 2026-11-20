@@ -9,6 +9,10 @@ DIR=$1
 PHASE=$2
 cd "$DIR" || exit 1
 . ./runtime_types.sh
+if [ "$REPRIEVE_TYPED" = 1 ] && [ "$REPRIEVE_TEST_POLICY" != 1 ] && [ "$PHASE" != import ]; then
+  echo 'door/rejection trials require the test-secure image: alternate sender UID is test-only' >&2
+  exit 2
+fi
 SPOOL=${REPRIEVE_SPOOL_ROOT:-$DIR}/reprieve-door
 LOG=$SPOOL/reprieved.log
 fails=0
@@ -48,7 +52,7 @@ stop_svc() {
 
 # Send one tag; prints ok, refused or lost (the service died under it).
 send() { # $1 tag, $2 delay_us, $3 ""/devctl, $4 optional uid:gid
-  if [ -n "$4" ]; then out=$(on -u $4 ./radio_rm_write $1 $2 $3 2>&1); else out=$(./radio_rm_write $1 $2 $3 2>&1); fi
+  if [ -n "$4" ]; then out=$(on -u $4 ./radio_rm_write $1 $2 $3 2>&1); else out=$($R_SEND ./radio_rm_write $1 $2 $3 2>&1); fi
   case "$out" in
     *"Bad message"*) echo refused ;;
     *"wrote"*|*"devctl ok"*) echo ok ;;
@@ -70,7 +74,7 @@ send_n() { # $1 n, $2 tag, $3 delay_us, $4 ""/devctl
 hitrun_n() { # $1 n, $2 tag
   alive=0; i=0
   while [ $i -lt $1 ]; do
-    ./radio_rm_write $2 100 >/dev/null 2>&1
+    $R_SEND ./radio_rm_write $2 100 >/dev/null 2>&1
     sleep 0.1
     kill -0 $SVC 2>/dev/null && alive=$((alive+1))
     i=$((i+1))
@@ -105,7 +109,7 @@ if [ "$PHASE" = door ]; then
   died; check "  exit status" 139 $STATUS
   check "  case 0 recorded, armed" yes "$(key 0 armed)"
   check "  case 0 route" client "$(key 0 route)"
-  check "  case 0 sender uid (root sender)" 0 "$(key 0 sender-uid)"
+  check "  case 0 sender uid (trial sender)" "$R_SEND_UID" "$(key 0 sender-uid)"
   start_svc radio_rm; first=$SVC
   send_n 10 poison.id3 -1; check "restarted service, same poison by write: refused" 10 $refused
   send_n 10 poison.id3 -1 devctl; check "same poison by devctl: refused" 10 $refused
@@ -137,7 +141,7 @@ if [ "$PHASE" = door ]; then
   check "  launching security type resolved" yes "$([ -n "$sender_type_id" ] && echo yes)"
   check "  case 2 sender type matches launching type" "$sender_type_id" "$(key 2 sender-type)"
   start_svc radio_rm
-  send_n 5 poison-06.id3 -1; check "same poison from root: refused (bytes, not sender)" 5 $refused
+  send_n 5 poison-06.id3 -1; check "same poison from the first sender: refused (bytes, not sender)" 5 $refused
 
   check "6KB poison: service dies" lost $(send big_poison.id3 -1)
   died; check "  exit status" 139 $STATUS

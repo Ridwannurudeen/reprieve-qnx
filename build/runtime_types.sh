@@ -6,6 +6,9 @@ R_RADIO=
 R_HEAD=
 R_TOWER=
 R_PROBE=
+R_SEND=
+R_SEND_UID=0
+REPRIEVE_TEST_POLICY=0
 REPRIEVE_TYPED=0
 if [ -e /proc/boot/reprieve-policy ] || [ -e .reprieve-typed ]; then
     REPRIEVE_TYPED=1
@@ -15,5 +18,14 @@ if [ -e /proc/boot/reprieve-policy ] || [ -e .reprieve-typed ]; then
     R_RADIO='on -T radio_rm_t -u 1013:1013'
     R_HEAD='on -T headunit_t -u 1015:1015'
     R_TOWER='on -T tower_t -u 1014:1014'
-    R_PROBE='on -T reprieve_probe_t -u 1013:1013'
+    # The product-image Herd driver sends as the real sender's UID, retaining
+    # its administrative fixture-file access. It is not the confined tuner.
+    R_SEND='on -u 1009:1009'
+    R_SEND_UID=1009
+    if [ -e /proc/boot/reprieve-test-policy ]; then
+        REPRIEVE_TEST_POLICY=1
+        R_SEND='on -u 1016:1016'
+        R_SEND_UID=1016
+        R_PROBE='on -T reprieve_probe_t -u 1013:1013'
+    fi
 fi

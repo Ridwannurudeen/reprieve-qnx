@@ -11,10 +11,12 @@ fails=0
 passes=0
 SUP=
 HOLD=
+ROOT_HOLD=
 
 cleanup() {
     [ -z "$SUP" ] || kill "$SUP" 2>/dev/null
     [ -z "$HOLD" ] || kill "$HOLD" 2>/dev/null
+    [ -z "$ROOT_HOLD" ] || kill "$ROOT_HOLD" 2>/dev/null
     slay -f reprieve-cases 2>/dev/null
     wait 2>/dev/null
 }
@@ -113,6 +115,18 @@ grep -q "^TYPE pid=$target type=[0-9][0-9]* uid=1015\$" secpol-denials-hold.out 
     { echo 'FAIL: memory fixture uid is not 1015'; exit 1; }
 
 allowed ./secpol_probe memory "$target" "$address" && denied reprieved_t 1010 xprocess_mem_read memory "$target" "$address"
+# Root memory must remain outside the supervisor's product and test grants.
+on -T user_root_t -u 0:0 ./secpol_probe hold > secpol-denials-root.out 2>&1 &
+ROOT_HOLD=$!
+k=0
+while ! grep -q '^HOLD ' secpol-denials-root.out && [ "$k" -lt 50 ]; do sleep 0.05; k=$((k+1)); done
+target_root=$(sed -n 's/^HOLD pid=\([0-9][0-9]*\) address=.*/\1/p' secpol-denials-root.out)
+address_root=$(sed -n 's/^HOLD pid=[0-9][0-9]* address=\(.*\)$/\1/p' secpol-denials-root.out)
+[ -n "$target_root" ] && [ -n "$address_root" ] || { echo 'FAIL: root memory fixture unavailable'; exit 1; }
+grep -q "^TYPE pid=$target_root type=[0-9][0-9]* uid=0\$" secpol-denials-root.out ||
+    { echo 'FAIL: root memory fixture uid is not 0'; exit 1; }
+allowed ./secpol_probe memory "$target_root" "$address_root" &&
+    denied reprieved_t 1010 xprocess_mem_read memory "$target_root" "$address_root"
 denied reprieve_cases_t 1011 dumper dumper
 # Same DAC identity, broader administrative type: the file is genuinely readable.
 allowed on -T user_root_t -u 1012:1010 ./secpol_probe open "$SPOOL/protected" r &&
@@ -124,4 +138,4 @@ if allowed ./secpol_probe open /dev/reprieve/import w; then
     denied headunit_t 1015 channel_connect:reprieve_cases_t open /dev/reprieve/import w
 fi
 echo "secpol denials: $passes passed, $fails failed"
-[ "$passes" = 7 ] && [ "$fails" = 0 ]
+[ "$passes" = 8 ] && [ "$fails" = 0 ]

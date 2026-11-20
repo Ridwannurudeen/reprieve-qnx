@@ -13,6 +13,10 @@ DIR=$1
 UC=$2
 cd "$DIR" || exit 1
 . ./runtime_types.sh
+if [ "$REPRIEVE_TYPED" = 1 ] && [ "$REPRIEVE_TEST_POLICY" != 1 ]; then
+  echo 'rewind trials require the test-secure image: /dev/rprobe is test-only' >&2
+  exit 2
+fi
 SPOOL=${REPRIEVE_SPOOL_ROOT:-$DIR}/reprieve-rewind
 LOG=$SPOOL/reprieved.log
 fails=0
@@ -78,7 +82,7 @@ base_of() { pidin -p $1 mem | grep '@' | grep -m1 ' radio_rm ' | sed 's/.*@\([0-
 
 # Send one tag; prints ok, refused (EBADMSG) or lost (the service died under it).
 send() { # $1 tag, $2 delay_us, $3 ""/devctl
-  out=$(./radio_rm_write $1 $2 $3 2>&1)
+  out=$($R_SEND ./radio_rm_write $1 $2 $3 2>&1)
   case "$out" in
     *"Bad message"*) echo refused ;;
     *"wrote"*|*"devctl ok"*) echo ok ;;
@@ -117,7 +121,7 @@ check "  same service process still up" yes $(alive $first)
 check "  case 0 outcome" rewound "$(key 0 outcome)"
 check "  case 0 route" rewind "$(key 0 route)"
 check "  case 0 io" write "$(key 0 io)"
-check "  case 0 sender uid (root sender)" 0 "$(key 0 sender-uid)"
+check "  case 0 sender uid (trial sender)" "$R_SEND_UID" "$(key 0 sender-uid)"
 check "  case 0 fault object" radio_rm "$(key 0 fault-object)"
 check "  case 0 armed" yes "$(key 0 armed)"
 check "  case 0 byte-identical to poison.id3" same $(same 0 poison.id3)
@@ -132,7 +136,7 @@ check "  case 1 byte-identical" same $(same 1 poison-01.id3)
 # is delivered, and then there is nothing to rewind: send until it lands.
 tries=0
 while [ $(cases) -lt 3 ] && [ $tries -lt 10 ]; do
-  ./radio_rm_write poison-02.id3 100 >/dev/null 2>&1; sleep 0.2; tries=$((tries+1))
+  $R_SEND ./radio_rm_write poison-02.id3 100 >/dev/null 2>&1; sleep 0.2; tries=$((tries+1))
 done
 echo "  (hit-and-run sends until delivered: $tries; case 2 sender-uid: $(key 2 sender-uid))"
 check "hit-and-run poison-02: delivered and rewound" rewound "$(key 2 outcome)"

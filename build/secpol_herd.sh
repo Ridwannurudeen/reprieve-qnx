@@ -93,7 +93,7 @@ chmod 644 "$KEYS/roster" || exit 1
 echo "== Herd: record a local case and export it"
 start_sup producer
 start_svc
-./radio_rm_write poison.id3 -1 > herd-poison.out 2>&1
+$R_SEND ./radio_rm_write poison.id3 -1 > herd-poison.out 2>&1
 k=0
 while kill -0 "$SVC" 2>/dev/null && [ "$k" -lt 100 ]; do sleep 0.05; k=$((k+1)); done
 if kill -0 "$SVC" 2>/dev/null; then
@@ -115,7 +115,7 @@ echo "== Herd: import over an authenticated localhost connection"
 start_sup receiver
 start_svc
 # Registration subscribes the live binary, making its hash known to this fresh supervisor.
-./radio_rm_write good.id3 -1 > herd-good.out 2>&1
+$R_SEND ./radio_rm_write good.id3 -1 > herd-good.out 2>&1
 check "receiver serves a good tag before import" 1 "$(grep -c '^radio_rm_write: wrote [0-9][0-9]* bytes$' herd-good.out)"
 $R_HERD ./reprieve-herd serve -n receiver -k "$KEYS/receiver.key" -r "$KEYS/roster" -l 127.0.0.1:5011 \
     > herd-serve.log 2>&1 < /dev/null &
