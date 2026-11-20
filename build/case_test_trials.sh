@@ -106,11 +106,20 @@ check "a request the service holds: no verdict within 5 s" "2 yes" \
   "$(said "NO VERDICT: no answer to case 1's request within 5 s" casetest-hold.sh ./pool_rm_fixed)"
 gone /dev/pool
 check "  the held service was stopped, its path gone" no "$([ -e /dev/pool ] && echo yes || echo no)"
+check "the same, the service ignoring SIGTERM: no verdict" "2 yes" \
+  "$(said "NO VERDICT: no answer to case 1's request within 5 s" casetest-hold.sh ./pool_rm_fixed -i)"
+gone /dev/pool
+check "  stopped by SIGKILL: its path gone, no client left" "no 0" \
+  "$([ -e /dev/pool ] && echo yes || echo no) $(pidin -f A 2>/dev/null | grep -c '[r]m_send /dev/pool')"
 # a stand-in for a server that daemonizes: its first process exits 0 and the service runs on
-check "a service that leaves the foreground: no verdict" "2 yes" \
-  "$(said "NO VERDICT: the service exited with status 0, not by a signal; it must stay in the foreground" \
+check "a service that forks and leaves a child serving: no verdict" "2 yes" \
+  "$(said "NO VERDICT: a process this test did not start still serves /dev/pool: the service must not fork. Stop it." \
     casetest-pool.sh sh -c './pool_rm_fixed 2>/dev/null & sleep 0.5; exit 0')"
 slay -f pool_rm_fixed 2>/dev/null; gone /dev/pool
+check "a service that refuses the open: no verdict, not sent" "2 yes" \
+  "$(said "NO VERDICT: the request was not sent: noopen Permission denied" casetest-pool.sh ./pool_rm_fixed -n)"
+check "a service that answers, then faults when stopped: FAIL" "1 yes" \
+  "$(said "FAIL: the service answered, then died (exit status 139; answer: error Invalid argument)" casetest-pool.sh ./pool_rm_fixed -t)"
 printf '#!/bin/sh\necho "error Bad message"\nexit 1\n' > casetest-send-badmsg
 printf '#!/bin/sh\necho "error No such process"\nexit 1\n' > casetest-send-gone
 chmod +x casetest-send-badmsg casetest-send-gone

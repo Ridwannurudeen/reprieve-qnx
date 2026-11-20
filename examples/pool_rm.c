@@ -17,7 +17,8 @@
  * devctl POOL_DCMD_DEFER (0x550) schedules tidy-up work that the worker runs
  * after it has replied, outside any request; the tidy-up has a planted bug of
  * its own (a write through NULL). It is how a trial makes a worker fault while
- * no request is in its slot.
+ * no request is in its slot. Options -n, -i and -t (see main) make it stand in
+ * for other servers in the case-to-test trials.
  *
  * Built four ways (build/build_pool.sh), from this one file:
  *   pool_rm         no Reprieve at all
@@ -29,6 +30,7 @@
 #include <devctl.h>
 #include <errno.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -219,13 +221,48 @@ static int pool_handler(dispatch_context_t *ctp) {
     return r;
 }
 
-int main(void) {
+/* Refuse opens for writing; the path still exists for stat(). */
+static int refuse_open(resmgr_context_t *ctp, io_open_t *msg, RESMGR_HANDLE_T *handle, void *extra) {
+    if (msg->connect.ioflag & _IO_FLAG_WR) {
+        return EACCES;
+    }
+    return iofunc_open_default(ctp, msg, handle, extra);
+}
+
+/* Tidy up on the way out, through the same planted bug. */
+static void on_term(int signo) {
+    (void)signo;
+    tidy();
+}
+
+int main(int argc, char **argv) {
+    /* Options for the case-to-test trials, each a stand-in for a server:
+     *   -n  refuses every open for writing, as one whose permissions keep the
+     *       client out
+     *   -i  ignores SIGTERM
+     *   -t  tidies up on SIGTERM, and faults doing it */
+    int opt, refuse = 0;
+    while ((opt = getopt(argc, argv, "nit")) != -1) {
+        if (opt == 'n') {
+            refuse = 1;
+        } else if (opt == 'i') {
+            signal(SIGTERM, SIG_IGN);
+        } else if (opt == 't') {
+            signal(SIGTERM, on_term);
+        } else {
+            fprintf(stderr, "usage: pool_rm [-n] [-i] [-t]\n");
+            return 2;
+        }
+    }
     dispatch_t *dpp = dispatch_create();
     if (dpp == NULL) {
         perror("dispatch_create");
         return 1;
     }
     iofunc_func_init(_RESMGR_CONNECT_NFUNCS, &connect_funcs, _RESMGR_IO_NFUNCS, &io_funcs);
+    if (refuse) {
+        connect_funcs.open = refuse_open;
+    }
     io_funcs.write = pool_write;
     io_funcs.devctl = pool_devctl;
     /* The default OCB lock holds the device's attribute for a whole handler, so

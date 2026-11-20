@@ -8,13 +8,15 @@ bytes as one request, and reports:
   exit 0  PASS: the service answered the request and is still running
   exit 1  FAIL: the service died by a signal on the request, or its path went
           away
-  exit 2  no verdict: the test could not run, the service left the foreground,
-          no answer came within 5 s, or the client lost the server. It refuses
-          to run while a Reprieve supervisor is up, since an armed door would
-          refuse the request rather than test the build.
+  exit 2  no verdict: the test could not run, the request was not sent, the
+          service left the foreground or forked, no answer came within 5 s,
+          or the client lost the server. It refuses to run while a Reprieve
+          supervisor is up, since an armed door would refuse the request
+          rather than test the build.
 
-The service must run in the foreground: the test watches the process it
-started, so a service that daemonizes gives no verdict.
+The service must run in the foreground and must not fork: the test watches
+the process it started and stops only that one. A service that daemonizes or
+leaves a child serving the path gives no verdict, and the test says so.
 
 It is a developer's regression test, run against the vulnerable build and the
 patched one. It judges nothing about the case and writes nothing back.
@@ -94,11 +96,14 @@ SCRIPT = """#!/bin/sh
 #   executable that died: binary-sha256 {binary_sha}
 #   fault: {fault}
 # Usage: sh {script} <service binary> [arguments]   (run on the target)
-#   The service must stay in the foreground: the test watches the process it starts.
+#   The service must stay in the foreground and must not fork: the test watches,
+#   and stops, only the process it starts.
 #   exit 0 PASS: the service answered the request and is still running
-#   exit 1 FAIL: the service died by a signal on the request, or its path went away
-#   exit 2 no verdict: the test could not run, the service left the foreground,
-#          no answer within 5 s, or the client lost the server
+#   exit 1 FAIL: the service died by a signal on the request or when stopped, or
+#          its path went away
+#   exit 2 no verdict: the test could not run, the request was not sent, the
+#          service left the foreground or forked, no answer within 5 s, or the
+#          client lost the server
 # RM_SEND names the one-request client (tools/rm_send.c); default: next to this script.
 SVC_PATH={path}
 RM_SEND=${{RM_SEND:-$(dirname "$0")/rm_send}}
@@ -120,11 +125,29 @@ if [ "$(wc -c < "$REQ")" -ne {nbytes} ]; then
   echo "NO VERDICT: the request file is not {nbytes} bytes"
   rm -rf "$TMP"; exit 2
 fi
+# Stop the service: SIGTERM, then SIGKILL after 1 s, so a service that ignores
+# SIGTERM cannot hang the test. Sets status, and killed when SIGKILL was needed.
+stop_service() {{
+  kill $SVC 2>/dev/null
+  k=0; while kill -0 $SVC 2>/dev/null && [ $k -lt 20 ]; do sleep 0.05; k=$((k+1)); done
+  killed=no
+  if kill -0 $SVC 2>/dev/null; then kill -9 $SVC 2>/dev/null; killed=yes; fi
+  wait $SVC 2>/dev/null; status=$?
+}}
+# After the service has gone, its path must go too: if it stays, a process this
+# test did not start serves it.
+forked() {{
+  k=0; while [ -e "$SVC_PATH" ] && [ $k -lt 20 ]; do sleep 0.05; k=$((k+1)); done
+  [ -e "$SVC_PATH" ]
+}}
+FORKED="NO VERDICT: a process this test did not start still serves $SVC_PATH: the service must not fork. Stop it."
 "$@" & SVC=$!
 k=0; while [ ! -e "$SVC_PATH" ] && kill -0 $SVC 2>/dev/null && [ $k -lt 100 ]; do sleep 0.05; k=$((k+1)); done
 if [ ! -e "$SVC_PATH" ] || ! kill -0 $SVC 2>/dev/null; then
+  stop_service; rm -rf "$TMP"
+  if forked; then echo "$FORKED"; exit 2; fi
   echo "NO VERDICT: the service did not come up at $SVC_PATH in the foreground"
-  kill $SVC 2>/dev/null; wait $SVC 2>/dev/null; rm -rf "$TMP"; exit 2
+  exit 2
 fi
 # The client runs in the background, so a request the service holds cannot hang
 # the test: after 5 s the service is stopped, which also frees the client.
@@ -136,9 +159,8 @@ k=0; while kill -0 $SVC 2>/dev/null && [ -e "$SVC_PATH" ] && [ $k -lt 20 ]; do s
 alive=no
 if kill -0 $SVC 2>/dev/null; then
   alive=yes; [ -e "$SVC_PATH" ] || alive=pathless
-  kill $SVC 2>/dev/null
 fi
-wait $SVC 2>/dev/null; status=$?
+stop_service
 wait $CLI 2>/dev/null
 out=$(cat "$OUT")
 rm -rf "$TMP"
@@ -146,6 +168,7 @@ if [ "$alive" = pathless ]; then
   echo "FAIL: $SVC_PATH went away on case {case}'s request (answer: $out)"
   exit 1
 fi
+if forked; then echo "$FORKED"; exit 2; fi
 if [ "$alive" = no ]; then
   if [ "$status" -gt 128 ]; then
     echo "FAIL: the service died on case {case}'s request (exit status $status; answer: $out)"
@@ -154,6 +177,15 @@ if [ "$alive" = no ]; then
   echo "NO VERDICT: the service exited with status $status, not by a signal; it must stay in the foreground"
   exit 2
 fi
+# Stopped by this test: SIGTERM gives 143, and SIGKILL 137 when it was needed.
+# Any other death by a signal came after the answer, and is still a death.
+if [ "$status" -gt 128 ] && [ "$status" -ne 143 ] && {{ [ "$killed" = no ] || [ "$status" -ne 137 ]; }}; then
+  echo "FAIL: the service answered, then died (exit status $status; answer: $out)"
+  exit 1
+fi
+case "$out" in
+  "noopen "*|"nosend "*) echo "NO VERDICT: the request was not sent: $out"; exit 2 ;;
+esac
 if [ "$answered" = no ]; then
   echo "NO VERDICT: no answer to case {case}'s request within 5 s"
   exit 2
@@ -188,6 +220,9 @@ def main():
     args = parser.parse_args()
     if re.fullmatch(r"/[A-Za-z0-9_./-]+", args.path) is None:
         fail("--path must be an absolute path of letters, digits and _ . / -")
+    # its name goes into the script's own text
+    if re.fullmatch(r"[A-Za-z0-9_./-]+", str(args.script)) is None:
+        fail("the output script's path must be letters, digits and _ . / -")
     try:
         if args.case.stat().st_size > CASE_MAX:
             fail("larger than a case file can be")

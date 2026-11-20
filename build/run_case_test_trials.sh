@@ -81,6 +81,11 @@ for r in $(seq 1 "$ROUNDS"); do
     hcheck "io: write with --devctl: no test" 2 "$(refused_when 's/^x$/x/' --devctl 0x1)"
     hcheck "io: raw, not an I/O message: no test" 2 "$(refused_when 's/^io: write$/io: raw/')"
     hcheck "a case number that is not a number: no test" 2 "$(refused_when 's/^case: .*$/case: 0;reboot/')"
+    set +e
+    python3 "$SRC/tools/case_to_test.py" "$T/radio.case" "$T/bad;name.sh" --path /dev/radio 2>/dev/null >/dev/null
+    rc=$?
+    set -e
+    hcheck "an output name outside the path characters: no test" "2 no" "$rc $([ -e "$T/bad;name.sh" ] && echo yes || echo no)"
     scp $SSHOPT -P "$PORT" "$T/casetest-radio.sh" "$T/casetest-pool.sh" "$T/casetest-hold.sh" "$GUEST":"$GDIR"/ >/dev/null
     ssh $SSHOPT -p "$PORT" "$GUEST" "cd $GDIR; sh case_test_trials.sh $GDIR run"
 done
