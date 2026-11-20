@@ -58,10 +58,10 @@ request into a ledger slot the supervisor reads instead.
   in flight as the service died. A request that happened to be in flight when the
   service died for some other reason is refused too, until the executable changes.
   Proving a case on a sandbox copy before arming it is designed but not yet built.
-- **Which request is captured depends on the server.** Without the library, a case
-  is recorded only when exactly one client is waiting on the dead service; with two
-  or more in flight, as on a busy thread pool, only a ledger slot per worker gives
-  the faulting request. A server that answers a client before it finishes parsing
+- **Which request is captured depends on the server.** Without a ledger slot per
+  worker, the request is recovered only when exactly one client is waiting on the
+  dead service; with two or more in flight, as on a busy thread pool, only a ledger
+  slot per worker gives the faulting request. A server that answers a client before it finishes parsing
   can have the wrong request armed. [docs/PROTECT-YOURS.md](docs/PROTECT-YOURS.md)
   sets out what each level of adoption gives and what it does not.
 - **Imported cases are not trusted.** A case from another machine is checked (format,

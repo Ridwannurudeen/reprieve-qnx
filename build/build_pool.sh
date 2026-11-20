@@ -3,22 +3,23 @@
 # Cross-build the thread-pool resource manager (examples/pool_rm.c) four ways,
 # and the one-request client, and copy them to the QEMU guest. Run inside WSL
 # as arsandbox:
-#   bash build/build_pool.sh
+#   REPRIEVE_GUEST_PORT=<port> bash build/build_pool.sh
 #
 # build/build.sh builds libreprieve.a and reprieved first. The variants:
 #   pool_rm         no Reprieve at all: the supervisor can only capture its cases
 #   pool_rm_door    relinked with libreprieve and one door check before the parse
 #   pool_rm_ledger  and a ledger slot per worker thread
 #   pool_rm_fixed   its parser bug fixed, nothing else changed
-# Honours the same REPRIEVE_WORK, REPRIEVE_GUEST_DIR and REPRIEVE_GUEST_PORT
-# overrides as build/build.sh.
+# REPRIEVE_GUEST_PORT, your own guest's ssh port, is required; REPRIEVE_WORK and
+# REPRIEVE_GUEST_DIR are the same overrides as build/build.sh.
 set -e
 
 SRC="$(cd "$(dirname "$0")/.." && pwd)"
 WORK=${REPRIEVE_WORK:-/home/arsandbox/work/reprieve-build}
 GDIR=${REPRIEVE_GUEST_DIR:-/tmp}
 GUEST=root@127.0.0.1
-PORT=${REPRIEVE_GUEST_PORT:-2222}
+PORT=${REPRIEVE_GUEST_PORT:?set REPRIEVE_GUEST_PORT to the ssh port of your own guest}
+export REPRIEVE_GUEST_PORT
 SSHOPT="-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR"
 
 bash "$SRC/build/build.sh"

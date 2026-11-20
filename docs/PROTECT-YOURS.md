@@ -3,39 +3,39 @@
 This is how to put a QNX server of your own behind Reprieve, in three levels.
 Each level costs more than the one before and gives more. For each level, this
 page says what it gives and what it does not. The worked example is
-`examples/pool_rm.c`, a resource manager on the SDP's thread pool, the shape
-most QNX servers have. Its four builds are the four rows of the table below.
-`build/pool_trials.sh` runs them on a QEMU guest and checks which requests
-become cases and which are refused. `build/door_trials.sh` and
+`examples/pool_rm.c`, a resource manager on the SDP's thread pool. Its four
+builds are the four rows of the table below. `build/pool_trials.sh` runs them
+on a QEMU guest and checks which requests become cases and which are refused. `build/door_trials.sh` and
 `build/hardening_trials.sh` check the door's binding to the executable and its
 behaviour with the supervisor down (see `docs/BUILD.md`).
 
 | Level | What you change | What you get |
 |---|---|---|
 | 0. Nothing | | a crash, a restart, and the same request kills it again |
-| 1. Capture | run `reprieved` | a case for the request that killed it, when the supervisor can tell which one |
+| 1. Capture | run `reprieved` | a case for every death, holding the request that killed it when the supervisor can tell which one |
 | 2. One call | relink, and one door check before the parse | that request is refused from then on, for this executable |
 | 3. The ledger | a slot per worker thread | the faulting worker's own request, however many are in flight |
 
 ## Level 1: capture only
 
 Run `reprieved` (see `README.md`). It takes the dumper slot, so it is told of
-every process that dies by a fault, yours included. When your server dies, the supervisor looks for the request that was in
-flight. It records a case only when exactly one client is REPLY-blocked on the
-dead process, since that client's request was in flight when it died. It reads
-that request back from the client.
+every process that dies by a fault, yours included, and records a case for
+each death. It then looks for the request that was in flight. It takes one
+only when exactly one client is REPLY-blocked on the dead process, since that
+client's request was in flight when it died, and reads it back from the
+client. Otherwise the case has route `none` and no request.
 
-**What it gives:** a case on disk (`case-N.meta` and `case-N.bin` in the
-spool) holding the exact bytes, which you can export and turn into a test
+**What it gives:** when the request is taken, a case on disk (`case-N.meta`
+and `case-N.bin` in the spool) holding the exact bytes, which you can export and turn into a test
 (`tools/case_to_test.py`, see `docs/BUILD.md`).
 
 **What it does not give:**
 - Refusal. The case is recorded but not armed: the meta says the executable's
   hash is unknown because the process never subscribed to the door. The same
   request kills the restarted server again.
-- A case when several requests are in flight. With two or more clients
+- The request when several are in flight. With two or more clients
   REPLY-blocked, the supervisor cannot tell whose request faulted. It logs
-  `client route ambiguous`, records the death with route `none`, and no request.
+  `client route ambiguous`, and the case has route `none` and no request.
 - The request of a client that has already been answered. See the limits below.
 
 ## Level 2: relink and one call
@@ -46,6 +46,10 @@ sees it:
 ```sh
 qcc -Vgcc_ntox86_64 -Wall -Iinclude -o your_rm your_rm.c libreprieve.a -lintrospection
 ```
+
+`include/` is this repository's `include/` directory (`reprieve.h`), and
+`build/build.sh` builds `libreprieve.a` into its work directory
+(`REPRIEVE_WORK`, see `docs/BUILD.md`).
 
 ```c
 #include "reprieve.h"
@@ -116,6 +120,14 @@ thread's. In `examples/pool_rm.c`, every line that matters is under
 5. **Refuse a request too big for the slot.** Above `REPRIEVE_REQUEST_MAX`
    (or your own smaller limit), return `EMSGSIZE`. Do not truncate, so a slot
    always holds a whole request.
+6. **Empty the slot once the request is answered.** Set `slot->len = 0` before
+   the handler returns, on every path after `len` was set. The supervisor reads
+   the slot whenever the worker faults. A fault on that worker outside any
+   request, in work it does after the reply, would otherwise offer the answered
+   request as the one that killed it, and that innocent request would be armed.
+   The example clears it in `pool_write`. Scenario 8 of `build/pool_trials.sh`
+   faults a worker after its answered request and checks that the case holds
+   no request.
 
 **What it gives:** the faulting worker's own request, armed, even when the
 pool has every worker busy and more clients queued. The client route still
@@ -145,12 +157,22 @@ nothing.
 | the faulting request alone | its client's request | its client's request |
 | it and others, all REPLY-blocked | no request (`ambiguous`) | the faulting worker's slot |
 | others queued, SEND-blocked | not counted: a queued client is not in flight | not counted |
-| its sender exited while the request was held | still REPLY-blocked until the server dies, so counted as in flight | the faulting worker's slot when it is ambiguous |
+| its sender exited while the request was held | still REPLY-blocked until the server dies, so counted as in flight: with one other in flight, no request (`ambiguous`) | the faulting worker's slot when it is ambiguous |
 | it was answered before it faulted, one other in flight | the other client's request: wrong (see Limits) | the other client's request: wrong |
-| it was answered before it faulted, two or more others in flight | no request | the faulting worker's slot |
+| it was answered before it faulted, two or more others in flight | no request (`ambiguous`) | the faulting worker's slot |
+| nothing: the worker faulted after its request was answered | no request | no request, when the slot was emptied (step 6) |
 
 A queued client's request has not been received, so it cannot be the request
 that faulted. The client route ignores it, and so does this table.
+
+Where each cell is checked: the first row at level 1 by scenario 1, at level
+2 by scenario 2, and at level 3 by the evidence run (`build/evidence_guest.sh`,
+a ledger service whose case comes by the client route). The second and third
+rows by scenarios 3 (level 2) and 4 (level 3). The next three rows by
+scenarios 9 to 11 (level 2) and 5 to 7 (level 3). The last row at level 3 by
+scenario 8. Level 1 differs from level 2 only in arming, so the level 1 cells
+of rows two to six, and both cells of the last row at levels 1 and 2, follow
+from the route rule (`handle_case` in `src/reprieved.c`) and are not trialled.
 
 ## Limits
 
@@ -165,9 +187,10 @@ and it is armed: that request is refused from then on, while the request that
 faulted is still admitted and kills the server again. Its next case comes
 through the ledger, when no other client is in flight. With two or more others
 in flight, the client route is ambiguous and the ledger gives the right
-request. The last two scenarios of `build/pool_trials.sh` check both cases. If
-your server answers early, the client route cannot be trusted for it. Until the supervisor can prefer a service's ledger
-over the client route, reply only after the parse.
+request. Scenarios 6 and 7 of `build/pool_trials.sh` check both cases, and
+10 and 11 the same without a ledger. If your server answers early, the client
+route cannot be trusted for it. Until the supervisor can prefer a service's
+ledger over the client route, reply only after the parse.
 
 **The case is the request, not the bug.** A case is one exact byte string, and
 the door is exact match. A different request that reaches the same bug is

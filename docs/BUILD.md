@@ -381,8 +381,13 @@ exits non-zero when a check fails:
 ## Thread-pool trials: which requests in flight become cases
 
 ```sh
-bash build/run_pool_trials.sh [rounds]   # default 1
+REPRIEVE_GUEST_PORT=<port> bash build/run_pool_trials.sh [rounds]   # default 1
 ```
+
+The new runners (`run_pool_trials.sh`, `run_case_test_trials.sh`,
+`run_evidence.sh` and the `build_pool.sh` and `build_evidence.sh` they call)
+have no default guest: set `REPRIEVE_GUEST_PORT` to your own guest's ssh port,
+or they stop with a message.
 
 `build/build_pool.sh` builds `examples/pool_rm.c` four ways: `pool_rm` with no
 Reprieve, `pool_rm_door` (relinked, one door check), `pool_rm_ledger` (and a
@@ -400,6 +405,11 @@ scenarios are:
 - the ledger, with a sender that exits while its request is held
 - the ledger, with a server that answers the poison before parsing it, and one
   or two other clients in flight
+- the ledger, with a worker that faults after its request is answered, outside
+  any request (devctl `0x550` schedules that tidy-up, which has its own planted
+  bug)
+- one door check and no ledger, with the held sender and the two early answers
+  above
 
 Each check prints expected, got, and PASS or FAIL, and the suite exits non-zero
 when one fails. A plain relaunch loop restarts the service, and its exit
@@ -409,7 +419,7 @@ statuses count the deaths independently of the supervisor.
 ## Turn a case into a regression test
 
 ```sh
-python3 tools/case_to_test.py <exported case> <test.sh> --path /dev/radio [--devctl 0x...]
+python3 tools/case_to_test.py <exported case> <test.sh> --path /dev/radio [--write | --devctl 0x...]
 sh <test.sh> ./your_build [args]
 ```
 
@@ -418,41 +428,57 @@ exported from `/dev/reprieve/cases/<n>` and checks it strictly: the format,
 every field once, the hex block, and the length and SHA-256 of the request. It
 refuses a case whose request may have been cut short, and a request that was
 not an I/O message. A `devctl` case needs its command number, `--devctl`,
-because a case does not carry it. The output is one POSIX `sh` script with the
-request inside it. On the guest, the script starts the build you name, sends
-the request once with `rm_send` (beside the script, or `RM_SEND`), and gives a
-verdict:
+because a case does not carry it. A ledger case records `io: unknown`, because
+the supervisor read it from the service's own memory, so it needs `--write` or
+`--devctl` to say how to send it. The output is one POSIX `sh` script with the
+request inside it, written to a fresh `mktemp` directory when it runs and
+checked for its length. On the guest, the script starts the build you name,
+sends the request once with `rm_send` (beside the script, or `RM_SEND`), and
+gives a verdict:
 
-- `PASS`, exit 0: the service answered and is still running
-- `FAIL`, exit 1: the service died
+- `PASS`, exit 0: the service answered, with success or an error, and is still
+  running
+- `FAIL`, exit 1: the service died by a signal (exit status above 128), or its
+  path went away
 - exit 2: no verdict
 
-It gives no verdict while a supervisor is running, since an armed door would
-refuse the request rather than test the build, nor when the path is already
-served.
+**The service must run in the foreground.** The script watches the process it
+started, so a server that daemonizes, or exits with a status of 128 or less,
+gives no verdict. So does a request with no answer within 5 s (the service is
+then stopped, which also frees the client), a client that lost the server
+while the service runs, a running supervisor (an armed door would refuse the
+request rather than test the build), and a path that is already served.
 
 ```sh
-bash build/run_case_test_trials.sh [rounds]   # default 1
+REPRIEVE_GUEST_PORT=<port> bash build/run_case_test_trials.sh [rounds]   # default 1
 ```
 
 This makes one real case per service on the guest: `/dev/radio` by `write()`,
 and `/dev/pool`. It exports both, generates the tests on this host, and checks
-that changed, cut-short, `raw`, command-less `devctl` and malformed cases get no
-test. Then it runs each test on the guest against the vulnerable and the fixed
-builds, and once with the supervisor up.
+that changed, cut-short, `raw`, command-less `devctl`, `io: unknown` without a
+way to send it, and malformed cases get no test. Then it runs each test on the
+guest against the vulnerable and the fixed builds. It also checks each kind of
+no verdict, by its exact reason line: a request the service holds, a service
+that leaves the foreground, a client that lost the server, and a running
+supervisor. A build that rejects the request with `EBADMSG` passes. Last, it
+checks that `rm_send` refuses option values that are not whole numbers in
+range.
 
 ## Evidence pack
 
 ```sh
-bash build/run_evidence.sh [name]   # default demo
+REPRIEVE_GUEST_PORT=<port> bash build/run_evidence.sh [name]   # default demo
 ```
 
 This builds the Herd tools and `tools/evidence_sign`, then runs
 `build/evidence_guest.sh` on the guest. In that run, a good tag passes, the
 poison kills the service once, the same bytes are refused, and a good tag
 passes again. Then a second supervisor on an empty spool receives the case over
-the Herd through a relay that keeps both streams. The first unit's key seals
-the pack. The script brings back the pack and the roster to
+the Herd through a relay that keeps both streams; the run waits for the
+relay to listen, and stops it, failing, if it has not finished 10 s after the
+transfer. The first unit's key seals the pack, and `evidence_sign` is checked
+to refuse, leaving no manifest behind, when a signature file is already there
+or a path is too long. The script brings back the pack and the roster to
 `evidence/runs/<name>/` (gitignored); the private keys stay on the guest and
 are deleted there. It then checks the pack with `evidence/verify.py` under an
 emptied environment, runs the verifier's tests, and checks that the pack with

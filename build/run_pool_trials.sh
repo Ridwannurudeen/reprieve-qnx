@@ -2,14 +2,15 @@
 #
 # Build the thread-pool fixture and run the in-flight trials on the QEMU guest.
 # Run inside WSL as arsandbox:
-#   bash build/run_pool_trials.sh [rounds]   (default 1)
-# Uses the same REPRIEVE_WORK, REPRIEVE_GUEST_DIR and REPRIEVE_GUEST_PORT
-# overrides as build/build.sh. Exits non-zero when a check fails.
+#   REPRIEVE_GUEST_PORT=<port> bash build/run_pool_trials.sh [rounds]   (default 1)
+# REPRIEVE_GUEST_PORT, your own guest's ssh port, is required; REPRIEVE_WORK and
+# REPRIEVE_GUEST_DIR are the same overrides as build/build.sh. Exits non-zero when a check fails.
 set -e
 
 SRC="$(cd "$(dirname "$0")/.." && pwd)"
 GDIR=${REPRIEVE_GUEST_DIR:-/tmp}
-PORT=${REPRIEVE_GUEST_PORT:-2222}
+PORT=${REPRIEVE_GUEST_PORT:?set REPRIEVE_GUEST_PORT to the ssh port of your own guest}
+export REPRIEVE_GUEST_PORT
 ROUNDS=${1:-1}
 SSHOPT="-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR"
 

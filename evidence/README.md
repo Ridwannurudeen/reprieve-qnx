@@ -28,7 +28,10 @@ stores it `IMPORTED, UNPROVEN`. unit-a seals the pack with `tools/evidence_sign`
 
 You need the pack and the **roster**: the Herd roster that pins each unit's
 public key. The roster is the trust anchor, so take it from a channel you trust,
-not from the pack.
+not from the pack. The roster that `build/run_evidence.sh` brings back was made
+on the same guest as the pack, so the check that script runs is anchored to
+that guest: it shows the pack is whole and agrees with itself, not that anyone
+independent vouches for the keys.
 
 ```sh
 python3 -m pip install cryptography      # once; or your system's python3-cryptography
@@ -49,9 +52,11 @@ python3 -m unittest discover -s evidence -p 'test_*.py'
   `active` for the manifest's signer, and every file has the digest the manifest
   signs. A file changed or swapped after sealing fails.
 - **The case agrees with itself:** the export, the spool record and the request
-  bytes agree. That covers the length, the SHA-256, every record field, and the
-  supervisor's own log lines for that case: the fault, the recovery route, the
-  byte count and the arming. The case is `LOCAL, UNPROVEN`.
+  bytes agree. That covers the length, the SHA-256 and every record field. The
+  supervisor's own log lines for that case agree with the record too: the
+  faulting thread's signal (`signal:`), the fault site (`fault-object:` and
+  `fault-offset:`), the recovery route, the byte count and the arming. The case
+  is `LOCAL, UNPROVEN`.
 - **The transfer was authenticated:** in the captured Herd handshake, the
   receiver's and the sender's Ed25519 signatures both verify under keys the
   roster pins as `active`. Each signature covers this connection's nonce, both
