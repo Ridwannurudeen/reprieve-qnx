@@ -62,7 +62,7 @@ check "poison.id3: minimised length <= original" "yes" "$([ -n "$len2" ] && [ "$
 echo "== item 3: failure honesty"
 ./reprieve-repro a-nonexistent-binary poison.id3 "-runs=$RUNS" > repro3.out 2>&1 || true
 v=$(grep '^verdict' repro3.out | cut -d' ' -f2-)
-check "unspawnable binary: no fabricated FATAL ALONE" "no" "$([ "$v" = "FATAL ALONE" ] && echo yes)"
+check "unspawnable binary: no fabricated FATAL ALONE" "yes" "$([ -n "$v" ] && [ "$v" != "FATAL ALONE" ] && echo yes)"
 
 rm -f repro.out repro2.out repro3.out
 echo "== item 3: $fails failed"

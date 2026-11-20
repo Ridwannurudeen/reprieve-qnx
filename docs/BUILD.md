@@ -826,6 +826,39 @@ for n in 1 2 3 4; do bash build/antidote_vm.sh stop $n; done
 demo's two-guest cable, so `REPRIEVE_FLEET_PORT_A=2240 REPRIEVE_FLEET_PORT_B=2241
 bash build/fleet_demo.sh` runs on them.
 
+## The re-proof: sandbox re-run, verdicts and delta-debug (item 3)
+
+`reprieve-repro` is the item 3 re-proof engine. It re-runs the exact recovered
+request against clean starts of the binary that crashed and classifies it:
+
+```sh
+./reprieve-repro radio_rm poison.id3 -runs=3            # FATAL ALONE / ...
+./reprieve-repro radio_rm poison.id3 -runs=3 -min       # also delta-debug
+```
+
+`-runs N` clean-start copies each feed the request through the real parse path
+on a private `/dev/repro-<pid>-<n>` device; a fault-signal death is a crash.
+The verdict is FATAL ALONE (N/N), STATE-DEPENDENT (some), or NOT REPRODUCED
+(none). With `-min`, a FATAL ALONE request is delta-debugged to the smallest
+still-crashing input the bounded search finds and written to
+`<request.bin>.min`. It runs in its own process, so it never stalls the
+supervisor's dumper slot, and the copy mounts a private device so it never
+touches the live `/dev/radio` (see `victim/radio_rm.c`, `dev=<path>`).
+
+What this is for: an imported case (item 5) may be armed only after a FATAL
+ALONE re-proof on this machine, and a fixed build's refusal can be said to
+retire only once a re-proof shows the request no longer crashes it. The engine
+is independent of that wiring.
+
+```sh
+bash build/run_repro_trials.sh
+```
+
+runs the re-proof trials on the guest: poison re-proved FATAL ALONE 3/3,
+good tag NOT REPRODUCED, patched build NOT REPRODUCED, the 6 KB poison FATAL
+ALONE with its minimised file re-proved, the 47-byte poison minimised, and an
+unspawnable binary that never fabricates a verdict. Counts stay private.
+
 ## The door (refusal at the door)
 
 A service checks every request before parsing it, and answers `EBADMSG` when it
