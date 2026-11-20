@@ -87,7 +87,7 @@ python3 -m unittest discover -s evidence -p 'test_*.py'
 On a guest set up as in `docs/BUILD.md`, from WSL:
 
 ```sh
-bash build/run_evidence.sh [name]
+REPRIEVE_GUEST_PORT=<port> bash build/run_evidence.sh [name]
 ```
 
 This builds, runs the demonstration on the guest and brings back the pack and

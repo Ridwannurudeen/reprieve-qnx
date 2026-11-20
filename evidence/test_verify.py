@@ -224,6 +224,14 @@ class VerifyTests(unittest.TestCase):
         self.log_with(b"/tmp/radio_rm +0x9f90", b"/tmp/radio_rm +0x9f94")
         self.refused("fault site is not radio_rm +0x9f90")
 
+    def test_log_with_another_fault_object(self):
+        self.log_with(b"/tmp/radio_rm +0x9f90", b"/tmp/libc.so.6 +0x9f90")
+        self.refused("fault site is not radio_rm +0x9f90")
+
+    def test_log_with_a_fault_object_that_only_ends_the_same(self):
+        self.log_with(b"/tmp/radio_rm +0x9f90", b"/tmp/not_radio_rm +0x9f90")
+        self.refused("fault site is not radio_rm +0x9f90")
+
     def test_log_names_no_faulting_thread(self):
         self.log_with(b"  faulting thread 1\n", b"")
         self.refused("names no faulting thread")

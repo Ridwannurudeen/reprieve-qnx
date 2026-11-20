@@ -439,15 +439,21 @@ gives a verdict:
 - `PASS`, exit 0: the service answered, with success or an error, and is still
   running
 - `FAIL`, exit 1: the service died by a signal (exit status above 128), or its
-  path went away
+  path went away, or it answered and then died by a signal other than the
+  test's own stop
 - exit 2: no verdict
 
-**The service must run in the foreground.** The script watches the process it
-started, so a server that daemonizes, or exits with a status of 128 or less,
-gives no verdict. So does a request with no answer within 5 s (the service is
-then stopped, which also frees the client), a client that lost the server
-while the service runs, a running supervisor (an armed door would refuse the
-request rather than test the build), and a path that is already served.
+**The service must run in the foreground and must not fork.** The script
+watches, and stops, only the process it started, so a server that daemonizes,
+or exits with a status of 128 or less, gives no verdict. When a child it left
+behind still serves the path, the script says so and leaves it for you to
+stop. The script stops the service with SIGTERM, then SIGKILL after 1 s, so a
+service that ignores SIGTERM cannot hang it. There is also no verdict for a
+request that was never sent (`rm_send` prints `noopen` or `nosend`), a request
+with no answer within 5 s (the service is then stopped, which also frees the
+client), a client that lost the server while the service runs, a running
+supervisor (an armed door would refuse the request rather than test the
+build), and a path that is already served.
 
 ```sh
 REPRIEVE_GUEST_PORT=<port> bash build/run_case_test_trials.sh [rounds]   # default 1
@@ -458,11 +464,15 @@ and `/dev/pool`. It exports both, generates the tests on this host, and checks
 that changed, cut-short, `raw`, command-less `devctl`, `io: unknown` without a
 way to send it, and malformed cases get no test. Then it runs each test on the
 guest against the vulnerable and the fixed builds. It also checks each kind of
-no verdict, by its exact reason line: a request the service holds, a service
-that leaves the foreground, a client that lost the server, and a running
-supervisor. A build that rejects the request with `EBADMSG` passes. Last, it
-checks that `rm_send` refuses option values that are not whole numbers in
-range.
+no verdict, by its exact reason line: a request the service holds, also with
+a service that ignores SIGTERM, a service that forks and leaves a child
+serving, a service that refuses the open, a client that lost the server, and a
+running supervisor. A service that answers and then faults when stopped is
+FAIL. `examples/pool_rm.c`'s options `-n`, `-i` and `-t` stand in for those
+servers. A build that rejects the request with `EBADMSG` passes; that, and the
+lost server, are trialled with a stand-in client that prints the answer.
+Last, it checks that `rm_send` refuses option values that are not whole
+numbers in range.
 
 ## Evidence pack
 
