@@ -79,11 +79,10 @@ reprieve_slot_t *reprieve_claim(reprieve_slot_t *slots, unsigned index);
  * holds the current table says so in its message and gets no handle, no digest
  * and no log line back: a refresh against the same supervisor costs one small
  * message. When the id changes the supervisor has restarted, and the service
- * maps the new table over the old one's addresses, so a process holds exactly
- * one table mapping for its whole life however often the supervisor restarts.
- * A request in flight during that replacement reads entries of one table or the
- * other (never a mixture that matches: every entry it could return belongs to
- * this same executable), so the swap cannot turn a refusal into an admit.
+ * maps the new table, waits for readers of the old one, publishes the new table
+ * and unmaps the old one under a write lock. A reader holds the read lock for
+ * its whole check, so it traverses one table with its matching digest. There
+ * are at most two mappings during replacement, one between restarts.
  */
 #define REPRIEVE_MSG_IMPORT 0x5252 /* reprieve-cases -> reprieved: store a validated case */
 #define REPRIEVE_MSG_DOOR 0x5253   /* subscribe to the refusal table */

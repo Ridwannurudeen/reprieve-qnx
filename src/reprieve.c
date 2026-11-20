@@ -23,10 +23,14 @@
 #define DOOR_RETRY_MS 100
 
 static const reprieve_door_table_t *door; /* the mapped table, or NULL */
+static pthread_rwlock_t door_lock = PTHREAD_RWLOCK_INITIALIZER;
 static uint8_t door_binary[32];
 static int door_err;
 static uint64_t door_id;            /* the supervisor whose table is mapped, or 0 */
 static uint64_t door_reg_id;        /* the supervisor this process registered its slots with, or 0 */
+static shm_handle_t door_held;      /* a handle given but not opened yet, or 0 */
+static uint64_t door_held_id;       /* the supervisor whose table that handle carries */
+static uint8_t door_held_binary[32]; /* that table's executable digest, from the reply */
 static int64_t door_next_try;       /* CLOCK_MONOTONIC ns: no try before this */
 static int door_busy;               /* one thread is asking the supervisor */
 static reprieve_slot_t *door_slots; /* what reprieve_register() handed over */
@@ -67,37 +71,64 @@ static bool door_header_ok(const reprieve_door_table_t *t, uint64_t id) {
  * with it yet, then ask it for the refusal table. A reply with no handle means
  * the table this process holds is already this supervisor's: nothing is mapped,
  * no registration is sent and the digest is not read again. A different
- * supervisor's table replaces the one held at the same addresses, so a process
- * maps the table once and holds exactly one table mapping however often the
- * supervisor restarts. Returns 0 once a table is mapped, or -1 with door_err. */
+ * supervisor's table replaces the one held after its readers finish, so a
+ * process keeps one table mapping however often the supervisor restarts.
+ * A handle that could not be opened is kept and opened on
+ * the next try instead of asking for another, so a process has at most one
+ * unopened handle at a time. Returns 0 once a table is mapped, or -1 with
+ * door_err. */
 static int door_subscribe(void) {
-    int coid = name_open(REPRIEVE_SUP_NAME, 0);
-    if (coid == -1) {
-        door_err = errno;
-        return -1;
-    }
-    reprieve_door_msg_t msg = {.type = REPRIEVE_MSG_DOOR, .known_id = door_id};
     reprieve_door_reply_t rep;
-    long r = MsgSend(coid, &msg, sizeof(msg), &rep, sizeof(rep));
-    door_err = errno;
-    if (r == -1) {
-        name_close(coid);
-        return -1;
+    memset(&rep, 0, sizeof(rep));
+    int fd = -1;
+    if (door_held != 0) {
+        /* Unopened handles count against their creator's allowance. Retry this
+         * one after resource exhaustion instead of asking for another. */
+        fd = shm_open_handle(door_held, O_RDONLY);
+        if (fd == -1) {
+            door_err = errno;
+            if (errno != ESRCH) {
+                return -1; /* still exists: open this one later */
+            }
+            door_held = 0; /* the object went with the supervisor that made it */
+        } else {
+            rep.id = door_held_id;
+            memcpy(rep.binary_sha256, door_held_binary, sizeof(rep.binary_sha256));
+            door_held = 0; /* opening consumes the handle, even if mapping fails */
+        }
     }
-    /* The subscribe itself gave this supervisor a service entry, so a rewind
-     * report is authorized from here on; the slots are what a crash needs, and
-     * a supervisor that started after this process has none of them. */
-    if (door_slots != NULL && door_reg_id != rep.id && door_register(coid) == 0) {
-        door_reg_id = rep.id;
-    }
-    name_close(coid);
-    if (rep.handle == 0) {
-        return 0; /* the table already held is this supervisor's */
-    }
-    int fd = shm_open_handle((shm_handle_t)rep.handle, O_RDONLY);
     if (fd == -1) {
+        int coid = name_open(REPRIEVE_SUP_NAME, 0);
+        if (coid == -1) {
+            door_err = errno;
+            return -1;
+        }
+        reprieve_door_msg_t msg = {.type = REPRIEVE_MSG_DOOR, .known_id = door_id};
+        long r = MsgSend(coid, &msg, sizeof(msg), &rep, sizeof(rep));
         door_err = errno;
-        return -1;
+        if (r == -1) {
+            name_close(coid);
+            return -1;
+        }
+        /* The subscribe itself gave this supervisor a service entry, so a rewind
+         * report is authorized from here on; the slots are what a crash needs, and
+         * a supervisor that started after this process has none of them. */
+        if (door_slots != NULL && door_reg_id != rep.id && door_register(coid) == 0) {
+            door_reg_id = rep.id;
+        }
+        name_close(coid);
+        if (rep.handle == 0) {
+            return 0; /* the table already held is this supervisor's */
+        }
+        fd = shm_open_handle((shm_handle_t)rep.handle, O_RDONLY);
+        if (fd == -1) {
+            door_err = errno;
+            /* kept, not discarded: a retry opens this handle, not a new one */
+            door_held = (shm_handle_t)rep.handle;
+            door_held_id = rep.id;
+            memcpy(door_held_binary, rep.binary_sha256, sizeof(door_held_binary));
+            return -1;
+        }
     }
     /* Check the header through the descriptor first: a reply that is not a
      * table must not cost this process the one it holds. */
@@ -111,12 +142,7 @@ static int door_subscribe(void) {
         close(fd);
         return -1;
     }
-    const reprieve_door_table_t *cur = __atomic_load_n(&door, __ATOMIC_ACQUIRE);
-    int flags = MAP_SHARED;
-    if (cur != NULL) {
-        flags |= MAP_FIXED; /* measured: same addresses, one mapping, new table */
-    }
-    const reprieve_door_table_t *t = mmap((void *)cur, sizeof(*t), PROT_READ, flags, fd, 0);
+    const reprieve_door_table_t *t = mmap(NULL, sizeof(*t), PROT_READ, MAP_SHARED, fd, 0);
     door_err = errno;
     close(fd);
     if (t == MAP_FAILED) {
@@ -125,13 +151,21 @@ static int door_subscribe(void) {
     if (!door_header_ok(t, rep.id)) {
         door_err = EINVAL;
         munmap((void *)t, sizeof(*t));
-        __atomic_store_n(&door, (const reprieve_door_table_t *)NULL, __ATOMIC_RELEASE);
         return -1;
     }
-    /* the digest first: a reader has it before the table it is compared against */
+    /* A reader traverses one whole table. Wait for those using the old one,
+     * publish its replacement with its digest, then release the old mapping.
+     * At most two mappings exist during replacement, one between restarts. */
+    pthread_rwlock_wrlock(&door_lock);
+    const reprieve_door_table_t *cur = __atomic_load_n(&door, __ATOMIC_ACQUIRE);
     memcpy(door_binary, rep.binary_sha256, sizeof(door_binary));
     door_id = rep.id;
+    door_held = 0; /* opened: nothing is pending for this table */
     __atomic_store_n(&door, t, __ATOMIC_RELEASE);
+    if (cur != NULL) {
+        munmap((void *)cur, sizeof(*cur));
+    }
+    pthread_rwlock_unlock(&door_lock);
     return 0;
 }
 
@@ -167,11 +201,14 @@ void reprieve_door_tick(void) {
 }
 
 long reprieve_door_check(const void *req, size_t len) {
-    if (door == NULL || now_ns() >= __atomic_load_n(&door_next_try, __ATOMIC_RELAXED)) {
+    if (__atomic_load_n(&door, __ATOMIC_ACQUIRE) == NULL ||
+        now_ns() >= __atomic_load_n(&door_next_try, __ATOMIC_RELAXED)) {
         reprieve_door_tick();
     }
+    pthread_rwlock_rdlock(&door_lock);
     const reprieve_door_table_t *t = __atomic_load_n(&door, __ATOMIC_ACQUIRE);
     if (t == NULL) {
+        pthread_rwlock_unlock(&door_lock);
         return -1;
     }
     uint32_t count = __atomic_load_n(&t->count, __ATOMIC_ACQUIRE);
@@ -199,9 +236,12 @@ long reprieve_door_check(const void *req, size_t len) {
             have_sha = true;
         }
         if (memcmp(e->request_sha256, sha, sizeof(sha)) == 0) {
-            return (long)e->case_no;
+            long c = (long)e->case_no;
+            pthread_rwlock_unlock(&door_lock);
+            return c;
         }
     }
+    pthread_rwlock_unlock(&door_lock);
     return -1;
 }
 

@@ -112,6 +112,11 @@ digest() { grep "door: pid $1 subscribed" "$LOG" | tail -1 | sed -n 's/.*sha256 
 # The last "N of 64 slots used" the supervisor logged.
 used() { grep -o '[0-9]* of 64 slots used' "$LOG" | tail -1 | sed 's/ of .*//'; }
 
+# Door subscriptions, ledger registrations and mappings of one process.
+subs() { c=$(grep -c "door: pid $1 subscribed" "$LOG" 2>/dev/null); echo "${c:-0}"; }
+regs() { c=$(grep -c "service: pid $1 registered" "$LOG" 2>/dev/null); echo "${c:-0}"; }
+maps() { c=$(grep -c '' /proc/$1/pmap 2>/dev/null); echo "${c:-0}"; }
+
 # Plain mode on purpose: its door subscription happens on the first request, so
 # the file is already replaced when the supervisor would read the path - the
 # exact window this limit is about. The case must still be bound to the bytes the
@@ -183,6 +188,45 @@ check "  and it is still the same process" yes "$(alive $early)"
 stop_holder
 stop_svc
 
+echo "== a refresh against the same supervisor costs nothing"
+# A refresh that mapped the table again on every ask (a new handle each time)
+# would grow the service's mappings by one 20 KiB table per 250 ms and fill the
+# supervisor's log; the door would still refuse, so only the counts show it.
+start_sup fresh
+start_svc radio_rm ledger
+check "a poison kills the service and arms a case" lost "$(send poison-18.id3 -1)"
+died
+check "  case 0 armed" yes "$(key 0 armed)"
+stop_svc
+start_svc radio_rm ledger
+svc=$SVC
+check "the restarted service refuses it at the door" refused "$(send poison-18.id3 -1)"
+before=$(maps $svc)
+check "  the mapping count can be read" yes "$([ "$before" -gt 0 ] && echo yes || echo no)"
+i=0
+admitted=0
+while [ $i -lt 100 ]; do
+  [ "$(send good.id3 -1)" = ok ] && admitted=$((admitted+1))
+  sleep 0.1
+  i=$((i+1))
+done
+check "  every good request was admitted" 100 "$admitted"
+check "10 s of steady traffic: one subscription" 1 "$(subs $svc)"
+check "  one ledger registration" 1 "$(regs $svc)"
+check "  the mapping count did not grow" "$before" "$(maps $svc)"
+check "  the door still refuses the poison" refused "$(send poison-18.id3 -1)"
+check "  the service is still up" yes "$(alive $svc)"
+stop_svc
+
+echo "== a subscriber keeps an unopened handle across resource exhaustion"
+start_sup fresh
+./door_handle_probe > handle.out 2>&1
+check "sixty failed opens, then the original handle opens" 0 "$?"
+cat handle.out
+hp=$(sed -n 's/HANDLE pid=\([0-9]*\).*/\1/p' handle.out)
+check "  one subscription despite the failed opens" 1 "$(subs $hp)"
+check "  one ledger registration" 1 "$(regs $hp)"
+
 echo "== a restarted supervisor's table reaches a running service"
 start_sup fresh
 start_svc radio_rm ledger rewind=5
@@ -191,6 +235,7 @@ start_holder
 check "poison-15 rewound in place" refused "$(send poison-15.id3 -1)"
 check "  case 0 armed" yes "$(key 0 armed)"
 check "  cases so far" 1 $(cases)
+before=$(maps $svc)
 stop_sup
 start_sup
 check "the new supervisor re-armed the spool" 1 \
@@ -205,6 +250,7 @@ check "  the service still up" yes "$(alive $svc)"
 status
 check "  rewound twice, not three times" 2 "$(field "$ST" rewound)"
 check "  cases, still" 2 $(cases)
+check "  the old table mapping was released" "$before" "$(maps $svc)"
 stop_holder
 stop_svc
 

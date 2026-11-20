@@ -35,6 +35,7 @@ $CC -I. -o rewind_probe "$SRC"/build/rewind_probe.c libreprieve.a -lintrospectio
 # The service-table key: one process, one child, the start times the kernel gave
 # them, and the slots freed as they die (build/slot_probe.c).
 $CC -I. -o slot_probe "$SRC"/build/slot_probe.c svcslot.o -lintrospection
+$CC -I. -o door_handle_probe "$SRC"/build/door_handle_probe.c libreprieve.a -lintrospection
 
-scp $SSHOPT -P "$PORT" tower tuner headunit rewind_probe slot_probe "$SRC/build/stack_guest.sh" "$GUEST":"$GDIR"/ >/dev/null
-echo "BUILT and copied to guest $GDIR: tower tuner headunit rewind_probe slot_probe stack_guest.sh"
+scp $SSHOPT -P "$PORT" tower tuner headunit rewind_probe slot_probe door_handle_probe "$SRC/build/stack_guest.sh" "$GUEST":"$GDIR"/ >/dev/null
+echo "BUILT and copied to guest $GDIR: tower tuner headunit rewind_probe slot_probe door_handle_probe stack_guest.sh"
