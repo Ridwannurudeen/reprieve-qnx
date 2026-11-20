@@ -125,10 +125,19 @@ SERVE=$!
 k=0; while ! grep -q listening evidence-serve.out 2>/dev/null && [ $k -lt 100 ]; do sleep 0.05; k=$((k+1)); done
 ./herd_proxy relay 127.0.0.1:5012 127.0.0.1:5011 "$PACK/herd" > evidence-proxy.out 2>&1 < /dev/null &
 PROXY=$!
-sleep 0.2
+k=0
+while ! netstat -an -f inet 2>/dev/null | grep -q '127\.0\.0\.1\.5012 .*LISTEN' && kill -0 $PROXY 2>/dev/null &&
+  [ $k -lt 100 ]; do
+  sleep 0.05; k=$((k+1))
+done
+check "the relay is listening" yes "$(netstat -an -f inet 2>/dev/null | grep -q '127\.0\.0\.1\.5012 .*LISTEN' && echo yes)"
 answer=$(./reprieve-herd send -n unit-a -k "$KEYS/unit-a.key" -r "$OUT/roster" unit-b@127.0.0.1:5012 "$PACK/export.case")
 note "unit-a sends case 0 to unit-b through a relay that keeps both byte streams: $answer"
 check "the answer on the wire" RECEIVED "$answer"
+# the relay stops once both sides are quiet; past 10 s it is stopped, and the run fails
+k=0; while kill -0 $PROXY 2>/dev/null && [ $k -lt 200 ]; do sleep 0.05; k=$((k+1)); done
+check "the relay finished on its own" yes "$(kill -0 $PROXY 2>/dev/null && echo no || echo yes)"
+kill "$PROXY" 2>/dev/null
 wait "$PROXY"
 k=0; while ! grep -q 'herd: from' evidence-serve.out && [ $k -lt 100 ]; do sleep 0.05; k=$((k+1)); done
 kill "$SERVE" 2>/dev/null; wait "$SERVE" 2>/dev/null
@@ -144,5 +153,17 @@ rm -f evidence-stop
 ./evidence_sign -n unit-a -k "$KEYS/unit-a.key" "$PACK" demo.txt case.meta request.bin export.case reprieved.log \
   herd.up herd.down received.meta
 check "the pack is sealed by unit-a" yes "$([ -s "$PACK/MANIFEST.sig" ] && echo yes)"
+
+echo "== evidence_sign refuses what it cannot seal whole"
+T=$OUT/sign-trials
+mkdir "$T" && cp "$PACK/demo.txt" "$T/" || exit 1
+touch "$T/MANIFEST.sig"
+./evidence_sign -n unit-a -k "$KEYS/unit-a.key" "$T" demo.txt > /dev/null 2>&1
+check "a signature already there: refused" 1 $?
+check "  and no manifest left behind" no "$([ -e "$T/MANIFEST" ] && echo yes || echo no)"
+long=$T; while [ ${#long} -lt 1100 ]; do long=$long/xxxxxxxxxxxxxxxx; done
+./evidence_sign -n unit-a -k "$KEYS/unit-a.key" "$long" demo.txt > /dev/null 2>&1
+check "a path too long to name: refused" 1 $?
+rm -rf "$T"
 echo "== evidence: $fails failed"
 [ "$fails" -eq 0 ]

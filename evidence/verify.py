@@ -49,17 +49,21 @@ def read(path, maximum=FILE_MAX):
     require(
         path.is_file() and not path.is_symlink(), f"{path.name}: missing, or not a regular file"
     )
+    require(path.stat().st_size <= maximum, f"{path.name}: larger than {maximum} bytes")
     data = path.read_bytes()
     require(len(data) <= maximum, f"{path.name}: larger than {maximum} bytes")
     return data
 
 
 def roster_keys(data):
-    """name -> [(public key bytes, active)], read as reprieve-herd reads it: a
-    third word other than active or revoked makes the line count for nothing."""
+    """name -> [(public key bytes, active)], read as reprieve-herd reads it
+    (roster_line in src/herd.c): a line ends at its first CR, '#' starts a
+    comment, and a line is an entry only when it has a name, a key of 64
+    lowercase hex digits and at most one more word, active or revoked, which
+    defaults to active. Any other line counts for nothing."""
     keys = {}
     for raw in data.split(b"\n"):
-        line = raw.rstrip(b"\r").split(b"#", 1)[0]
+        line = raw.split(b"\r", 1)[0].split(b"#", 1)[0]
         words = [w for w in re.split(rb"[ \t]+", line) if w]
         if (
             len(words) not in (2, 3)
@@ -267,10 +271,35 @@ def verify(pack, roster, say=print):
     )
 
     c, route = meta["case"], meta.get("route", "")
-    log = data["reprieved.log"].decode("ascii", "replace").split("\n")
+    lines = data["reprieved.log"].decode("ascii", "replace").split("\n")
+    starts = [i for i, line in enumerate(lines) if line.startswith(f"case {c}: pid ")]
+    require(len(starts) == 1, f"reprieved.log: not one fault line for case {c}")
+    # the case's own lines: indented, up to the next unindented line
+    log = []
+    for line in lines[starts[0] + 1 :]:
+        if not line.startswith("  "):
+            break
+        log.append(line)
+    tids = [m.group(1) for m in (re.fullmatch(r"  faulting thread (\d+)", x) for x in log) if m]
+    require(len(tids) == 1, f"reprieved.log: case {c} names no faulting thread")
     require(
-        any(line.startswith(f"case {c}: pid ") for line in log),
-        f"reprieved.log: no fault line for case {c}",
+        any(
+            re.fullmatch(rf"  thread {tids[0]}: .* signo {re.escape(meta.get('signal', ''))}", x)
+            for x in log
+        ),
+        f"reprieved.log: case {c}'s faulting thread does not have signal {meta.get('signal')}",
+    )
+    require(
+        any(
+            re.fullmatch(
+                rf"  fault rip 0x[0-9a-f]+ = (?:\S*/)?{re.escape(meta.get('fault-object', ''))} "
+                rf"\+{re.escape(meta.get('fault-offset', ''))} .*",
+                x,
+            )
+            for x in log
+        ),
+        f"reprieved.log: case {c}'s fault site is not {meta.get('fault-object')} "
+        f"+{meta.get('fault-offset')}",
     )
     require(
         any(
@@ -290,7 +319,9 @@ def verify(pack, roster, say=print):
         f"reprieved.log: no record line for case {c} armed {meta.get('armed')}",
     )
     say(
-        f"PASS  the supervisor's log records case {c}: recovered via {route}, armed {meta.get('armed')}"
+        f"PASS  the supervisor's log records case {c}: signal {meta.get('signal')} at "
+        f"{meta.get('fault-object')} +{meta.get('fault-offset')}, recovered via {route}, "
+        f"armed {meta.get('armed')}"
     )
 
     received = parse_meta(data["received.meta"], "received.meta")

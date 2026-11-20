@@ -71,7 +71,18 @@ static int file_sha256(const char *path, char hex[65]) {
     return 0;
 }
 
-/* Create path, which must not exist, holding exactly n bytes of data. */
+/* <dir>/<name> into path, or -1 (ENAMETOOLONG) when it does not fit. */
+static int pack_path(char path[PATH_MAX], const char *dir, const char *name) {
+    int l = snprintf(path, PATH_MAX, "%s/%s", dir, name);
+    if (l < 0 || l >= PATH_MAX) {
+        errno = ENAMETOOLONG;
+        return -1;
+    }
+    return 0;
+}
+
+/* Create path, which must not exist, holding exactly n bytes of data. On
+ * failure nothing is left at path. */
 static int write_new(const char *path, const char *data, size_t n) {
     int fd = open(path, O_WRONLY | O_CREAT | O_EXCL, 0644);
     if (fd == -1) {
@@ -83,12 +94,19 @@ static int write_new(const char *path, const char *data, size_t n) {
         if (w == -1) {
             int saved = errno;
             close(fd);
+            unlink(path);
             errno = saved;
             return -1;
         }
         done += (size_t)w;
     }
-    return close(fd);
+    if (close(fd) == -1) {
+        int saved = errno;
+        unlink(path);
+        errno = saved;
+        return -1;
+    }
+    return 0;
 }
 
 int main(int argc, char **argv) {
@@ -109,14 +127,16 @@ int main(int argc, char **argv) {
     const char *dir = argv[optind];
     char text[MANIFEST_MAX];
     int n = snprintf(text, sizeof(text), "REPRIEVE-EVIDENCE 1\nsigner: %s\n", signer);
+    if (n < 0 || (size_t)n >= sizeof(text)) {
+        usage();
+    }
     for (int i = optind + 1; i < argc; i++) {
         if (!valid_file_name(argv[i])) {
             fprintf(stderr, "evidence_sign: %s: not a plain file name\n", argv[i]);
             return 2;
         }
         char path[PATH_MAX], hex[65];
-        snprintf(path, sizeof(path), "%s/%s", dir, argv[i]);
-        if (file_sha256(path, hex) == -1) {
+        if (pack_path(path, dir, argv[i]) == -1 || file_sha256(path, hex) == -1) {
             fprintf(stderr, "evidence_sign: %s: %s\n", path, strerror(errno));
             return 1;
         }
@@ -146,15 +166,19 @@ int main(int argc, char **argv) {
     char sighex[HERD_SIG_HEX + 2];
     herd_hex(sig, sizeof(sig), sighex);
     strcat(sighex, "\n");
-    char path[PATH_MAX];
-    snprintf(path, sizeof(path), "%s/MANIFEST", dir);
+    char path[PATH_MAX], sigpath[PATH_MAX];
+    if (pack_path(path, dir, "MANIFEST") == -1 || pack_path(sigpath, dir, "MANIFEST.sig") == -1) {
+        fprintf(stderr, "evidence_sign: %s: %s\n", dir, strerror(errno));
+        return 1;
+    }
     if (write_new(path, text, (size_t)n) == -1) {
         fprintf(stderr, "evidence_sign: %s: %s\n", path, strerror(errno));
         return 1;
     }
-    snprintf(path, sizeof(path), "%s/MANIFEST.sig", dir);
-    if (write_new(path, sighex, strlen(sighex)) == -1) {
-        fprintf(stderr, "evidence_sign: %s: %s\n", path, strerror(errno));
+    if (write_new(sigpath, sighex, strlen(sighex)) == -1) {
+        fprintf(stderr, "evidence_sign: %s: %s\n", sigpath, strerror(errno));
+        /* a manifest without its signature is not a sealed pack */
+        unlink(path);
         return 1;
     }
     printf("SIGNED %d file(s) in %s as %s\n", argc - optind - 1, dir, signer);

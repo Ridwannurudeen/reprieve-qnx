@@ -21,6 +21,9 @@ def public_hex(key):
     return key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw).hex()
 
 
+FAULT = ("signal: 11", "fault-object: radio_rm", "fault-offset: 0x9f90")
+
+
 def case_lines(origin, status, armed, request, extra=()):
     lines = [
         "case: 0",
@@ -55,7 +58,7 @@ class Pack:
         self.a, self.b = Ed25519PrivateKey.generate(), Ed25519PrivateKey.generate()
         self.signer = self.a
         self.request = REQUEST
-        local = case_lines("local", "LOCAL, UNPROVEN", "yes", REQUEST)
+        local = case_lines("local", "LOCAL, UNPROVEN", "yes", REQUEST, FAULT)
         self.files = {
             "demo.txt": b"a demonstration run\n",
             "case.meta": ("reprieve-meta: 1\n" + "\n".join(local) + "\n").encode(),
@@ -63,6 +66,9 @@ class Pack:
             "export.case": export_of(local, REQUEST),
             "reprieved.log": (
                 "case 0: pid 77 (radio_rm) faulted\n"
+                "  thread 1: state 3 why 1 flags 0x1 signo 11\n"
+                "  faulting thread 1\n"
+                "  fault rip 0x28ac2b7f90 = /tmp/radio_rm +0x9f90 (load base 0x28ac2ae000)\n"
                 f"  RECOVERED via client: {len(REQUEST)} bytes -> /tmp/spool/case-0.bin\n"
                 "  record case-0.meta: LOCAL, UNPROVEN, armed yes: this machine saw it\n"
             ).encode(),
@@ -198,17 +204,36 @@ class VerifyTests(unittest.TestCase):
         self.refused("request.bin: differs")
 
     def test_export_digest_wrong(self):
-        local = case_lines("local", "LOCAL, UNPROVEN", "yes", REQUEST)
+        local = case_lines("local", "LOCAL, UNPROVEN", "yes", REQUEST, FAULT)
         self.pack.files["export.case"] = export_of(local, REQUEST[:-1] + b"\x00")
         self.pack.herd()
         self.pack.write()
         self.refused("request-sha256 disagrees")
 
-    def test_log_without_the_recovery(self):
-        self.pack.files["reprieved.log"] = (
-            b"case 0: pid 77 (radio_rm) faulted\n  LOST: request not recovered\n"
-        )
+    def log_with(self, old, new):
+        log = self.pack.files["reprieved.log"]
+        assert old in log
+        self.pack.files["reprieved.log"] = log.replace(old, new)
         self.pack.write()
+
+    def test_log_with_another_signal(self):
+        self.log_with(b"signo 11", b"signo 6")
+        self.refused("does not have signal 11")
+
+    def test_log_with_another_fault_site(self):
+        self.log_with(b"/tmp/radio_rm +0x9f90", b"/tmp/radio_rm +0x9f94")
+        self.refused("fault site is not radio_rm +0x9f90")
+
+    def test_log_names_no_faulting_thread(self):
+        self.log_with(b"  faulting thread 1\n", b"")
+        self.refused("names no faulting thread")
+
+    def test_recovery_logged_for_another_case(self):
+        self.log_with(b"  RECOVERED", b"case 1: pid 78 (radio_rm) faulted\n  RECOVERED")
+        self.refused("reprieved.log: no recovery")
+
+    def test_log_without_the_recovery(self):
+        self.log_with(b"  RECOVERED via client", b"  LOST: request not recovered\n  was")
         self.refused("reprieved.log: no recovery")
 
     def test_receiver_armed(self):
