@@ -2,20 +2,25 @@
 """Turn a Reprieve case file into a regression test for the service it killed.
 
 The test is one POSIX shell script for the QNX target. It starts the build of
-the service it is given, sends the case's exact request bytes as one request,
-and reports:
+the service it is given, in the foreground, sends the case's exact request
+bytes as one request, and reports:
 
-  exit 0  PASS: the service survived the request and answered it
-  exit 1  FAIL: the service died on the request
-  exit 2  no verdict: the test could not run, or Reprieve's door refused the
-          request (a refusal proves nothing about the parser), so it refuses to
-          run while a Reprieve supervisor is up
+  exit 0  PASS: the service answered the request and is still running
+  exit 1  FAIL: the service died by a signal on the request, or its path went
+          away
+  exit 2  no verdict: the test could not run, the service left the foreground,
+          no answer came within 5 s, or the client lost the server. It refuses
+          to run while a Reprieve supervisor is up, since an armed door would
+          refuse the request rather than test the build.
+
+The service must run in the foreground: the test watches the process it
+started, so a service that daemonizes gives no verdict.
 
 It is a developer's regression test, run against the vulnerable build and the
 patched one. It judges nothing about the case and writes nothing back.
 
 Usage: case_to_test.py <case file> <output script> --path /dev/<name>
-                       [--devctl DCMD]
+                       [--write | --devctl DCMD]
 """
 
 import argparse
@@ -89,9 +94,11 @@ SCRIPT = """#!/bin/sh
 #   executable that died: binary-sha256 {binary_sha}
 #   fault: {fault}
 # Usage: sh {script} <service binary> [arguments]   (run on the target)
-#   exit 0 PASS: the service survived the request and answered it
-#   exit 1 FAIL: the service died on the request
-#   exit 2 no verdict: the test could not run, or the door refused the request
+#   The service must stay in the foreground: the test watches the process it starts.
+#   exit 0 PASS: the service answered the request and is still running
+#   exit 1 FAIL: the service died by a signal on the request, or its path went away
+#   exit 2 no verdict: the test could not run, the service left the foreground,
+#          no answer within 5 s, or the client lost the server
 # RM_SEND names the one-request client (tools/rm_send.c); default: next to this script.
 SVC_PATH={path}
 RM_SEND=${{RM_SEND:-$(dirname "$0")/rm_send}}
@@ -105,27 +112,55 @@ if [ -e "$SVC_PATH" ]; then
   echo "NO VERDICT: $SVC_PATH is already served; stop that service first."
   exit 2
 fi
-REQ=${{TMPDIR:-/tmp}}/case-{case}-request.$$
-: > "$REQ" || exit 2
+TMP=$(mktemp -d) || exit 2
+REQ=$TMP/request
+OUT=$TMP/answer
 {writes}
+if [ "$(wc -c < "$REQ")" -ne {nbytes} ]; then
+  echo "NO VERDICT: the request file is not {nbytes} bytes"
+  rm -rf "$TMP"; exit 2
+fi
 "$@" & SVC=$!
 k=0; while [ ! -e "$SVC_PATH" ] && kill -0 $SVC 2>/dev/null && [ $k -lt 100 ]; do sleep 0.05; k=$((k+1)); done
-if [ ! -e "$SVC_PATH" ]; then
-  echo "NO VERDICT: the service did not come up at $SVC_PATH"
-  kill $SVC 2>/dev/null; rm -f "$REQ"; exit 2
+if [ ! -e "$SVC_PATH" ] || ! kill -0 $SVC 2>/dev/null; then
+  echo "NO VERDICT: the service did not come up at $SVC_PATH in the foreground"
+  kill $SVC 2>/dev/null; wait $SVC 2>/dev/null; rm -rf "$TMP"; exit 2
 fi
-out=$("$RM_SEND" {send_opts}"$SVC_PATH" "$REQ")
-rm -f "$REQ"
-k=0; while kill -0 $SVC 2>/dev/null && [ $k -lt 20 ]; do sleep 0.05; k=$((k+1)); done
-if ! kill -0 $SVC 2>/dev/null; then
-  wait $SVC; status=$?
-  echo "FAIL: the service died on case {case}'s request (exit status $status; answer: $out)"
+# The client runs in the background, so a request the service holds cannot hang
+# the test: after 5 s the service is stopped, which also frees the client.
+"$RM_SEND" {send_opts}"$SVC_PATH" "$REQ" > "$OUT" 2>&1 & CLI=$!
+k=0; while kill -0 $CLI 2>/dev/null && [ $k -lt 100 ]; do sleep 0.05; k=$((k+1)); done
+answered=yes
+kill -0 $CLI 2>/dev/null && answered=no
+k=0; while kill -0 $SVC 2>/dev/null && [ -e "$SVC_PATH" ] && [ $k -lt 20 ]; do sleep 0.05; k=$((k+1)); done
+alive=no
+if kill -0 $SVC 2>/dev/null; then
+  alive=yes; [ -e "$SVC_PATH" ] || alive=pathless
+  kill $SVC 2>/dev/null
+fi
+wait $SVC 2>/dev/null; status=$?
+wait $CLI 2>/dev/null
+out=$(cat "$OUT")
+rm -rf "$TMP"
+if [ "$alive" = pathless ]; then
+  echo "FAIL: $SVC_PATH went away on case {case}'s request (answer: $out)"
   exit 1
 fi
-kill $SVC 2>/dev/null; wait $SVC 2>/dev/null
+if [ "$alive" = no ]; then
+  if [ "$status" -gt 128 ]; then
+    echo "FAIL: the service died on case {case}'s request (exit status $status; answer: $out)"
+    exit 1
+  fi
+  echo "NO VERDICT: the service exited with status $status, not by a signal; it must stay in the foreground"
+  exit 2
+fi
+if [ "$answered" = no ]; then
+  echo "NO VERDICT: no answer to case {case}'s request within 5 s"
+  exit 2
+fi
 case "$out" in
-  *"Bad message"*) echo "NO VERDICT: the request was refused with EBADMSG, as a door refuses it"; exit 2 ;;
-  "ok "*|"error "*) echo "PASS: the service survived case {case}'s request and answered: $out"; exit 0 ;;
+  "error No such process"*) echo "NO VERDICT: the client lost the server: $out"; exit 2 ;;
+  "ok "*|"error "*) echo "PASS: the service answered case {case}'s request and is still running: $out"; exit 0 ;;
 esac
 echo "NO VERDICT: no answer from the client: $out"
 exit 2
@@ -141,13 +176,25 @@ def main():
     parser.add_argument(
         "--path", required=True, help="the path the service attaches, e.g. /dev/radio"
     )
-    parser.add_argument(
+    how = parser.add_mutually_exclusive_group()
+    how.add_argument(
         "--devctl", help="send by devctl() with this command number; needed for io: devctl"
+    )
+    how.add_argument(
+        "--write",
+        action="store_true",
+        help="send by write(); needed for io: unknown, which a ledger case records",
     )
     args = parser.parse_args()
     if re.fullmatch(r"/[A-Za-z0-9_./-]+", args.path) is None:
         fail("--path must be an absolute path of letters, digits and _ . / -")
-    meta, request = parse_case(args.case.read_bytes())
+    try:
+        if args.case.stat().st_size > CASE_MAX:
+            fail("larger than a case file can be")
+        data = args.case.read_bytes()
+    except OSError as e:
+        fail(f"{args.case}: {e.strerror}")
+    meta, request = parse_case(data)
     # the number goes into the script's commands, so it must be only digits
     if re.fullmatch(r"[0-9]{1,9}", meta.get("case", "")) is None:
         fail("the case number is not a decimal number")
@@ -158,15 +205,20 @@ def main():
         if io not in ("devctl", "unknown"):
             fail(f"the case says io: {io}, not devctl")
         kind, send_opts = f"devctl({args.devctl})", f"-d {args.devctl} "
-    elif io in ("write", "unknown"):
-        # A ledger case does not record how the request arrived (io: unknown);
-        # write() is the default, and --devctl selects the other.
+    elif io == "write" or (io == "unknown" and args.write):
         kind, send_opts = "write()", ""
+    elif io == "unknown":
+        # A ledger case does not record how the request arrived: sent the wrong
+        # way, a service would refuse it unparsed and pass.
+        fail("the case says io: unknown; say how to send it with --write or --devctl")
     elif io == "devctl":
         fail("the case says io: devctl; give its command number with --devctl")
     else:
         fail(f"the case says io: {io}: a raw message, which this test cannot send")
-    writes = "\n".join(f"printf '{chunk}' >> \"$REQ\" || exit 2" for chunk in octal_lines(request))
+    writes = "\n".join(
+        f'printf \'{chunk}\' >> "$REQ" || {{ rm -rf "$TMP"; exit 2; }}'
+        for chunk in octal_lines(request)
+    )
     if meta.get("origin") == "local":
         outcome = "rewound in" if meta.get("outcome") == "rewound" else "killed"
         fault = f"{meta.get('fault-object', 'unknown')} +{meta.get('fault-offset', 'unknown')}, signal {meta.get('signal', 'unknown')}"

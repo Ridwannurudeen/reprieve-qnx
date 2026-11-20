@@ -22,6 +22,20 @@ static int use_devctl;
 static unsigned dcmd;
 static int result = 1;
 
+/* A whole number from 0 to max, decimal or 0x hex, or -1. */
+static long long number(const char *s, unsigned long long max) {
+    if (s[0] < '0' || s[0] > '9') {
+        return -1;
+    }
+    char *end;
+    errno = 0;
+    unsigned long long v = strtoull(s, &end, 0);
+    if (errno != 0 || *end != '\0' || v > max) {
+        return -1;
+    }
+    return (long long)v;
+}
+
 static void *sender(void *arg) {
     (void)arg;
     if (use_devctl) {
@@ -50,16 +64,19 @@ int main(int argc, char **argv) {
     int opt, bad = 0;
     while ((opt = getopt(argc, argv, "x:d:")) != -1) {
         if (opt == 'x') {
-            exit_ms = atol(optarg);
+            exit_ms = (long)number(optarg, 600000);
+            bad |= exit_ms < 0;
         } else if (opt == 'd') {
-            dcmd = (unsigned)strtoul(optarg, NULL, 0);
+            long long d = number(optarg, 0xffffffffu);
+            bad |= d < 0;
+            dcmd = (unsigned)d;
             use_devctl = 1;
         } else {
             bad = 1;
         }
     }
     if (bad || argc - optind != 2) {
-        fprintf(stderr, "usage: rm_send [-x ms] [-d dcmd] <path> <file>\n");
+        fprintf(stderr, "usage: rm_send [-x ms, up to 600000] [-d dcmd] <path> <file>\n");
         return 2;
     }
     FILE *f = fopen(argv[optind + 1], "rb");

@@ -78,12 +78,19 @@ if [ "$PHASE" = make ]; then
 fi
 
 [ "$PHASE" = run ] || { echo 'usage: case_test_trials.sh <dir> make|run' >&2; exit 2; }
-verdict() { # the generated test's exit status, its output line shown
+verdict() { # the generated test's exit status, its output shown
   sh "$@" > casetest.out 2>&1
   v=$?
   sed 's/^/    /' casetest.out >&2
   echo $v
 }
+# The test's exit status and whether its output holds exactly the line $1.
+said() { # $1 the line, rest the test
+  line=$1; shift
+  v=$(verdict "$@")
+  if grep -qxF "$line" casetest.out; then echo "$v yes"; else echo "$v no"; fi
+}
+gone() { k=0; while [ -e "$1" ] && [ $k -lt 100 ]; do sleep 0.05; k=$((k+1)); done; }
 echo "== run: the generated tests, no supervisor"
 slay -f reprieved 2>/dev/null
 k=0; while [ -e /dev/name/local/reprieve_sup ] && [ $k -lt 100 ]; do sleep 0.05; k=$((k+1)); done
@@ -93,11 +100,40 @@ check "radio test, vulnerable rebuilt -O2 (radio_rm_rebuilt): FAIL" 1 "$(verdict
 check "pool test, the build that died (pool_rm_door): FAIL" 1 "$(verdict casetest-pool.sh ./pool_rm_door)"
 check "pool test, no Reprieve (pool_rm): FAIL" 1 "$(verdict casetest-pool.sh ./pool_rm)"
 check "pool test, parser fixed (pool_rm_fixed): PASS" 0 "$(verdict casetest-pool.sh ./pool_rm_fixed)"
+
+echo "== run: what is not a verdict"
+check "a request the service holds: no verdict within 5 s" "2 yes" \
+  "$(said "NO VERDICT: no answer to case 1's request within 5 s" casetest-hold.sh ./pool_rm_fixed)"
+gone /dev/pool
+check "  the held service was stopped, its path gone" no "$([ -e /dev/pool ] && echo yes || echo no)"
+# a stand-in for a server that daemonizes: its first process exits 0 and the service runs on
+check "a service that leaves the foreground: no verdict" "2 yes" \
+  "$(said "NO VERDICT: the service exited with status 0, not by a signal; it must stay in the foreground" \
+    casetest-pool.sh sh -c './pool_rm_fixed 2>/dev/null & sleep 0.5; exit 0')"
+slay -f pool_rm_fixed 2>/dev/null; gone /dev/pool
+printf '#!/bin/sh\necho "error Bad message"\nexit 1\n' > casetest-send-badmsg
+printf '#!/bin/sh\necho "error No such process"\nexit 1\n' > casetest-send-gone
+chmod +x casetest-send-badmsg casetest-send-gone
+check "a build that rejects the request with EBADMSG: PASS" "0 yes" \
+  "$(RM_SEND=./casetest-send-badmsg said "PASS: the service answered case 1's request and is still running: error Bad message" casetest-pool.sh ./pool_rm_fixed)"
+check "the client lost the server, the service still up: no verdict" "2 yes" \
+  "$(RM_SEND=./casetest-send-gone said "NO VERDICT: the client lost the server: error No such process" casetest-pool.sh ./pool_rm_fixed)"
+rm -f casetest-send-badmsg casetest-send-gone
+
+echo "== run: rm_send takes only whole numbers in range"
+printf 'release=x\n' > casetest-arg.req
+for a in "-x abc" "-x 600001" "-x -1" "-x 5ms" "-d 0x1zz" "-d 0x100000000" "-d -1" "-d ''"; do
+  eval ./rm_send $a /dev/null casetest-arg.req > /dev/null 2>&1
+  check "  rm_send $a: usage error" 2 $?
+done
+rm -f casetest-arg.req
+
 echo "== run: with the supervisor up, holding both cases armed"
 start_sup
 check "the supervisor's name is at /dev/name/local/reprieve_sup" yes "$([ -e /dev/name/local/reprieve_sup ] && echo yes)"
-check "radio test, vulnerable build: no verdict" 2 "$(verdict casetest-radio.sh ./radio_rm)"
-check "pool test, vulnerable build: no verdict" 2 "$(verdict casetest-pool.sh ./pool_rm_door)"
+SUPLINE="NO VERDICT: a Reprieve supervisor is running; its door could refuse the request. Stop it first."
+check "radio test, vulnerable build: no verdict, supervisor running" "2 yes" "$(said "$SUPLINE" casetest-radio.sh ./radio_rm)"
+check "pool test, vulnerable build: no verdict, supervisor running" "2 yes" "$(said "$SUPLINE" casetest-pool.sh ./pool_rm_door)"
 stop_sup
 echo "== run: $fails failed"
 [ "$fails" -eq 0 ]
