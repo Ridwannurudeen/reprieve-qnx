@@ -383,7 +383,7 @@ static void log_fault_site(pid64_t dead, unsigned ftid, int fd, struct case_reco
 static int save_case(int c, long n) {
     char path[320];
     snprintf(path, sizeof(path), "%s/case-%d.bin", spool_dir, c);
-    int cf = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    int cf = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0640);
     if (cf == -1) {
         return -1;
     }
@@ -409,7 +409,7 @@ static int write_atomic(const char *name, const char *data, size_t len) {
     char tmp[320], path[320];
     snprintf(tmp, sizeof(tmp), "%s/.%s.tmp", spool_dir, name);
     snprintf(path, sizeof(path), "%s/%s", spool_dir, name);
-    int f = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    int f = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0640);
     if (f == -1) {
         return -1;
     }
@@ -872,7 +872,22 @@ static int import_case(rcvid_t rcvid, const struct _msg_info *info, const reprie
 
 static void spawn_cases(void) {
     char *argv[] = {cases_path, spool_dir, NULL};
-    int err = posix_spawn(&cases_pid, cases_path, NULL, NULL, argv, environ);
+    posix_spawnattr_t attr;
+    int err = posix_spawnattr_init(&attr);
+    if (err == 0) {
+        /* The enforcing deployment gives the parser read-only group access to
+         * evidence, under a uid that cannot rewrite the supervisor's files. */
+        if (geteuid() == 1010) {
+            err = posix_spawnattr_setcred(&attr, 1011, 1010);
+            if (err == 0) {
+                err = posix_spawnattr_setxflags(&attr, POSIX_SPAWN_SETCRED);
+            }
+        }
+        if (err == 0) {
+            err = posix_spawn(&cases_pid, cases_path, NULL, &attr, argv, environ);
+        }
+        posix_spawnattr_destroy(&attr);
+    }
     if (err != 0) {
         cases_pid = 0;
         dprintf(log_fd, "  reprieve-cases not started: %s\n", strerror(err));
@@ -1111,14 +1126,15 @@ static int next_case_number(const char *spool) {
 
 int main(int argc, char **argv) {
     const char *spool = argc > 1 ? argv[1] : "/var/reprieve";
-    if (mkdir(spool, 0755) == -1 && errno != EEXIST) {
+    umask(0007);
+    if (mkdir(spool, 0750) == -1 && errno != EEXIST) {
         perror(spool);
         return 1;
     }
     snprintf(spool_dir, sizeof(spool_dir), "%s", spool);
     char logpath[320];
     snprintf(logpath, sizeof(logpath), "%s/reprieved.log", spool_dir);
-    log_fd = open(logpath, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+    log_fd = open(logpath, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0660);
     if (log_fd == -1) {
         perror(logpath);
         return 1;

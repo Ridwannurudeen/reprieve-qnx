@@ -10,17 +10,25 @@
 # the poison (poison-NN.id3), because the door refuses a request it has already
 # seen kill the service; refused counts clients that got EBADMSG, and must be 0.
 DIR=${1:-/tmp}
-cd "$DIR"
-SPOOL=$DIR/reprieve-trials
+cd "$DIR" || exit 1
+. ./runtime_types.sh
+SPOOL=${REPRIEVE_SPOOL_ROOT:-$DIR}/reprieve-trials
+fails=0
+
+check() { # $1 label, $2 expected, $3 got
+  if [ "$2" = "$3" ]; then r=PASS; else r=FAIL; fails=$((fails+1)); fi
+  printf '%-58s | expected %4s | got %4s | %s\n' "$1" "$2" "$3" "$r"
+}
 
 start_sup() {
   slay -f reprieved 2>/dev/null
   slay -f dumper 2>/dev/null
   rm -rf "$SPOOL"
-  ./reprieved "$SPOOL" > reprieved.out 2>&1 &
+  $R_SUP ./reprieved "$SPOOL" > reprieved.out 2>&1 &
   SUP=$!
   k=0
   while ! grep -q READY reprieved.out 2>/dev/null && [ $k -lt 100 ]; do sleep 0.05; k=$((k+1)); done
+  check "supervisor ready" yes "$(grep -q READY reprieved.out && echo yes)"
 }
 
 stop_sup() {
@@ -36,7 +44,7 @@ trial() { # $1 label, $2 mode(""/ledger), $3 tag stem, $4 delay_us, $5 ""/devctl
   i=0
   while [ $i -lt $6 ]; do
     tagfile=$3-$(printf '%02d' $i).id3
-    ./radio_rm $2 2>/dev/null & v=$!
+    $R_RADIO ./radio_rm $2 2>/dev/null & v=$!
     k=0; while [ ! -e /dev/radio ] && [ $k -lt 50 ]; do sleep 0.02; k=$((k+1)); done
     ./radio_rm_write $tagfile $4 $5 2>&1 | grep -q "Bad message" && refused=$((refused+1))
     k=0; while kill -0 $v 2>/dev/null && [ $k -lt 50 ]; do sleep 0.04; k=$((k+1)); done
@@ -63,12 +71,27 @@ trial() { # $1 label, $2 mode(""/ledger), $3 tag stem, $4 delay_us, $5 ""/devctl
   done
   printf '%s | trials %2s | SIGSEGV %2s | cases %2s | client %2s | ledger %2s | lost %2s | byte-identical %2s | refused %2s\n' \
     "$1" "$6" "$crashed" "${cases:-0}" "${cl:-0}" "${lg:-0}" "${lost:-0}" "$same" "$refused"
+  check "  independent SIGSEGV count" "$6" "$crashed"
+  check "  one case per crash" "$6" "$cases"
+  if [ "$2" = ledger ]; then
+    check "  recovered via ledger" "$6" "$lg"
+    check "  no client-route recovery" 0 "$cl"
+  else
+    check "  recovered via client" "$6" "$cl"
+    check "  no ledger-route recovery" 0 "$lg"
+  fi
+  check "  no lost requests" 0 "$lost"
+  check "  recovered bytes match sent tags" "$6" "$same"
+  check "  no previously unseen poison refused" 0 "$refused"
 }
 
 echo "== sanity: a good tag through /dev/radio, write then devctl, service stays up"
-./radio_rm & v=$!; sleep 0.3
-./radio_rm_write good.id3 -1
-./radio_rm_write good.id3 -1 devctl
+$R_RADIO ./radio_rm & v=$!; sleep 0.3
+out=$(./radio_rm_write good.id3 -1 2>&1); echo "$out"
+check "good tag write admitted" yes "$(echo "$out" | grep -q 'wrote' && echo yes)"
+out=$(./radio_rm_write good.id3 -1 devctl 2>&1); echo "$out"
+check "good tag devctl admitted" yes "$(echo "$out" | grep -q 'devctl ok' && echo yes)"
+check "service stays up after good tags" yes "$(kill -0 $v 2>/dev/null && echo yes)"
 kill $v 2>/dev/null; wait $v 2>/dev/null
 echo "== recovery trials"
 trial "normal write,   small poison, client route" ""     poison     -1   ""     10
@@ -77,3 +100,6 @@ trial "hit-and-run 100us, small poison, ledger   " ledger poison     100  ""    
 trial "6KB normal write, plain, client route     " ""     big_poison -1   ""     10
 trial "6KB hit-and-run 100us, ledger             " ledger big_poison 100  ""     20
 trial "6KB hit-and-run 1000us, ledger            " ledger big_poison 1000 ""     20
+
+echo "== regression: $fails failed"
+[ "$fails" -eq 0 ]

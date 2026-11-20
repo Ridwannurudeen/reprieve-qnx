@@ -73,4 +73,5 @@ ssh $SSHOPT -p "$PORT" "$GUEST" "mkdir -p $GDIR"
 ssh $SSHOPT -p "$PORT" "$GUEST" "slay -f reprieved reprieve-cases radio_rm radio_rm_write 2>/dev/null" || true
 scp $SSHOPT -P "$PORT" reprieved reprieve-cases radio_rm radio_rm_fixed radio_rm_rebuilt radio_rm_write *.id3 \
     "$GUEST":"$GDIR"/ >/dev/null
+scp $SSHOPT -P "$PORT" "$SRC/build/runtime_types.sh" "$GUEST":"$GDIR"/ >/dev/null
 echo "BUILT and copied to guest $GDIR: reprieved reprieve-cases radio_rm radio_rm_fixed radio_rm_rebuilt radio_rm_write and the .id3 fixtures"
