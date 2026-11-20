@@ -1,8 +1,8 @@
 /*
- * A resource manager on the SDP's thread pool, the shape most QNX servers have:
+ * A resource manager on the SDP's thread pool:
  * the worked example in docs/PROTECT-YOURS.md and the fixture build/pool_trials.sh
  * drives to show which requests in flight become cases. It is not part of
- * Reprieve: a stranger's server, with its own parser and its own planted bug.
+ * Reprieve: a stranger's server, with its own parser and its own planted bugs.
  *
  * /dev/pool takes one write() per request, text lines of "key=value":
  *   park=<name>   hold this request until a release: a request in flight
@@ -14,6 +14,11 @@
  * The planted bug: the parser writes through strchr()'s result, so a line with
  * no '=' is a write through NULL (SIGSEGV).
  *
+ * devctl POOL_DCMD_DEFER (0x550) schedules tidy-up work that the worker runs
+ * after it has replied, outside any request; the tidy-up has a planted bug of
+ * its own (a write through NULL). It is how a trial makes a worker fault while
+ * no request is in its slot.
+ *
  * Built four ways (build/build_pool.sh), from this one file:
  *   pool_rm         no Reprieve at all
  *   pool_rm_door    -DPOOL_DOOR: libreprieve linked and one door check before the parse
@@ -21,6 +26,7 @@
  *   pool_rm_fixed   -DPOOL_FIXED: the parser checks for the '='
  */
 #define THREAD_POOL_PARAM_T dispatch_context_t
+#include <devctl.h>
 #include <errno.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -35,6 +41,7 @@
 
 #define POOL_THREADS 4
 #define POOL_REQUEST_MAX 4096
+#define POOL_DCMD_DEFER __DION(_DCMD_MISC, 0x50)
 
 static resmgr_connect_funcs_t connect_funcs;
 static resmgr_io_funcs_t io_funcs;
@@ -56,13 +63,18 @@ static __thread unsigned char own[POOL_REQUEST_MAX];
 /* The parse works on a copy: a ledger slot must still hold the request exactly
  * as it arrived when the parser dies on it. */
 static __thread char work[POOL_REQUEST_MAX + 1];
+static __thread int tidy_due;
 
 /* Where this worker receives its request: its own ledger slot, claimed on its
- * first request, or a buffer of its own. */
+ * first request, or a buffer of its own. NULL when every slot is taken. */
 static unsigned char *request_buffer(void) {
 #if defined(POOL_LEDGER)
     if (my_slot == NULL) {
-        my_slot = reprieve_claim(slots, __atomic_fetch_add(&claimed, 1, __ATOMIC_RELAXED));
+        unsigned index = __atomic_fetch_add(&claimed, 1, __ATOMIC_RELAXED);
+        if (index >= POOL_THREADS) {
+            return NULL;
+        }
+        my_slot = reprieve_claim(slots, index);
     }
     return my_slot->data;
 #else
@@ -125,6 +137,27 @@ static int apply(resmgr_context_t *ctp, char *text, size_t got, int *acked) {
     return EOK;
 }
 
+/* One received request, from the door check to the reply status. */
+static int serve(resmgr_context_t *ctp, unsigned char *buf, ssize_t got) {
+#if defined(POOL_DOOR)
+    if (reprieve_door_check(buf, (size_t)got) != -1) {
+        return EBADMSG;
+    }
+#endif
+    memcpy(work, buf, (size_t)got);
+    work[got] = '\0';
+    int acked = 0;
+    int status = apply(ctp, work, (size_t)got, &acked);
+    if (acked) {
+        return _RESMGR_NOREPLY;
+    }
+    if (status != EOK) {
+        return status;
+    }
+    _IO_SET_WRITE_NBYTES(ctp, got);
+    return EOK;
+}
+
 static int pool_write(resmgr_context_t *ctp, io_write_t *msg, RESMGR_OCB_T *ocb) {
     int status = iofunc_write_verify(ctp, msg, ocb, NULL);
     if (status != EOK) {
@@ -138,6 +171,9 @@ static int pool_write(resmgr_context_t *ctp, io_write_t *msg, RESMGR_OCB_T *ocb)
         return EMSGSIZE;
     }
     unsigned char *buf = request_buffer();
+    if (buf == NULL) {
+        return EAGAIN;
+    }
     ssize_t got = resmgr_msgget(ctp, buf, nbytes, sizeof(msg->i));
     if (got < 0) {
         return errno;
@@ -145,23 +181,42 @@ static int pool_write(resmgr_context_t *ctp, io_write_t *msg, RESMGR_OCB_T *ocb)
 #if defined(POOL_LEDGER)
     my_slot->len = (uint32_t)got;
 #endif
-#if defined(POOL_DOOR)
-    if (reprieve_door_check(buf, (size_t)got) != -1) {
-        return EBADMSG;
-    }
+    status = serve(ctp, buf, got);
+#if defined(POOL_LEDGER)
+    /* The request is answered: a fault on this worker from now on is not this
+     * request's, so the slot must not offer it. */
+    my_slot->len = 0;
 #endif
-    memcpy(work, buf, (size_t)got);
-    work[got] = '\0';
-    int acked = 0;
-    status = apply(ctp, work, (size_t)got, &acked);
-    if (acked) {
-        return _RESMGR_NOREPLY;
-    }
-    if (status != EOK) {
+    return status;
+}
+
+static int pool_devctl(resmgr_context_t *ctp, io_devctl_t *msg, RESMGR_OCB_T *ocb) {
+    int status = iofunc_devctl_default(ctp, msg, ocb);
+    if (status != _RESMGR_DEFAULT) {
         return status;
     }
-    _IO_SET_WRITE_NBYTES(ctp, got);
-    return EOK;
+    if (msg->i.dcmd != POOL_DCMD_DEFER) {
+        return ENOSYS;
+    }
+    tidy_due = 1;
+    memset(&msg->o, 0, sizeof(msg->o));
+    return _RESMGR_PTR(ctp, &msg->o, sizeof(msg->o));
+}
+
+/* The deferred tidy-up, run after the reply. Its planted bug: it empties a
+ * list it never allocated. */
+static void tidy(void) {
+    char *list = NULL;
+    list[0] = '\0';
+}
+
+static int pool_handler(dispatch_context_t *ctp) {
+    int r = dispatch_handler(ctp);
+    if (tidy_due) {
+        tidy_due = 0;
+        tidy();
+    }
+    return r;
 }
 
 int main(void) {
@@ -172,6 +227,7 @@ int main(void) {
     }
     iofunc_func_init(_RESMGR_CONNECT_NFUNCS, &connect_funcs, _RESMGR_IO_NFUNCS, &io_funcs);
     io_funcs.write = pool_write;
+    io_funcs.devctl = pool_devctl;
     /* The default OCB lock holds the device's attribute for a whole handler, so
      * one parked request would stop every other. The handlers touch no shared
      * iofunc state, so requests run in parallel, as a pool server's do. */
@@ -197,7 +253,7 @@ int main(void) {
     pool.context_alloc = dispatch_context_alloc;
     pool.block_func = dispatch_block;
     pool.unblock_func = dispatch_unblock;
-    pool.handler_func = dispatch_handler;
+    pool.handler_func = pool_handler;
     pool.context_free = dispatch_context_free;
     pool.lo_water = 2;
     pool.increment = 1;

@@ -299,6 +299,86 @@ check "the poison is refused from then on" refused "$(send pool-ackpoison.req)"
 check "the parked requests again: release, admitted" "ok 2" "$(park_and_release a b)"
 stop_svc; stop_sup
 
+echo "== 8. the ledger, a worker that faults after its request is answered"
+start_sup; start_svc pool_rm_ledger
+# three requests park on three workers and the release runs on the fourth, so
+# every worker has received a request into its own slot and answered it
+base=$(count "pool_rm: parked")
+./rm_send /dev/pool pool-a.req > a.out & A=$!
+./rm_send /dev/pool pool-b.req > b.out & B=$!
+./rm_send /dev/pool pool-c.req > c.out & C=$!
+wait_count "pool_rm: parked" $((base + 3))
+check "  three parked, then released by a fourth request" ok "$(send pool-release.req)"
+reap $A $B $C
+admitted=0; for f in a b c; do [ "$(result $f.out)" = ok ] && admitted=$((admitted+1)); done
+check "  all three answered: every worker has handled a request" 3 $admitted
+check "the deferred tidy-up: answered, then its worker faults" ok \
+  "$(outcome "$(./rm_send -d 0x550 /dev/pool pool-release.req)")"
+wait_count "pool_rm: ready" 2
+check "  deaths" 1 "$(deaths)"
+check "  no client in flight: the ledger is read" 1 "$(logged 'ledger: slot [0-9]*, read 0 bytes')"
+check "  the answered request is not offered: lost" 1 "$(logged 'LOST: request not recovered')"
+check "  one case, route, armed" "1 none no" "$(cases) $(key 0 route) $(key 0 armed)"
+check "  no request file" 0 "$(bins)"
+check "the parked request again: release, admitted" "ok 1" "$(park_and_release a)"
+check "the release again: admitted" ok "$(send pool-release.req)"
+stop_svc; stop_sup
+
+echo "== 9. one door check, no ledger: a hit-and-run poison and one parked request"
+start_sup; start_svc pool_rm_door
+rm -f pool-go
+./rm_send -x 300 /dev/pool pool-poison.req > p.out & P=$!
+wait_count "pool_rm: holding" 1
+k=0; while [ "$(state_count NANOSLEEP $P)" != 0 ] && [ $k -lt 100 ]; do sleep 0.05; k=$((k+1)); done
+./rm_send /dev/pool pool-a.req > a.out & A=$!
+wait_count "pool_rm: parked" 1
+touch pool-go
+reap $A $P
+wait_count "pool_rm: ready" 2
+check "  deaths" 1 "$(deaths)"
+check "  the client route refuses: two clients REPLY-blocked" 1 "$(logged 'client route ambiguous: 2 clients REPLY-blocked')"
+check "  no ledger: the request is lost" 1 "$(logged 'LOST: request not recovered')"
+check "  one case, route; no request file" "1 none 0" "$(cases) $(key 0 route) $(bins)"
+check "the parked request again: release, admitted" "ok 1" "$(park_and_release a)"
+stop_svc; stop_sup
+
+echo "== 10. one door check, no ledger: a poison acknowledged before its parse, one parked"
+start_sup; start_svc pool_rm_door
+rm -f pool-go
+check "the poison is answered before the parse: its sender leaves" ok "$(send pool-ackpoison.req)"
+wait_count "pool_rm: holding" 1
+./rm_send /dev/pool pool-a.req > a.out & A=$!
+wait_count "pool_rm: parked" 1
+touch pool-go
+reap $A
+wait_count "pool_rm: ready" 2
+check "  deaths" 1 "$(deaths)"
+check "  exactly one client REPLY-blocked: the client route is taken" 1 "$(logged 'RECOVERED via client')"
+check "  LIMIT: case-0.bin is the parked request, armed" "yes yes" "$(holds 0 pool-a.req) $(key 0 armed)"
+check "LIMIT: the parked request is refused from then on" refused "$(park_outcome a)"
+check "the poison: answered, then the service dies again" ok "$(send pool-ackpoison.req)"
+wait_count "pool_rm: ready" 3
+check "  deaths" 2 "$(deaths)"
+check "  no client in flight and no ledger: case 1 has no request" "none 1" "$(key 1 route) $(bins)"
+stop_svc; stop_sup
+
+echo "== 11. one door check, no ledger: a poison acknowledged before its parse, two parked"
+start_sup; start_svc pool_rm_door
+rm -f pool-go
+check "the poison is answered before the parse: its sender leaves" ok "$(send pool-ackpoison.req)"
+wait_count "pool_rm: holding" 1
+./rm_send /dev/pool pool-a.req > a.out & A=$!
+./rm_send /dev/pool pool-b.req > b.out & B=$!
+wait_count "pool_rm: parked" 2
+touch pool-go
+reap $A $B
+wait_count "pool_rm: ready" 2
+check "  deaths" 1 "$(deaths)"
+check "  the client route refuses: two clients REPLY-blocked" 1 "$(logged 'client route ambiguous: 2 clients REPLY-blocked')"
+check "  no ledger: one case, route; no request file" "1 none 0" "$(cases) $(key 0 route) $(bins)"
+check "the parked requests again: release, admitted" "ok 2" "$(park_and_release a b)"
+stop_svc; stop_sup
+
 rm -f pool-go pool-stop
 echo "== pool: $fails failed"
 [ "$fails" -eq 0 ]
