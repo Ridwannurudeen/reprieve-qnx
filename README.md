@@ -58,6 +58,12 @@ request into a ledger slot the supervisor reads instead.
   in flight as the service died. A request that happened to be in flight when the
   service died for some other reason is refused too, until the executable changes.
   Proving a case on a sandbox copy before arming it is designed but not yet built.
+- **Which request is captured depends on the server.** Without a ledger slot per
+  worker, the request is recovered only when exactly one client is waiting on the
+  dead service; with two or more in flight, as on a busy thread pool, only a ledger
+  slot per worker gives the faulting request. A server that answers a client before it finishes parsing
+  can have the wrong request armed. [docs/PROTECT-YOURS.md](docs/PROTECT-YOURS.md)
+  sets out what each level of adoption gives and what it does not.
 - **Imported cases are not trusted.** A case from another machine is checked (format,
   lengths, digest, a known executable hash) and stored `IMPORTED, UNPROVEN`. It is
   never armed on the strength of what the file claims.
@@ -88,6 +94,8 @@ Stretch goals now built:
 
 See [docs/BUILD.md](docs/BUILD.md): the QNX SDP and QEMU setup, the one-time
 libid3tag cross-build, the recovery and door trials, and the demonstration stack.
+To put a server of your own behind Reprieve, see
+[docs/PROTECT-YOURS.md](docs/PROTECT-YOURS.md).
 
 ## Layout
 
@@ -98,7 +106,9 @@ libid3tag cross-build, the recovery and door trials, and the demonstration stack
 | `src/reprieve_cases.c` | the case-file resource manager | MIT |
 | `src/sha256.c` | SHA-256, so the door needs no crypto library on the target | MIT |
 | `victim/` | the demonstration stack built on libid3tag 0.15.1b (CVE-2017-11550) | GPL-2.0-or-later |
-| `tools/` | test-fixture generators | MIT |
+| `examples/` | `pool_rm.c`, a thread-pool resource manager: the worked example for protecting your own server | MIT |
+| `tools/` | test-fixture generators, `rm_send` (one request, one answer), `case_to_test.py` (a case into a regression test) and `evidence_sign` | MIT |
+| `evidence/` | the evidence-pack verifier, which needs no QNX SDK, and its tests | MIT |
 | `build/` | WSL cross-build and guest drivers (QNX SDP + QEMU) | MIT |
 | `docs/` | build notes (private engineering notes are gitignored) | |
 
