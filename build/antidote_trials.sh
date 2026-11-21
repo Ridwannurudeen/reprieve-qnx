@@ -203,11 +203,16 @@ all)
     check "canary's service died of SIGSEGV again, for the other request" 139 "$STATUS"
     start_svc
     check "the 6 KB poison is then refused" refused "$(send_tag big_poison.id3)"
+    check "a third poison: dies once" lost "$(send_tag poison-05.id3)"
+    svc_wait
+    check "canary's service died of SIGSEGV a third time" 139 "$STATUS"
+    start_svc
     check "canary still serves a good tag" ok "$(send_tag good.id3)"
-    check "canary: one case per request that killed it" "LOCAL, UNPROVEN yes LOCAL, UNPROVEN yes" \
-        "$(field /dev/reprieve/cases/0 status) $(field /dev/reprieve/cases/0 armed) $(field /dev/reprieve/cases/1 status) $(field /dev/reprieve/cases/1 armed)"
+    check "canary: one case per request that killed it" "LOCAL, UNPROVEN yes LOCAL, UNPROVEN yes LOCAL, UNPROVEN yes" \
+        "$(field /dev/reprieve/cases/0 status) $(field /dev/reprieve/cases/0 armed) $(field /dev/reprieve/cases/1 status) $(field /dev/reprieve/cases/1 armed) $(field /dev/reprieve/cases/2 status) $(field /dev/reprieve/cases/2 armed)"
     cat /dev/reprieve/cases/0 > "$OPS/poison.case" || exit 1
     cat /dev/reprieve/cases/1 > "$OPS/big.case" || exit 1
+    cat /dev/reprieve/cases/2 > "$OPS/third.case" || exit 1
     stop_svc
     stop_sup
     target=$(field "$OPS/poison.case" binary-sha256)
@@ -254,7 +259,7 @@ all)
     sign ops ops 5 "$other" "$OPS/unknown-binary.case" "$IMG/unknown-binary.ad"
     sign ops ops 6 "$target" "$OPS/poison.case" "$IMG/same-case.ad"
     sign ops ops 7 "$target" "$OPS/big.case" "$IMG/big.ad"
-    sign ops ops 8 "$target" "$OPS/poison.case" "$IMG/race.ad"
+    sign ops ops 8 "$target" "$OPS/third.case" "$IMG/race.ad"
 
     echo "== unit: the antidote arrives one way, before the poison"
     start_sup unit
@@ -370,20 +375,59 @@ all)
         "stored: operator ops sequence 7 target $(echo "$target" | cut -c1-16), IMPORTED, UNPROVEN, not armed (exit 0)" "$(from_file "$IMG/big.ad")"
     check "from a file, again: dropped" "dropped: operator ops sequence 7 is not after 7 (replayed or older) (exit 1)" "$(from_file "$IMG/big.ad")"
     check "from a file, forged: dropped" "dropped: forged signature for operator ops (exit 1)" "$(from_file "$IMG/forged-signature.ad")"
-    # the group receiver and a --from run take the same antidote at once: one
-    # sequence, so one of them reaches the import and the other sees a replay
+    # The same antidote by file and by group, forced to overlap: with the
+    # supervisor stopped, the --from run blocks in its import write while it
+    # holds the state's lock; the group receiver must wait for that lock.
     rx_start
-    ./reprieve-antidote send "$IMG/race.ad" > /dev/null &
-    from_file "$IMG/race.ad" > antidote-race.out
-    wait $!
+    cases_before=$(ls /dev/reprieve/cases | wc -l | tr -d ' ')
+    slay -s SIGSTOP -f reprieved > /dev/null
+    from_file "$IMG/race.ad" > antidote-race.out &
+    bg=$!
+    sleep 0.5
+    before=$(grep -c '^  antidote ' "$RXLOG")
+    ./reprieve-antidote send "$IMG/race.ad" > /dev/null
+    sleep 1
+    check "while a --from run holds the state's lock, the group receiver waits" "$before" \
+        "$(grep -c '^  antidote ' "$RXLOG")"
+    slay -s SIGCONT -f reprieved > /dev/null
+    wait "$bg"
+    check "  then the --from run: stored" \
+        "stored: operator ops sequence 8 target $(echo "$target" | cut -c1-16), IMPORTED, UNPROVEN, not armed (exit 0)" \
+        "$(cat antidote-race.out)"
     k=0
-    while ! grep -q '^  antidote ' "$RXLOG" && [ "$k" -lt 100 ]; do sleep 0.05; k=$((k+1)); done
-    race="$(grep '^  antidote ' "$RXLOG" | sed 's/^  antidote [^:]*: //') $(cat antidote-race.out)"
-    check "the same antidote by group and by file at once: one import" 1 \
-        "$(echo "$race" | grep -o 'sequence 8: refused by the import: EEXIST' | wc -l | tr -d ' ')"
-    check "  and one replay" 1 "$(echo "$race" | grep -o 'sequence 8 is not after 8' | wc -l | tr -d ' ')"
+    while [ "$(grep -c '^  antidote ' "$RXLOG")" -le "$before" ] && [ "$k" -lt 100 ]; do sleep 0.05; k=$((k+1)); done
+    check "  and the group receiver, after it: a replay" \
+        "dropped: operator ops sequence 8 is not after 8 (replayed or older)" \
+        "$(grep '^  antidote ' "$RXLOG" | sed -n "$((before + 1))p" | sed 's/^  antidote from 127\.0\.0\.1: //')"
+    check "  one case more" "$((cases_before + 1))" "$(ls /dev/reprieve/cases | wc -l | tr -d ' ')"
     check "  the sequence" "ops 8" "$(cat "$STATE")"
     rx_stop
+
+    # --from as root on a state directory another uid owns would leave root's
+    # 0600 files there and lock that owner out: refused before anything is made.
+    # On an enforcing image that owner is the receiver's own uid 1019.
+    if [ "$REPRIEVE_TYPED" = 1 ]; then
+        foreign=$SEQ
+    else
+        foreign=$DIR/antidote-foreign
+        rm -rf "$foreign"
+        mkdir -p "$foreign" && chown 1019:1010 "$foreign" || exit 1
+    fi
+    out=$(./reprieve-antidote receive -o "$RX/operators" -s "$foreign/state" --from "$IMG/race.ad" 2>&1)
+    status=$?
+    check "--from as root on uid 1019's state directory: refused (exit 2)" \
+        "reprieve-antidote: state directory $foreign belongs to uid 1019, not 0: run as its owner (on an enforcing unit: on -T reprieve_antidote_t -u 1019:1010) (exit 2)" \
+        "$out (exit $status)"
+    check "  and it made nothing there as root" 0 "$(ls -ln "$foreign" | awk '$3 == 0' | wc -l | tr -d ' ')"
+
+    # a temporary state file a killed run left behind is removed at start
+    printf 'ops 1\n' > "$STATE.4242.new" || exit 1
+    if [ "$REPRIEVE_TYPED" = 1 ]; then chown 1019:1010 "$STATE.4242.new" || exit 1; fi
+    out=$($R_RX ./reprieve-antidote receive -o "$RX/operators" -s "$STATE" --from "$IMG/forged-signature.ad" 2>&1)
+    check "a stale temporary state file: removed at start" \
+        "  state $STATE: removed the stale state.4242.new gone" \
+        "$(echo "$out" | grep '^  state ') $([ -e "$STATE.4242.new" ] || echo gone)"
+    check "  the sequence untouched" "ops 8" "$(cat "$STATE")"
 
     echo "== unit: exposure, with the antidote stored and unarmed"
     # the receiver stays up, so the supervisor's walk of every process meets it
@@ -397,11 +441,11 @@ all)
     check "the unit refuses that poison from then on" 3 "$refused"
     check "the unit still serves a good tag" ok "$(send_tag good.id3)"
     check "the unit's own case is local and armed" "local yes" \
-        "$(field /dev/reprieve/cases/2 origin) $(field /dev/reprieve/cases/2 armed)"
-    check "the imports are still unarmed" "no no" \
-        "$(field /dev/reprieve/cases/0 armed) $(field /dev/reprieve/cases/1 armed)"
+        "$(field /dev/reprieve/cases/3 origin) $(field /dev/reprieve/cases/3 armed)"
+    check "the imports are still unarmed" "no no no" \
+        "$(field /dev/reprieve/cases/0 armed) $(field /dev/reprieve/cases/1 armed) $(field /dev/reprieve/cases/2 armed)"
     LOG=$SPOOL/unit/reprieved.log
-    check "unit supervisor: imports stored, imports refused, cases recovered" "2 4 1" \
+    check "unit supervisor: imports stored, imports refused, cases recovered" "3 3 1" \
         "$(grep -c 'import: stored' "$LOG") $(grep -c 'import rejected' "$LOG") $(grep -c 'RECOVERED via' "$LOG")"
     rx_stop
     stop_svc
@@ -420,8 +464,8 @@ after-reboot)
     start_sup unit
     start_svc
     check "after a reboot the unit still refuses the poison it died of" refused "$(send_tag poison.id3)"
-    check "  and the imports are still unarmed" "no no yes" \
-        "$(field /dev/reprieve/cases/0 armed) $(field /dev/reprieve/cases/1 armed) $(field /dev/reprieve/cases/2 armed)"
+    check "  and the imports are still unarmed" "no no no yes" \
+        "$(field /dev/reprieve/cases/0 armed) $(field /dev/reprieve/cases/1 armed) $(field /dev/reprieve/cases/2 armed) $(field /dev/reprieve/cases/3 armed)"
     stop_svc
     stop_sup
     ;;

@@ -624,12 +624,28 @@ reprieve-antidote receive -o <operators> -s <state> --from <path>
   for what it is (`EINVAL`, `EBADMSG`, `ENOENT`, `EEXIST`, `EFBIG`); any other
   answer puts the old sequence back and the antidote is held back, as it is when
   the import node is not there, the operators file cannot be read, or the state
-  cannot be locked. A held-back antidote counts when it is sent again. A body
-  that does not end in its end line, or names another executable, is dropped
-  without using the sequence up.
+  cannot be locked or saved. A held-back antidote whose sequence was put back
+  (or never moved) counts when it is sent again. A body that does not end in its
+  end line, or names another executable, is dropped without using the sequence
+  up. If the new sequence was renamed into place but its directory could not be
+  synced, the receiver logs that and goes on to the import: the sequence is in
+  force, and a power cut that brought back the old one would only let the same
+  case in again, which the import refuses as `EEXIST`.
+- **What fails closed costs.** A crash, kill or power loss after the new sequence
+  is saved and before the import answers, or a restore that cannot be saved,
+  leaves that sequence used and no case stored: the operator resends the case
+  under a newer sequence. The reverse (the case manager dies after the supervisor
+  stored the case, before the answer arrives) puts the old sequence back with the
+  case stored; sending it again is refused as `EEXIST`.
 - **Strictly in order.** A unit takes only a sequence above the last one it took
   from that operator, so antidotes that arrive out of order (a later one first)
   lose the earlier one: resend it under a newer sequence.
+- **One owner for the state.** The receiver refuses to start on a state directory
+  another uid owns, since the state and lock files it made there (mode 0600)
+  would lock the owner out; at start it also removes temporary state files a
+  killed run left behind. Run `--from` as the receiver's own uid, and on an
+  enforcing unit in its type:
+  `on -T reprieve_antidote_t -u 1019:1010 reprieve-antidote receive -o <operators> -s <state> --from <path>`.
 - **The log.** One line per antidote, two spaces first, naming its source
   (`from <ip>` or the file): `dropped: <why>`, `stored: operator <name> sequence
   <n> target <16 hex>, IMPORTED, UNPROVEN, not armed`, or `held back: <why>`. On

@@ -36,16 +36,28 @@
  * stored under a sequence this unit could take again. The sequence stays used
  * when the import stores the case or refuses it for what it is; any other answer
  * puts the old sequence back and holds the antidote back, as does a missing
- * import node, an unreadable operators file or state that cannot be saved, so
- * the operator's next transmission still counts. A malformed body is dropped
- * without using the sequence up. Sequences are strict: an antidote that arrives
- * after a newer one from the same operator is dropped and must be resent.
+ * import node, an unreadable operators file or state that cannot be saved. A
+ * malformed body is dropped without using the sequence up.
+ *
+ * What that does not cover: a crash, kill or power loss after the new sequence
+ * is saved and before the import answers leaves the sequence used and no case
+ * stored; so does a failed restore. The operator then resends under a newer
+ * sequence. The other way round, if the case manager dies after the supervisor
+ * stored the case but before the answer arrives, the old sequence is put back
+ * while the case is stored: harmless, since sending it again gets EEXIST.
+ * Sequences are strict: an antidote that arrives after a newer one from the
+ * same operator is dropped and must be resent.
+ *
+ * A state directory owned by another uid is refused at start: files this process
+ * made there would lock its owner out. Run --from as the receiver's own uid (and,
+ * on an enforcing unit, in its type).
  * A unit takes a case only for an executable it has seen run; one that starts
  * that executable later needs the case again under a new sequence number.
  *
  * Every line about one antidote starts with two spaces and names its source.
  */
 #include <arpa/inet.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <getopt.h>
@@ -56,6 +68,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/time.h>
 #include <unistd.h>
 #include <openssl/rand.h>
@@ -376,19 +389,27 @@ static int path_with(char *out, size_t size, const char *path, const char *suffi
     return 0;
 }
 
-/* The directory a rename happened in, synced, so the new name survives a power cut. */
-static int sync_dir(const char *path) {
-    char dir[PATH_MAX];
-    if (path_with(dir, sizeof(dir), path, "") == -1) {
+/* The directory part of path into dir ("." for a bare name). */
+static int dir_of(const char *path, char *dir, size_t size) {
+    if (path_with(dir, size, path, "") == -1) {
         return -1;
     }
     char *slash = strrchr(dir, '/');
     if (slash == NULL) {
-        snprintf(dir, sizeof(dir), ".");
+        snprintf(dir, size, ".");
     } else if (slash == dir) {
         dir[1] = '\0';
     } else {
         *slash = '\0';
+    }
+    return 0;
+}
+
+/* The directory a rename happened in, synced, so the new name survives a power cut. */
+static int sync_dir(const char *path) {
+    char dir[PATH_MAX];
+    if (dir_of(path, dir, sizeof(dir)) == -1) {
+        return -1;
     }
     int d = open(dir, O_RDONLY | O_CLOEXEC);
     if (d == -1) {
@@ -404,7 +425,9 @@ static int sync_dir(const char *path) {
 }
 
 /* Written under this process's own temporary name, fsynced, renamed into place,
- * and the directory fsynced; a failure leaves the old file as it was. */
+ * and the directory fsynced. -1: not saved, the old file is as it was. 1: renamed
+ * into place, so the new state is the one in force, but the directory could not
+ * be synced (errno says why). 0: saved. */
 static int save_state(const char *path, const struct state *st) {
     char tmp[PATH_MAX], suffix[32];
     snprintf(suffix, sizeof(suffix), ".%d.new", (int)getpid());
@@ -437,7 +460,7 @@ static int save_state(const char *path, const struct state *st) {
         errno = saved;
         return -1;
     }
-    return sync_dir(path);
+    return sync_dir(path) == -1 ? 1 : 0;
 }
 
 /* The state's lock, held from reading the sequence until the case's fate is
@@ -456,7 +479,7 @@ static int lock_state(const char *path) {
     l.l_type = F_WRLCK;
     l.l_whence = SEEK_SET;
     while (fcntl(f, F_SETLKW, &l) == -1) {
-        if (errno != EINTR) {
+        if (errno != EINTR || stop) {
             int saved = errno;
             close(f);
             errno = saved;
@@ -464,6 +487,70 @@ static int lock_state(const char *path) {
         }
     }
     return f;
+}
+
+/* Before the first antidote: a state directory another uid owns is refused, and
+ * under the lock (no temporary file is live outside it) the temporary files a
+ * killed run left behind are removed. A missing directory is left to each
+ * antidote, which is held back until it exists. */
+static int state_ready(const char *path) {
+    char dir[PATH_MAX];
+    if (dir_of(path, dir, sizeof(dir)) == -1) {
+        fprintf(stderr, "reprieve-antidote: state %s: %s\n", path, strerror(errno));
+        return -1;
+    }
+    struct stat sb;
+    if (stat(dir, &sb) == -1) {
+        if (errno == ENOENT) {
+            return 0;
+        }
+        fprintf(stderr, "reprieve-antidote: state directory %s: %s\n", dir, strerror(errno));
+        return -1;
+    }
+    if (sb.st_uid != geteuid()) {
+        fprintf(stderr,
+                "reprieve-antidote: state directory %s belongs to uid %d, not %d: run as its owner "
+                "(on an enforcing unit: on -T reprieve_antidote_t -u 1019:1010)\n",
+                dir, (int)sb.st_uid, (int)geteuid());
+        return -1;
+    }
+    int lock = lock_state(path);
+    if (lock == -1) {
+        fprintf(stderr, "reprieve-antidote: state lock for %s: %s\n", path, strerror(errno));
+        return -1;
+    }
+    const char *base = strrchr(path, '/');
+    base = base == NULL ? path : base + 1;
+    size_t bl = strlen(base);
+    DIR *d = opendir(dir);
+    if (d == NULL) {
+        fprintf(stderr, "reprieve-antidote: state directory %s: %s\n", dir, strerror(errno));
+        close(lock);
+        return -1;
+    }
+    struct dirent *e;
+    while ((e = readdir(d)) != NULL) {
+        const char *nm = e->d_name;
+        size_t nl = strlen(nm), digits = 0;
+        if (nl <= bl + 5 || strncmp(nm, base, bl) != 0 || nm[bl] != '.' || strcmp(nm + nl - 4, ".new") != 0) {
+            continue;
+        }
+        for (size_t i = bl + 1; i < nl - 4 && nm[i] >= '0' && nm[i] <= '9'; i++) {
+            digits++;
+        }
+        char full[PATH_MAX];
+        if (digits != nl - 4 - bl - 1 || (size_t)snprintf(full, sizeof(full), "%s/%s", dir, nm) >= sizeof(full)) {
+            continue;
+        }
+        if (unlink(full) == -1) {
+            fprintf(stderr, "reprieve-antidote: stale %s: %s\n", full, strerror(errno));
+        } else {
+            printf("  state %s: removed the stale %s\n", path, nm);
+        }
+    }
+    closedir(d);
+    close(lock);
+    return 0;
 }
 
 /* The import's answers that are final for these bytes: stored (0), or refused
@@ -576,20 +663,34 @@ static int take(const char *src, const unsigned char *b, size_t n, size_t max, c
         st.n++;
     }
     st.seq[slot] = a.seq;
-    if (save_state(state_path, &st) == -1) {
+    int sv = save_state(state_path, &st);
+    if (sv == -1) {
         printf("  antidote %s: held back: state %s not saved: %s; nothing imported\n", src, state_path,
                errname(errno));
         goto out;
+    }
+    /* Renamed into place: the new sequence is in force, so the case goes on to
+     * the import. Not importing would use the sequence up with no case at all; a
+     * power cut before the directory reaches the disk can only bring back the
+     * old sequence, and the case it lets in again is refused as EEXIST. */
+    if (sv == 1) {
+        printf("  state %s: sequence %llu in force, its directory not synced: %s\n", state_path, a.seq,
+               errname(errno));
     }
     ssize_t w = write(imp, a.body, a.body_n);
     int err = w == (ssize_t)a.body_n ? 0 : w == -1 ? errno : EIO;
     if (!definitive(err)) {
         st.n = old_n;
         st.seq[slot] = last;
-        if (save_state(state_path, &st) == -1) {
+        int rs = save_state(state_path, &st);
+        if (rs == -1) {
             printf("  antidote %s: held back: the import answered %s; sequence %llu stays used (state %s: %s), "
                    "resend under a newer one\n", src, errname(err), a.seq, state_path, errname(errno));
         } else {
+            if (rs == 1) {
+                printf("  state %s: sequence %llu back in force, its directory not synced: %s\n", state_path, last,
+                       errname(errno));
+            }
             printf("  antidote %s: held back: the import answered %s; operator %s stays at sequence %llu\n", src,
                    errname(err), a.op, last);
         }
@@ -851,6 +952,9 @@ int main(int argc, char **argv) {
     }
     if (strcmp(cmd, "receive") != 0 || operators == NULL || state == NULL || optind != argc) {
         usage();
+    }
+    if (state_ready(state) == -1) {
+        return 2;
     }
     if (from != NULL) {
         return receive_file(from, operators, state);
