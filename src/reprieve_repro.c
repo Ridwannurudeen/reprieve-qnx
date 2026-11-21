@@ -23,14 +23,17 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/neutrino.h>
+#include <sys/resource.h>
 #include <sys/types.h>
+#include <sys/uio.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 #include "reprieve.h"
 #include "sha256.h"
 
-#define MAX_REQ REPRIEVE_LEDGER_BYTES
+#define MAX_REQ REPRIEVE_REQUEST_MAX
 #define DEFAULT_RUNS 3
 #define DEFAULT_TIMEOUT_MS 2000
 #define DEFAULT_BUDGET 200
@@ -110,6 +113,11 @@ static pid_t spawn_copy(void) {
         char arg_dev[80];
         snprintf(arg_dev, sizeof(arg_dev), "dev=%s", devname);
         char *argv[] = {exe_path, arg_dev, NULL};
+        /* No core dump: a faulting copy must die by its signal, not fire the
+         * system coredump event, which reprieved (the dumper-slot holder) would
+         * otherwise intercept and could mistake for a real service fault. */
+        struct rlimit rl = {0, 0};
+        setrlimit(RLIMIT_CORE, &rl);
         execv(exe_path, argv);
         _exit(127);
     }
@@ -234,13 +242,19 @@ static long minimise(unsigned char *req, long len, int *budget) {
 
 static void print_usage(void) {
     fprintf(stderr,
-            "usage: reprieve-repro <exe> <request.bin> [-runs N] [-timeout MS] [-min] [-budget B]\n");
+            "usage: reprieve-repro <exe> <request.bin> [-runs N] [-timeout MS] [-min] [-budget B] [-report case]\n");
 }
 
 int main(int argc, char **argv) {
+    /* reprieved ignores SIGCHLD (it never waitpids its posix_spawn'd children);
+     * that disposition survives the spawn and exec, and under it the copies
+     * spawned here are reaped automatically, so waitpid never observes their
+     * fault signal. The re-proof must see each copy's death, so reset it. */
+    signal(SIGCHLD, SIG_DFL);
     int runs = DEFAULT_RUNS;
     int budget = DEFAULT_BUDGET;
     bool do_min = false;
+    int report_case = -1; /* -report=<case>: send the verdict back to reprieved */
     if (argc < 3) {
         print_usage();
         return 2;
@@ -256,6 +270,8 @@ int main(int argc, char **argv) {
             timeout_ms = atol(argv[i] + 9);
         } else if (strncmp(argv[i], "-budget=", 8) == 0) {
             budget = atoi(argv[i] + 8);
+        } else if (strncmp(argv[i], "-report=", 8) == 0) {
+            report_case = atoi(argv[i] + 8);
         } else {
             print_usage();
             return 2;
@@ -291,12 +307,16 @@ int main(int argc, char **argv) {
     }
 
     const char *verdict;
+    int verdict_code;
     if (crashes == runs) {
         verdict = "FATAL ALONE";
+        verdict_code = REPRIEVE_VERDICT_FATAL_ALONE;
     } else if (crashes == 0) {
         verdict = "NOT REPRODUCED";
+        verdict_code = REPRIEVE_VERDICT_NOT_REPRODUCED;
     } else {
         verdict = "STATE-DEPENDENT";
+        verdict_code = REPRIEVE_VERDICT_STATE_DEPENDENT;
     }
     printf("verdict %s\n", verdict);
     printf("crashes %d/%d\n", crashes, runs);
@@ -305,29 +325,60 @@ int main(int argc, char **argv) {
     }
     fflush(stdout);
 
-    if (do_min && verdict[0] == 'F') {
+    long minlen = len;
+    if (do_min && verdict_code == REPRIEVE_VERDICT_FATAL_ALONE) {
         /* the verdict above did not touch the budget; the search may use it all */
-        long minlen = minimise(req, len, &budget);
+        minlen = minimise(req, len, &budget);
         uint8_t digest[32];
         char hex[65];
         sha256(req, (size_t)minlen, digest);
         sha256_hex(digest, hex);
-        char minpath[320];
-        snprintf(minpath, sizeof(minpath), "%s.min", reqfile);
-        int mf = open(minpath, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-        if (mf == -1) {
-            perror(minpath);
-            return 1;
-        }
-        if (write(mf, req, (size_t)minlen) != minlen) {
-            perror("write minimised");
-            close(mf);
-            return 1;
-        }
-        close(mf);
         printf("minimised %ld %s\n", minlen, hex);
-        printf("file %s\n", minpath);
         fflush(stdout);
+        if (report_case < 0) {
+            /* standalone: write the .min next to the request */
+            char minpath[320];
+            snprintf(minpath, sizeof(minpath), "%s.min", reqfile);
+            int mf = open(minpath, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+            if (mf == -1) {
+                perror(minpath);
+                return 1;
+            }
+            if (write(mf, req, (size_t)minlen) != minlen) {
+                perror("write minimised");
+                close(mf);
+                return 1;
+            }
+            close(mf);
+            printf("file %s\n", minpath);
+            fflush(stdout);
+        }
+    }
+
+    if (report_case >= 0) {
+        /* Report the verdict back to reprieved, carrying the minimised bytes
+         * when FATAL ALONE so the supervisor can arm on them. The supervisor
+         * owns the spool and writes the record itself. */
+        reprieve_reproved_msg_t m = {
+            .type = REPRIEVE_MSG_REPROVED,
+            .case_no = report_case,
+            .verdict = verdict_code,
+            .crashes = crashes,
+            .runs = runs,
+            .len = (verdict_code == REPRIEVE_VERDICT_FATAL_ALONE && do_min) ? (uint32_t)minlen : 0,
+        };
+        int coid = name_open(REPRIEVE_SUP_NAME, 0);
+        if (coid == -1) {
+            fprintf(stderr, "reprieve-repro: name_open(%s) failed: %s\n", REPRIEVE_SUP_NAME, strerror(errno));
+        } else {
+            iov_t siov[2];
+            siov[0].iov_base = &m;
+            siov[0].iov_len = sizeof(m);
+            siov[1].iov_base = req;
+            siov[1].iov_len = m.len;
+            MsgSendv(coid, siov, m.len > 0 ? 2 : 1, NULL, 0);
+            name_close(coid);
+        }
     }
     return 0;
 }

@@ -98,7 +98,10 @@ static int radio_write(resmgr_context_t *ctp, io_write_t *msg, RESMGR_OCB_T *ocb
     if (use_ledger) {
         ledger.len = (uint32_t)got;
     }
-    long refusing = reprieve_door_check(buf, (size_t)got);
+    /* The door is part of the ledger service. A bare copy (dev= only, no
+     * ledger) is what reprieve-repro spawns to re-prove a request: it must
+     * reach the real parse path, not subscribe to the door. */
+    long refusing = use_ledger ? reprieve_door_check(buf, (size_t)got) : -1;
     if (refusing != -1) {
         report.refused++;
         report.refused_case = (int32_t)refusing;
@@ -150,7 +153,10 @@ static int radio_devctl(resmgr_context_t *ctp, io_devctl_t *msg, RESMGR_OCB_T *o
     if (use_ledger) {
         ledger.len = (uint32_t)got;
     }
-    long refusing = reprieve_door_check(buf, (size_t)got);
+    /* The door is part of the ledger service. A bare copy (dev= only, no
+     * ledger) is what reprieve-repro spawns to re-prove a request: it must
+     * reach the real parse path, not subscribe to the door. */
+    long refusing = use_ledger ? reprieve_door_check(buf, (size_t)got) : -1;
     if (refusing != -1) {
         report.refused++;
         report.refused_case = (int32_t)refusing;

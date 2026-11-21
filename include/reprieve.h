@@ -129,6 +129,24 @@ typedef struct {
     uint8_t binary_sha256[32];
 } reprieve_import_msg_t;
 
+/* reprieve-repro -> reprieved: the re-proof verdict for an imported case. The
+ * minimised request bytes follow the header when verdict is FATAL ALONE and
+ * len > 0. */
+#define REPRIEVE_MSG_REPROVED 0x5256
+#define REPRIEVE_VERDICT_NOT_REPRODUCED 0
+#define REPRIEVE_VERDICT_FATAL_ALONE 1
+#define REPRIEVE_VERDICT_STATE_DEPENDENT 2
+
+typedef struct {
+    uint16_t type; /* REPRIEVE_MSG_REPROVED */
+    uint16_t pad;
+    int32_t  case_no;
+    int32_t  verdict; /* REPRIEVE_VERDICT_* */
+    int32_t  crashes;
+    int32_t  runs;
+    uint32_t len;     /* minimised request bytes that follow (0 if none) */
+} reprieve_reproved_msg_t;
+
 static inline uint64_t reprieve_fnv64(const void *p, size_t n) {
     const unsigned char *b = p;
     uint64_t h = 0xcbf29ce484222325ull;

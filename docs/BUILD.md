@@ -845,10 +845,12 @@ still-crashing input the bounded search finds and written to
 supervisor's dumper slot, and the copy mounts a private device so it never
 touches the live `/dev/radio` (see `victim/radio_rm.c`, `dev=<path>`).
 
-What this is for: an imported case (item 5) may be armed only after a FATAL
-ALONE re-proof on this machine, and a fixed build's refusal can be said to
-retire only once a re-proof shows the request no longer crashes it. The engine
-is independent of that wiring.
+What this is for: an imported case (item 5) is armed only after a FATAL ALONE
+re-proof on this machine, and a fixed build's refusal can be said to retire only
+once a re-proof shows the request no longer crashes it. The import path in
+`reprieved` starts `reprieve-repro` for each new import and arms the case on the
+reported verdict; the engine stays independent of the supervisor and reports its
+verdict back by message, so it never stalls the dumper slot.
 
 ```sh
 bash build/run_repro_trials.sh
@@ -877,7 +879,7 @@ and the parse.
   digest of the executable that died. A rebuilt or fixed executable digests
   differently and is not bound by old cases, so a fixed build retires them without
   anyone acting. Saying a refusal was retired *because a fixed build survives the
-  request* needs item 3's re-proof, which is not built.
+  request* needs item 3's re-proof, which is wired (see the re-proof section).
 - **What the executable digest is.** `reprieved` reads the ELF header at the
   process's load base (`debug_process_t.base_address`) and each read-only,
   executable `PT_LOAD` segment from the process's own address space with the
@@ -981,6 +983,8 @@ that never delivers a final `end` line can only be judged at close: nothing is
 stored and the rejection is logged, but the writer is not told.
 
 An accepted import is stored `IMPORTED, UNPROVEN`, `armed: no`, whatever the file
-claims; its status, verdict and counts are display text. Arming an imported case
-needs a re-proof on this machine (item 3), which is not built, so for now an
-imported case refuses nothing.
+claims; its status, verdict and counts are display text. It is then re-proved on
+this machine (item 3): a FATAL ALONE verdict arms it (`IMPORTED, PROVEN`) on the
+full request and the minimised bytes; NOT REPRODUCED or STATE-DEPENDENT leaves
+it unarmed, with the verdict recorded. Until the re-proof reports, it refuses
+nothing.

@@ -223,7 +223,10 @@ if [ "$PHASE" = reject ]; then
     $(( $(grep -c "import rejected" $LOG) - logged ))
   n=$(ls /dev/reprieve/cases | sort -n | tail -1); n=$((n+1))
   check "forged armed case (good tag): stored" ok "$(import forged/accept-unarmed-forged-good-tag.case)"
-  check "  status assigned locally" "IMPORTED, UNPROVEN" "$(key $n status)"
+  check "  not armed while the re-proof runs" no "$(key $n armed)"
+  k=0; while [ "$(key $n verdict 2>/dev/null)" = "" ] && [ $k -lt 150 ]; do sleep 0.2; k=$((k+1)); done
+  check "  re-proof verdict (a good tag does not crash)" "NOT REPRODUCED" "$(key $n verdict)"
+  check "  status" "IMPORTED, NOT REPRODUCED" "$(key $n status)"
   check "  not armed" no "$(key $n armed)"
   check "  case file shows it" "armed: no" "$(grep '^armed:' /dev/reprieve/cases/$n)"
   send_n 5 good.id3 -1; check "  the good tag is still admitted" 5 $ok
@@ -232,23 +235,48 @@ if [ "$PHASE" = reject ]; then
 fi
 
 if [ "$PHASE" = import ]; then
-  echo "== item 5: import into a fresh boot"
+  echo "== item 5 + item 3: import, re-proof, and arm on the minimised bytes"
   start_sup fresh
   check "spool empty at start" 0 $(metas)
   check "import before the service ever ran: binary unknown" "No such file or directory" "$(import export-0.case)"
   start_svc radio_rm
   check "import after the service subscribed" ok "$(import export-0.case)"
   check "  stored as case 0, origin" import "$(key 0 origin)"
-  check "  status" "IMPORTED, UNPROVEN" "$(key 0 status)"
-  check "  not armed" no "$(key 0 armed)"
   check "  request digest as exported" "$(grep '^request-sha256:' export-0.case)" \
     "$(grep '^request-sha256:' /dev/reprieve/cases/0)"
-  check "  log says so" 1 $(grep -c "import: stored as case-0, IMPORTED, UNPROVEN, not armed" $LOG)
-  check "imported, unarmed: the poison is not refused" lost $(send poison.id3 -1)
-  died; check "  exit status" 139 $STATUS
-  check "  this machine's own case 1 is armed" yes "$(key 1 armed)"
+  check "  log says it was stored unproven" 1 $(grep -c "import: stored as case-0, IMPORTED, UNPROVEN, not armed" $LOG)
+
+  echo "-- the re-proof finishes and arms the case"
+  # Byte ddmin on a non-shrinking request (the 47-byte poison is already
+  # minimal) still runs every chunk deletion as a clean-start predicate, which
+  # takes tens of seconds; wait for the report with a generous budget.
+  k=0; while [ "$(key 0 verdict 2>/dev/null)" = "" ] && [ $k -lt 450 ]; do sleep 0.2; k=$((k+1)); done
+  check "re-proof verdict" "FATAL ALONE" "$(key 0 verdict)"
+  check "re-proof crashes" "3/3" "$(key 0 crashes)"
+  check "armed after the re-proof" yes "$(key 0 armed)"
+  check "status" "IMPORTED, PROVEN" "$(key 0 status)"
+  check "minimised bytes recorded" yes "$([ -n "$(key 0 minimised-bytes)" ] && echo yes)"
+  check "minimised file written" yes "$([ -f "$SPOOL/case-0.bin.min" ] && echo yes)"
+
+  echo "-- the re-proved import refuses the poison with no local crash"
+  send_n 5 poison.id3 -1; check "poison refused" 5 $refused
+  check "  service survived (no local case)" yes "$(kill -0 $SVC 2>/dev/null && echo yes)"
+  check "  exactly one case in the spool" 1 $(metas)
+
+  echo "-- the minimised bytes are refused too"
+  send_n 5 "$SPOOL/case-0.bin.min" -1; check "minimised bytes refused" 5 $refused
+  check "  service survived" yes "$(kill -0 $SVC 2>/dev/null && echo yes)"
+
+  echo "-- a good tag is still admitted"
+  send_n 5 good.id3 -1; check "good tag admitted" 5 $ok
+
+  echo "-- refusals survive a supervisor restart (re-armed from the spool)"
+  stop_svc
+  start_sup
+  check "  door entries re-armed" 2 "$(grep 'spool:' $LOG | tail -1 | sed 's/.*spool: \([0-9]*\) case.*/\1/')"
   start_svc radio_rm
-  send_n 5 poison.id3 -1; check "after the local crash: refused" 5 $refused
+  send_n 5 poison.id3 -1; check "  poison refused after restart" 5 $refused
+  send_n 5 "$SPOOL/case-0.bin.min" -1; check "  minimised bytes refused after restart" 5 $refused
   stop_svc
   stop_sup
 fi
