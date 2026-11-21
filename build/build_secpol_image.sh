@@ -2,6 +2,8 @@
 # Build and boot only this lane's images from WSL as arsandbox.
 # Usage: bash build/build_secpol_image.sh build|boot|stop secure|test-secure|develop|baseline
 # Policy images share ~/vm-secpol (:2223); baseline uses its own image (:2227).
+# REPRIEVE_SECPOL_VM, REPRIEVE_SECPOL_PORT and REPRIEVE_SECPOL_MEM move the image,
+# its ssh port and the guest memory for a lane that runs these on its own guest.
 set -euo pipefail
 
 ACTION=${1:-}
@@ -13,6 +15,9 @@ case "$MODE" in
     baseline) VM=$HOME/vm-secpol-baseline; PORT=2227 ;;
     *) echo "unknown image mode: $MODE" >&2; exit 2 ;;
 esac
+VM=${REPRIEVE_SECPOL_VM:-$VM}
+PORT=${REPRIEVE_SECPOL_PORT:-$PORT}
+MEM=${REPRIEVE_SECPOL_MEM:-2G}
 SRC=$(cd "$(dirname "$0")/.." && pwd)
 DISK=$VM/output/disk-qemu.vmdk
 PIDFILE=$VM/output/qemu.pid
@@ -177,7 +182,7 @@ QEMUOPT=()
 QEMU_TEXT=$(cat "$VM/output/build/qemu_options")
 if [ -n "$QEMU_TEXT" ]; then read -r -a QEMUOPT <<< "$QEMU_TEXT"; fi
 qemu-system-x86_64 -daemonize -pidfile "$PIDFILE" -display none \
-    -serial "file:$VM/output/serial.log" -smp 4 -enable-kvm -cpu host -m 2G \
+    -serial "file:$VM/output/serial.log" -smp 4 -enable-kvm -cpu host -m "$MEM" \
     -drive "file=$DISK,if=ide,id=drv0" \
     -netdev "user,id=net0,hostfwd=tcp:127.0.0.1:$PORT-:22" -device virtio-net-pci,netdev=net0 \
     -object rng-random,filename=/dev/urandom,id=rng0 -device virtio-rng-pci,rng=rng0 \

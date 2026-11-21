@@ -31,14 +31,18 @@ SRC="$(cd "$(dirname "$0")/.." && pwd)"
 export REPRIEVE_WORK=${REPRIEVE_WORK:-/home/arsandbox/work/reprieve-fleet-build}
 export REPRIEVE_GUEST_DIR=${REPRIEVE_GUEST_DIR:-/tmp/fleet}
 GDIR=$REPRIEVE_GUEST_DIR
+export REPRIEVE_FLEET_PORT_A=${REPRIEVE_FLEET_PORT_A:-2224}
+export REPRIEVE_FLEET_PORT_B=${REPRIEVE_FLEET_PORT_B:-2225}
+PORT_A=$REPRIEVE_FLEET_PORT_A
+PORT_B=$REPRIEVE_FLEET_PORT_B
 SSHOPT="-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR"
 A_IP=10.77.0.1
 B_IP=10.77.0.2
 POISONS=4
 BURST=3   # must match BURST in build/fleet_guest.sh
 
-a() { ssh $SSHOPT -p 2224 root@127.0.0.1 "sh $GDIR/fleet_guest.sh $*"; }
-b() { ssh $SSHOPT -p 2225 root@127.0.0.1 "sh $GDIR/fleet_guest.sh $*"; }
+a() { ssh $SSHOPT -p $PORT_A root@127.0.0.1 "sh $GDIR/fleet_guest.sh $*"; }
+b() { ssh $SSHOPT -p $PORT_B root@127.0.0.1 "sh $GDIR/fleet_guest.sh $*"; }
 
 if [ "$1" != --no-build ]; then
     # A binary that is still running cannot be overwritten on QNX, so stop
@@ -90,8 +94,8 @@ pub_m=$(b keys vehicle-m)
 a keys intruder > /dev/null
 roster() {
     printf "$1" > "$REPRIEVE_WORK/roster"
-    scp $SSHOPT -P 2224 "$REPRIEVE_WORK/roster" root@127.0.0.1:"$GDIR"/herd/roster > /dev/null
-    scp $SSHOPT -P 2225 "$REPRIEVE_WORK/roster" root@127.0.0.1:"$GDIR"/herd/roster > /dev/null
+    scp $SSHOPT -P $PORT_A "$REPRIEVE_WORK/roster" root@127.0.0.1:"$GDIR"/herd/roster > /dev/null
+    scp $SSHOPT -P $PORT_B "$REPRIEVE_WORK/roster" root@127.0.0.1:"$GDIR"/herd/roster > /dev/null
 }
 roster "vehicle-a $pub_a\nvehicle-b $pub_b\nvehicle-m $pub_m\n"
 echo "roster: vehicle-a and vehicle-b pinned on both; the intruder key is in no roster"
@@ -106,14 +110,14 @@ echo "vehicle-b: case 0 -> vehicle-a: RECEIVED"
 echo "vehicle-a's case 0: origin $(a case 0 origin), status $(a case 0 status), armed $(a case 0 armed)"
 
 echo "-- forged and tampered cases, vehicle-a -> vehicle-b"
-ssh $SSHOPT -p 2225 root@127.0.0.1 "cat /dev/reprieve/cases/0" > "$REPRIEVE_WORK/fleet-export.case"
+ssh $SSHOPT -p $PORT_B root@127.0.0.1 "cat /dev/reprieve/cases/0" > "$REPRIEVE_WORK/fleet-export.case"
 rm -rf "$REPRIEVE_WORK/fleet-forged"
 mkdir -p "$REPRIEVE_WORK/fleet-forged"
 python3 "$SRC/tools/make_case_files.py" "$REPRIEVE_WORK/fleet-export.case" "$REPRIEVE_WORK/good.id3" \
     "$REPRIEVE_WORK/fleet-forged" > /dev/null
-ssh $SSHOPT -p 2224 root@127.0.0.1 "rm -rf $GDIR/forged; mkdir -p $GDIR/forged"
-scp $SSHOPT -P 2224 "$REPRIEVE_WORK"/fleet-forged/*.case root@127.0.0.1:"$GDIR"/forged/ > /dev/null
-scp $SSHOPT -P 2224 "$REPRIEVE_WORK/fleet-export.case" root@127.0.0.1:"$GDIR"/export.case > /dev/null
+ssh $SSHOPT -p $PORT_A root@127.0.0.1 "rm -rf $GDIR/forged; mkdir -p $GDIR/forged"
+scp $SSHOPT -P $PORT_A "$REPRIEVE_WORK"/fleet-forged/*.case root@127.0.0.1:"$GDIR"/forged/ > /dev/null
+scp $SSHOPT -P $PORT_A "$REPRIEVE_WORK/fleet-export.case" root@127.0.0.1:"$GDIR"/export.case > /dev/null
 okb=$(b count tuner.log "': ok$'")
 a tower $A_IP
 a waitfor tuner.log "': ok$'" $BURST
@@ -212,7 +216,7 @@ echo "  vehicle-a: the unarmed import refused nothing; the service died; its own
 a waitfor tuner.log "': ok$'" $((BURST * 2))
 b waitfor tuner.log "': ok$'" $((okb + BURST * 2))
 a waitfor herd-share.log "'case 1 -> vehicle-b'" 1
-echo "  vehicle-a shared it: $(ssh $SSHOPT -p 2224 root@127.0.0.1 "grep -h 'case 1 -> vehicle-b' $GDIR/herd-share.log")"
+echo "  vehicle-a shared it: $(ssh $SSHOPT -p $PORT_A root@127.0.0.1 "grep -h 'case 1 -> vehicle-b' $GDIR/herd-share.log")"
 
 a poison 2
 a waitfor tuner.log REFUSED 1

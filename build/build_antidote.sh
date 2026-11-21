@@ -1,0 +1,46 @@
+#!/bin/bash
+#
+# Cross-build the antidote receiver and its trial tools on top of the stack, and
+# copy them to the guest. Run inside WSL as arsandbox:
+#   bash build/build_antidote.sh
+# It honours REPRIEVE_WORK (default ~/work/reprieve-antidote-build),
+# REPRIEVE_GUEST_DIR (default /tmp/antidote) and REPRIEVE_GUEST_PORT (default 2229,
+# lane B's guest; never the shared 2222).
+set -e
+
+SRC="$(cd "$(dirname "$0")/.." && pwd)"
+export REPRIEVE_WORK=${REPRIEVE_WORK:-/home/arsandbox/work/reprieve-antidote-build}
+export REPRIEVE_GUEST_DIR=${REPRIEVE_GUEST_DIR:-/tmp/antidote}
+export REPRIEVE_GUEST_PORT=${REPRIEVE_GUEST_PORT:-2229}
+GDIR=$REPRIEVE_GUEST_DIR
+GUEST=root@127.0.0.1
+SSHOPT="-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR"
+
+bash "$SRC/build/build_stack.sh"
+
+source /home/arsandbox/qnx800/qnxsdp-env.sh >/dev/null
+CC="qcc -Vgcc_ntox86_64 -Wall -O0 -g"
+cd "$REPRIEVE_WORK"
+
+# reprieve-antidote links the target's OpenSSL for Ed25519 and the Herd's hex
+# and key-file helpers; antidote_forge makes what a unit must drop; secpol_probe
+# shows what the receiver's type may not do on an enforcing image.
+cp "$SRC"/tools/antidote_forge.c .
+$CC -I. -c herd.c -o herd.o
+$CC -I. -o reprieve-antidote reprieve_antidote.c herd.o -lsocket -lcrypto
+$CC -I. -o antidote_forge antidote_forge.c -lsocket
+$CC -o secpol_probe "$SRC/build/secpol_probe.c" -lintrospection
+
+# Upload, then rename over the old entries: a just-stopped executable may still
+# refuse truncation.
+ssh $SSHOPT -p "$REPRIEVE_GUEST_PORT" "$GUEST" "slay -f reprieve-antidote antidote_forge 2>/dev/null; mkdir -p $GDIR/.antidote-deploy"
+scp $SSHOPT -P "$REPRIEVE_GUEST_PORT" reprieve-antidote antidote_forge secpol_probe \
+    "$GUEST":"$GDIR"/.antidote-deploy/ >/dev/null
+ssh $SSHOPT -p "$REPRIEVE_GUEST_PORT" "$GUEST" "cd $GDIR && sh -s" <<'EOF'
+for binary in reprieve-antidote antidote_forge secpol_probe; do
+    mv -f ".antidote-deploy/$binary" "$binary" || exit 1
+done
+rmdir .antidote-deploy || exit 1
+EOF
+scp $SSHOPT -P "$REPRIEVE_GUEST_PORT" "$SRC/build/antidote_trials.sh" "$GUEST":"$GDIR"/ >/dev/null
+echo "BUILT and copied to guest $GDIR: reprieve-antidote antidote_forge secpol_probe antidote_trials.sh"
