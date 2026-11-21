@@ -146,7 +146,7 @@ static int keygen(const char *path) {
         return 1;
     }
     hex[HERD_KEY_HEX] = '\n';
-    int w = herd_write_all(f, hex, sizeof(hex));
+    int w = herd_write_all(f, hex, HERD_KEY_HEX + 1);
     memset(hex, 0, sizeof(hex));
     if (w == -1 || fsync(f) == -1 || close(f) == -1) {
         perror(path);
