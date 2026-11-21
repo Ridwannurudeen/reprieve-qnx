@@ -16,13 +16,19 @@
  * antidote_forge send <file>
  *   the file as one datagram on the operator's group via 127.0.0.1, whatever its
  *   size: reprieve-antidote send refuses one over the limit, an attacker need not
+ * antidote_forge sup-import
+ *   connect to the supervisor's name and ask it to store a case directly, as only
+ *   its own case manager may; prints the supervisor's answer
  */
 #include <arpa/inet.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/dispatch.h>
+#include <sys/neutrino.h>
 #include <sys/socket.h>
 #include <unistd.h>
 #include "antidote.h"
@@ -33,7 +39,8 @@ static unsigned char out[ANTIDOTE_FILE_MAX + 64];
 static void usage(void) {
     fprintf(stderr, "usage: antidote_forge signature|case|sequence|short|long|version|oversize <antidote> <out>\n"
                     "       antidote_forge pad <case file> <bytes> <out>\n"
-                    "       antidote_forge send <file>\n");
+                    "       antidote_forge send <file>\n"
+                    "       antidote_forge sup-import\n");
     exit(2);
 }
 
@@ -124,7 +131,31 @@ static int send_raw(const char *path) {
     return 0;
 }
 
+/* An import message straight to the supervisor, from a process that is not its
+ * case manager. */
+static int sup_import(void) {
+    int coid = name_open(REPRIEVE_SUP_NAME, 0);
+    if (coid == -1) {
+        printf("SUP-IMPORT pid=%d not connected errno=%d\n", (int)getpid(), errno);
+        return 1;
+    }
+    reprieve_import_msg_t im;
+    memset(&im, 0, sizeof(im));
+    im.type = REPRIEVE_MSG_IMPORT;
+    int32_t num;
+    if (MsgSend(coid, &im, sizeof(im), &num, sizeof(num)) == -1) {
+        printf("SUP-IMPORT refused %s\n", errno == EPERM ? "EPERM" : "by another errno");
+    } else {
+        printf("SUP-IMPORT accepted\n");
+    }
+    name_close(coid);
+    return 0;
+}
+
 int main(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "sup-import") == 0) {
+        return sup_import();
+    }
     if (argc == 3 && strcmp(argv[1], "send") == 0) {
         return send_raw(argv[2]);
     }

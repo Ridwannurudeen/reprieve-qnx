@@ -614,10 +614,22 @@ reprieve-antidote receive -o <operators> -s <state> --from <path>
 - **Where it goes.** The case goes unchanged to `/dev/reprieve/import`, which
   parses it strictly and stores it `IMPORTED, UNPROVEN`, not armed, only for an
   executable this unit has run. A case the unit already holds, or one for a binary
-  it has never run, is refused there and logged as such. The sequence advances
-  once the import has answered and is written fsynced, then renamed into place.
-  If the import node is not there (the supervisor is down), the antidote is held
-  back and the sequence stays, so the next transmission still counts.
+  it has never run, is refused there and logged with the errno's name (`EEXIST`,
+  `ENOENT`, ...).
+- **The sequence fails closed.** Under a lock on the state (so a `--from` run and
+  the group receiver never both take one sequence), the newer sequence is saved
+  before the case is written: written under its own temporary name, fsynced,
+  renamed into place and its directory fsynced. If it cannot be saved, nothing is
+  imported. The sequence stays used when the import stores the case or refuses it
+  for what it is (`EINVAL`, `EBADMSG`, `ENOENT`, `EEXIST`, `EFBIG`); any other
+  answer puts the old sequence back and the antidote is held back, as it is when
+  the import node is not there, the operators file cannot be read, or the state
+  cannot be locked. A held-back antidote counts when it is sent again. A body
+  that does not end in its end line, or names another executable, is dropped
+  without using the sequence up.
+- **Strictly in order.** A unit takes only a sequence above the last one it took
+  from that operator, so antidotes that arrive out of order (a later one first)
+  lose the earlier one: resend it under a newer sequence.
 - **The log.** One line per antidote, two spaces first, naming its source
   (`from <ip>` or the file): `dropped: <why>`, `stored: operator <name> sequence
   <n> target <16 hex>, IMPORTED, UNPROVEN, not armed`, or `held back: <why>`. On
@@ -627,8 +639,13 @@ reprieve-antidote receive -o <operators> -s <state> --from <path>
   the unit (item 3), which is not built. Until then an antidote does not stop the
   poison: the unit dies once and its own case refuses it from then on.
 - **On an enforcing image** the receiver runs as uid 1019 in
-  `reprieve_antidote_t`: it may read its own files on `/data`, hear the group and
-  connect to the case resource manager, and nothing else.
+  `reprieve_antidote_t`: it may use files on `/data` its uid can open, the network
+  stack (`io_sock_t`, the whole stack, not one group: the program joins only its
+  group) and the case resource manager. The spool, `/dev/radio`, the supervisor's
+  channel (`name_open` of `reprieve_sup`) and creating a channel of its own (so
+  the dumper slot too) are denied and audited by the trials; beside that, the
+  supervisor itself refuses an import from anyone but its own case manager
+  (`EPERM`).
 
 `tools/antidote_forge.c` (built as `antidote_forge`) makes what a unit must drop:
 

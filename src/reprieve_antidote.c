@@ -31,10 +31,15 @@
  * sent the case, not that it is true; arming waits on a re-proof on this unit
  * (item 3), which reprieved would apply to the stored import. Nothing here arms.
  *
- * The sequence moves only when the import has answered, stored or refused, and
- * is written (fsynced, then renamed into place) after that answer. An antidote
- * that cannot be handed over because /dev/reprieve/import is not there is held
- * back: the sequence stays, so the operator's next transmission still counts.
+ * Under the state's lock, the newer sequence is saved (fsynced, renamed into
+ * place, its directory fsynced) before the case is written, so no case is ever
+ * stored under a sequence this unit could take again. The sequence stays used
+ * when the import stores the case or refuses it for what it is; any other answer
+ * puts the old sequence back and holds the antidote back, as does a missing
+ * import node, an unreadable operators file or state that cannot be saved, so
+ * the operator's next transmission still counts. A malformed body is dropped
+ * without using the sequence up. Sequences are strict: an antidote that arrives
+ * after a newer one from the same operator is dropped and must be resent.
  * A unit takes a case only for an executable it has seen run; one that starts
  * that executable later needs the case again under a new sequence number.
  *
@@ -44,12 +49,14 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <getopt.h>
+#include <limits.h>
 #include <netinet/in.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <unistd.h>
 #include <openssl/rand.h>
 #include "antidote.h"
@@ -132,7 +139,7 @@ static int keygen(const char *path) {
         return 1;
     }
     hex[HERD_KEY_HEX] = '\n';
-    int w = herd_write_all(f, hex, sizeof(hex));
+    int w = herd_write_all(f, hex, HERD_KEY_HEX + 1);
     memset(hex, 0, sizeof(hex));
     if (w == -1 || fsync(f) == -1 || close(f) == -1) {
         perror(path);
@@ -253,15 +260,17 @@ static int verify(EVP_PKEY *pub, const unsigned char *msg, size_t n, const unsig
 }
 
 /* The operators file, read as it is now: "<name> <public key hex> [active|revoked]"
- * per line, # starts a comment, and a line with any other shape is no entry. */
-static enum herd_auth operator_auth(const char *path, const char *name, const unsigned char *msg, size_t n,
-                                    const unsigned char *sig) {
+ * per line, # starts a comment, and a line with any other shape is no entry. A
+ * revoked key that verifies is refused wherever its line is, even if an active
+ * line for the same key or name comes first. -1 when the file cannot be read. */
+static int operator_auth(const char *path, const char *name, const unsigned char *msg, size_t n,
+                         const unsigned char *sig, enum herd_auth *auth) {
     FILE *f = fopen(path, "r");
     if (f == NULL) {
-        return HERD_AUTH_UNKNOWN;
+        return -1;
     }
     char line[HERD_LINE_MAX];
-    int known = 0, revoked_signed = 0;
+    int known = 0, revoked_signed = 0, active_signed = 0;
     while (fgets(line, sizeof(line), f) != NULL) {
         line[strcspn(line, "\r\n#")] = '\0';
         char *save = NULL;
@@ -281,12 +290,18 @@ static enum herd_auth operator_auth(const char *path, const char *name, const un
         if (ok && s != NULL && strcmp(s, "revoked") == 0) {
             revoked_signed = 1;
         } else if (ok) {
-            fclose(f);
-            return HERD_AUTH_OK;
+            active_signed = 1;
         }
     }
+    int err = ferror(f) ? EIO : 0;
     fclose(f);
-    return revoked_signed ? HERD_AUTH_REVOKED : known ? HERD_AUTH_BAD_SIG : HERD_AUTH_UNKNOWN;
+    if (err != 0) {
+        errno = err;
+        return -1;
+    }
+    *auth = revoked_signed ? HERD_AUTH_REVOKED : active_signed ? HERD_AUTH_OK : known ? HERD_AUTH_BAD_SIG
+                                                                                    : HERD_AUTH_UNKNOWN;
+    return 0;
 }
 
 /* The state file: "<operator> <last sequence>" per line, one per operator. */
@@ -323,44 +338,154 @@ static int load_state(const char *path, struct state *st) {
     return 0;
 }
 
+/* The errno names a unit logs, so a log line means one thing on every image. */
+static const char *errname(int e) {
+    switch (e) {
+    case EACCES: return "EACCES";
+    case EAGAIN: return "EAGAIN";
+    case EBADF: return "EBADF";
+    case EBADMSG: return "EBADMSG";
+    case EEXIST: return "EEXIST";
+    case EFBIG: return "EFBIG";
+    case EINTR: return "EINTR";
+    case EINVAL: return "EINVAL";
+    case EIO: return "EIO";
+    case ENAMETOOLONG: return "ENAMETOOLONG";
+    case ENOENT: return "ENOENT";
+    case ENOMEM: return "ENOMEM";
+    case ENOSPC: return "ENOSPC";
+    case ENOSYS: return "ENOSYS";
+    case ENOTDIR: return "ENOTDIR";
+    case EPERM: return "EPERM";
+    case EROFS: return "EROFS";
+    case ESRCH: return "ESRCH";
+    default: {
+        static char other[24];
+        snprintf(other, sizeof(other), "errno %d", e);
+        return other;
+    }
+    }
+}
+
+/* path and suffix into out, or ENAMETOOLONG: a cut path would name another file. */
+static int path_with(char *out, size_t size, const char *path, const char *suffix) {
+    if ((size_t)snprintf(out, size, "%s%s", path, suffix) >= size) {
+        errno = ENAMETOOLONG;
+        return -1;
+    }
+    return 0;
+}
+
+/* The directory a rename happened in, synced, so the new name survives a power cut. */
+static int sync_dir(const char *path) {
+    char dir[PATH_MAX];
+    if (path_with(dir, sizeof(dir), path, "") == -1) {
+        return -1;
+    }
+    char *slash = strrchr(dir, '/');
+    if (slash == NULL) {
+        snprintf(dir, sizeof(dir), ".");
+    } else if (slash == dir) {
+        dir[1] = '\0';
+    } else {
+        *slash = '\0';
+    }
+    int d = open(dir, O_RDONLY | O_CLOEXEC);
+    if (d == -1) {
+        return -1;
+    }
+    if (fsync(d) == -1) {
+        int saved = errno;
+        close(d);
+        errno = saved;
+        return -1;
+    }
+    return close(d);
+}
+
+/* Written under this process's own temporary name, fsynced, renamed into place,
+ * and the directory fsynced; a failure leaves the old file as it was. */
 static int save_state(const char *path, const struct state *st) {
-    char tmp[512];
-    snprintf(tmp, sizeof(tmp), "%s.new", path);
-    int f = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    char tmp[PATH_MAX], suffix[32];
+    snprintf(suffix, sizeof(suffix), ".%d.new", (int)getpid());
+    if (path_with(tmp, sizeof(tmp), path, suffix) == -1) {
+        return -1;
+    }
+    int f = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
     if (f == -1) {
         return -1;
     }
     char line[HERD_NAME_MAX + 32];
-    for (int i = 0; i < st->n; i++) {
+    int saved = 0;
+    for (int i = 0; i < st->n && saved == 0; i++) {
         int l = snprintf(line, sizeof(line), "%s %llu\n", st->op[i], st->seq[i]);
         if (herd_write_all(f, line, (size_t)l) == -1) {
+            saved = errno;
+        }
+    }
+    if (saved == 0 && fsync(f) == -1) {
+        saved = errno;
+    }
+    if (close(f) == -1 && saved == 0) {
+        saved = errno;
+    }
+    if (saved == 0 && rename(tmp, path) == -1) {
+        saved = errno;
+    }
+    if (saved != 0) {
+        unlink(tmp);
+        errno = saved;
+        return -1;
+    }
+    return sync_dir(path);
+}
+
+/* The state's lock, held from reading the sequence until the case's fate is
+ * recorded, so a --from run and the group receiver never both take one sequence. */
+static int lock_state(const char *path) {
+    char lk[PATH_MAX];
+    if (path_with(lk, sizeof(lk), path, ".lock") == -1) {
+        return -1;
+    }
+    int f = open(lk, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    if (f == -1) {
+        return -1;
+    }
+    struct flock l;
+    memset(&l, 0, sizeof(l));
+    l.l_type = F_WRLCK;
+    l.l_whence = SEEK_SET;
+    while (fcntl(f, F_SETLKW, &l) == -1) {
+        if (errno != EINTR) {
             int saved = errno;
             close(f);
             errno = saved;
             return -1;
         }
     }
-    if (fsync(f) == -1 || close(f) == -1) {
-        return -1;
-    }
-    return rename(tmp, path);
+    return f;
 }
 
-/* The case, unchanged, into the import node. Returns 0 with the node's verdict
- * in *err (0 stored), or -1 when the node could not be reached at all. */
-static int import_case(const unsigned char *body, size_t n, int *err) {
-    int f = open(IMPORT_PATH, O_WRONLY);
-    if (f == -1) {
-        return -1;
-    }
-    ssize_t w = write(f, body, n);
-    *err = w == (ssize_t)n ? 0 : w == -1 ? errno : EIO;
-    close(f);
-    return 0;
+/* The import's answers that are final for these bytes: stored (0), or refused
+ * for what the case is. Anything else may pass, so the antidote is held back. */
+static int definitive(int err) {
+    return err == 0 || err == EINVAL || err == EBADMSG || err == ENOENT || err == EEXIST || err == EFBIG;
+}
+
+/* The import's own rule for a complete case file: it ends in an "end" line. */
+static int ends_with_end_line(const unsigned char *b, size_t n) {
+    return n >= 4 && memcmp(b + n - 4, "end\n", 4) == 0 && (n == 4 || b[n - 5] == '\n');
 }
 
 /* One antidote from src: every rule, the import, and the one log line. Returns
- * 1 stored, 0 dropped, -1 held back. */
+ * 1 stored, 0 dropped, -1 held back.
+ *
+ * Fail closed: the newer sequence is saved before the case is written, so a
+ * case is never stored under a sequence this unit could take again. The import
+ * then answers: stored or definitively refused, and the sequence stays used; any
+ * other answer puts the old sequence back and holds the antidote back, so a
+ * rebroadcast still counts. If even that cannot be saved, the sequence stays used
+ * and the operator must resend under a newer one: replay protection wins. */
 static int take(const char *src, const unsigned char *b, size_t n, size_t max, const char *operators,
                 const char *state_path) {
     struct antidote a;
@@ -372,7 +497,12 @@ static int take(const char *src, const unsigned char *b, size_t n, size_t max, c
         why = reason;
     } else if (parse_antidote(b, n, &a, &why) == 0) {
         why = NULL;
-        enum herd_auth auth = operator_auth(operators, a.op, b, a.signed_n, a.sig);
+        enum herd_auth auth;
+        if (operator_auth(operators, a.op, b, a.signed_n, a.sig, &auth) == -1) {
+            printf("  antidote %s: held back: operators %s: %s\n", src, operators, errname(errno));
+            held++;
+            return -1;
+        }
         if (auth == HERD_AUTH_UNKNOWN) {
             snprintf(reason, sizeof(reason), "unknown operator %s", a.op);
             why = reason;
@@ -391,11 +521,18 @@ static int take(const char *src, const unsigned char *b, size_t n, size_t max, c
     }
     /* From here the operator signed these bytes; the sequence is read only now,
      * so a forgery cannot move it. */
-    struct state st;
-    if (load_state(state_path, &st) == -1) {
-        printf("  antidote %s: held back: state %s: %s\n", src, state_path, strerror(errno));
+    int lock = lock_state(state_path);
+    if (lock == -1) {
+        printf("  antidote %s: held back: state lock for %s: %s\n", src, state_path, errname(errno));
         held++;
         return -1;
+    }
+    int r = -1;
+    int imp = -1;
+    struct state st;
+    if (load_state(state_path, &st) == -1) {
+        printf("  antidote %s: held back: state %s: %s\n", src, state_path, errname(errno));
+        goto out;
     }
     int slot = st.n;
     for (int i = 0; i < st.n; i++) {
@@ -403,54 +540,83 @@ static int take(const char *src, const unsigned char *b, size_t n, size_t max, c
             slot = i;
         }
     }
-    if (slot < st.n && a.seq <= st.seq[slot]) {
+    unsigned long long last = slot < st.n ? st.seq[slot] : 0ULL;
+    if (slot < st.n && a.seq <= last) {
         printf("  antidote %s: dropped: operator %s sequence %llu is not after %llu (replayed or older)\n", src,
-               a.op, a.seq, st.seq[slot]);
-        dropped++;
-        return 0;
+               a.op, a.seq, last);
+        r = 0;
+        goto out;
     }
     if (slot == OPERATORS_MAX) {
         printf("  antidote %s: held back: sequences for %d operators already kept\n", src, OPERATORS_MAX);
-        held++;
-        return -1;
+        goto out;
     }
+    /* malformed bodies are dropped without using the sequence up */
     char bound[100];
     int bl = snprintf(bound, sizeof(bound), "\nbinary-sha256: %s\n", a.target);
-    int err = 0;
-    if (a.body_n < 4 || memcmp(a.body + a.body_n - 4, "end\n", 4) != 0) {
-        why = "the body has no end line";
+    if (!ends_with_end_line(a.body, a.body_n)) {
+        why = "malformed: the body has no end line";
     } else if (memmem(a.body, a.body_n, bound, (size_t)bl) == NULL) {
-        why = "the body names another executable than the signed target";
-    } else if (import_case(a.body, a.body_n, &err) == -1) {
-        printf("  antidote %s: held back: %s: %s; operator %s stays at sequence %llu\n", src, IMPORT_PATH,
-               strerror(errno), a.op, slot < st.n ? st.seq[slot] : 0ULL);
-        held++;
-        return -1;
+        why = "malformed: the body names another executable than the signed target";
     }
-    /* signed and newer: whatever the case's fate, this sequence is used up */
+    if (why != NULL) {
+        printf("  antidote %s: dropped: operator %s sequence %llu: %s\n", src, a.op, a.seq, why);
+        r = 0;
+        goto out;
+    }
+    imp = open(IMPORT_PATH, O_WRONLY | O_CLOEXEC);
+    if (imp == -1) {
+        printf("  antidote %s: held back: %s: %s; operator %s stays at sequence %llu\n", src, IMPORT_PATH,
+               errname(errno), a.op, last);
+        goto out;
+    }
+    int old_n = st.n;
     if (slot == st.n) {
         snprintf(st.op[st.n], sizeof(st.op[0]), "%s", a.op);
         st.n++;
     }
     st.seq[slot] = a.seq;
     if (save_state(state_path, &st) == -1) {
-        printf("  antidote %s: state %s not saved: %s\n", src, state_path, strerror(errno));
+        printf("  antidote %s: held back: state %s not saved: %s; nothing imported\n", src, state_path,
+               errname(errno));
+        goto out;
     }
-    if (why != NULL) {
-        printf("  antidote %s: dropped: operator %s sequence %llu: %s\n", src, a.op, a.seq, why);
-        dropped++;
-        return 0;
+    ssize_t w = write(imp, a.body, a.body_n);
+    int err = w == (ssize_t)a.body_n ? 0 : w == -1 ? errno : EIO;
+    if (!definitive(err)) {
+        st.n = old_n;
+        st.seq[slot] = last;
+        if (save_state(state_path, &st) == -1) {
+            printf("  antidote %s: held back: the import answered %s; sequence %llu stays used (state %s: %s), "
+                   "resend under a newer one\n", src, errname(err), a.seq, state_path, errname(errno));
+        } else {
+            printf("  antidote %s: held back: the import answered %s; operator %s stays at sequence %llu\n", src,
+                   errname(err), a.op, last);
+        }
+        goto out;
     }
     if (err != 0) {
         printf("  antidote %s: dropped: operator %s sequence %llu: refused by the import: %s\n", src, a.op, a.seq,
-               strerror(err));
-        dropped++;
-        return 0;
+               errname(err));
+        r = 0;
+        goto out;
     }
     printf("  antidote %s: stored: operator %s sequence %llu target %.16s, IMPORTED, UNPROVEN, not armed\n", src,
            a.op, a.seq, a.target);
-    stored++;
-    return 1;
+    r = 1;
+out:
+    if (imp != -1) {
+        close(imp);
+    }
+    close(lock);
+    if (r == 1) {
+        stored++;
+    } else if (r == 0) {
+        dropped++;
+    } else {
+        held++;
+    }
+    return r;
 }
 
 static void summary(void) {
@@ -471,17 +637,20 @@ static int sign(const char *op, const char *keyfile, const char *seq_s, const ch
     unsigned char *b = malloc(ANTIDOTE_FILE_MAX + 1);
     if (b == NULL) {
         fprintf(stderr, "reprieve-antidote: no memory\n");
+        EVP_PKEY_free(key);
         return 2;
     }
     int hl = snprintf((char *)b, ANTIDOTE_HEAD_MAX, "REPRIEVE-ANTIDOTE 1\noperator: %s\nsequence: %llu\n"
                       "target-sha256: %s\ncase-bytes: ", op, seq, target);
     ssize_t cn = read_file(case_path, b + ANTIDOTE_HEAD_MAX, REPRIEVE_CASE_FILE_MAX + 1);
-    if (cn < 0) {
-        perror(case_path);
-        return 2;
-    }
-    if (cn == 0 || cn > REPRIEVE_CASE_FILE_MAX) {
-        fprintf(stderr, "reprieve-antidote: %s is not 1 to %d bytes\n", case_path, REPRIEVE_CASE_FILE_MAX);
+    if (cn <= 0 || cn > REPRIEVE_CASE_FILE_MAX) {
+        if (cn < 0) {
+            perror(case_path);
+        } else {
+            fprintf(stderr, "reprieve-antidote: %s is not 1 to %d bytes\n", case_path, REPRIEVE_CASE_FILE_MAX);
+        }
+        free(b);
+        EVP_PKEY_free(key);
         return 2;
     }
     hl += snprintf((char *)b + hl, ANTIDOTE_HEAD_MAX - (size_t)hl, "%zd\n", cn);
@@ -494,17 +663,22 @@ static int sign(const char *op, const char *keyfile, const char *seq_s, const ch
     EVP_PKEY_free(key);
     if (!ok) {
         fprintf(stderr, "reprieve-antidote: signing failed\n");
+        free(b);
         return 2;
     }
     n += ANTIDOTE_SIG_BYTES;
     int f = open(out, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-    if (f == -1 || herd_write_all(f, b, n) == -1 || close(f) == -1) {
+    int bad = f == -1 || herd_write_all(f, b, n) == -1;
+    if (f != -1 && close(f) == -1) {
+        bad = 1;
+    }
+    free(b);
+    if (bad) {
         perror(out);
         return 2;
     }
     printf("SIGNED %s: operator %s sequence %llu, %zu bytes%s\n", out, op, seq, n,
            n > ANTIDOTE_DGRAM_MAX ? " (too large for one datagram; carry it as a file)" : "");
-    free(b);
     return 0;
 }
 
@@ -571,7 +745,10 @@ static int receive_group(const char *group, int port, const char *ifa_s, const c
     local.sin_addr.s_addr = htonl(INADDR_ANY);
     int on = 1;
     int s = socket(AF_INET, SOCK_DGRAM, 0);
+    /* a stop that lands between the loop's check and recvfrom() is seen at the next timeout */
+    struct timeval tick = {.tv_sec = 0, .tv_usec = 200000};
     if (s == -1 || setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on)) == -1 ||
+        setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tick, sizeof(tick)) == -1 ||
         bind(s, (struct sockaddr *)&local, sizeof(local)) == -1 ||
         setsockopt(s, IPPROTO_IP, IP_ADD_MEMBERSHIP, &mreq, sizeof(mreq)) == -1) {
         perror("reprieve-antidote: join group");
@@ -585,7 +762,7 @@ static int receive_group(const char *group, int port, const char *ifa_s, const c
         socklen_t fl = sizeof(from);
         ssize_t n = recvfrom(s, b, sizeof(b), 0, (struct sockaddr *)&from, &fl);
         if (n == -1) {
-            if (errno == EINTR) {
+            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
                 continue;
             }
             perror("reprieve-antidote: recvfrom");

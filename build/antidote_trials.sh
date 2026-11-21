@@ -29,6 +29,8 @@ if [ "$REPRIEVE_TYPED" = 1 ]; then
     RX=/data/var/reprieve-antidote
     R_RX='on -T reprieve_antidote_t -u 1019:1010'
 fi
+SEQ=$RX/seq                  # the sequence state and its lock, in their own directory
+STATE=$SEQ/state
 fails=0
 passes=0
 SUP=
@@ -118,7 +120,7 @@ field() { # $1 case file, $2 key
 }
 
 rx_start() {
-    $R_RX ./reprieve-antidote receive -o "$RX/operators" -s "$RX/state" > "$RXLOG" 2>&1 < /dev/null &
+    $R_RX ./reprieve-antidote receive -o "$RX/operators" -s "$STATE" > "$RXLOG" 2>&1 < /dev/null &
     RXP=$!
     k=0
     while ! grep -q '^  receiving antidotes: ' "$RXLOG" 2>/dev/null && [ "$k" -lt 100 ]; do sleep 0.05; k=$((k+1)); done
@@ -127,8 +129,16 @@ rx_start() {
 
 rx_stop() {
     kill -TERM "$RXP"
-    wait "$RXP"
-    check "receiver stopped cleanly" 0 "$?"
+    k=0
+    while kill -0 "$RXP" 2>/dev/null && [ "$k" -lt 60 ]; do sleep 0.05; k=$((k+1)); done
+    if kill -0 "$RXP" 2>/dev/null; then
+        kill -KILL "$RXP"
+        wait "$RXP"
+        check "receiver stopped within 3 s of SIGTERM" 0 killed
+    else
+        wait "$RXP"
+        check "receiver stopped cleanly" 0 "$?"
+    fi
     RXP=
 }
 
@@ -143,7 +153,7 @@ deliver() { # $1 send|raw, $2 file
 
 # The same bytes from a file; the verdict and the exit status, on one line.
 from_file() {
-    out=$($R_RX ./reprieve-antidote receive -o "$RX/operators" -s "$RX/state" --from "$1" 2>&1)
+    out=$($R_RX ./reprieve-antidote receive -o "$RX/operators" -s "$STATE" --from "$1" 2>&1)
     status=$?
     echo "$(echo "$out" | grep '^  antidote ' | sed 's/^  antidote file [^:]*: //') (exit $status)"
 }
@@ -157,6 +167,7 @@ sign() { # $1 key, $2 operator, $3 sequence, $4 target, $5 case file, $6 out
 bytes() { wc -c < "$1" | tr -d ' '; }
 
 reset() {
+    slay -s SIGCONT -f reprieved 2>/dev/null  # a supervisor left stopped takes no other signal
     for p in reprieve-antidote radio_rm radio_rm_write reprieved reprieve-cases dumper; do slay -f "$p" 2>/dev/null; done
     k=0
     while { [ -e /dev/radio ] || [ -e /dev/reprieve/import ]; } && [ "$k" -lt 100 ]; do sleep 0.05; k=$((k+1)); done
@@ -167,13 +178,13 @@ case "$STEP" in
 all)
     reset
     rm -rf "$SPOOL" "$OPS" "$IMG" "$RX" "$RXLOG"
-    mkdir -p "$SPOOL" "$OPS" "$IMG" "$RX" || exit 1
+    mkdir -p "$SPOOL" "$OPS" "$IMG" "$SEQ" || exit 1
     if [ "$REPRIEVE_TYPED" = 1 ]; then
         chown 1010:1010 "$SPOOL" || exit 1
-        chown 1019:1010 "$RX" || exit 1
+        chown 1019:1010 "$RX" "$SEQ" || exit 1
     fi
     chmod 750 "$SPOOL" || exit 1
-    chmod 700 "$OPS" "$RX" || exit 1
+    chmod 700 "$OPS" "$RX" "$SEQ" || exit 1
     chmod 755 "$IMG" || exit 1
 
     echo "== canary: the poison arrives before any antidote"
@@ -206,9 +217,12 @@ all)
     old_pub=$(./reprieve-antidote keygen "$OPS/old.key") || exit 1
     ./reprieve-antidote keygen "$OPS/stranger.key" > /dev/null || exit 1
     # the unit pins the operator's current key; its old key is revoked
-    printf 'ops %s revoked\nops %s active\n' "$old_pub" "$ops_pub" > "$RX/operators" || exit 1
-    if [ "$REPRIEVE_TYPED" = 1 ]; then chown 1019:1010 "$RX/operators" || exit 1; fi
-    chmod 644 "$RX/operators" || exit 1
+    pin() { # the operators file, one line per argument
+        printf '%s\n' "$@" > "$RX/operators" || exit 1
+        if [ "$REPRIEVE_TYPED" = 1 ]; then chown 1019:1010 "$RX/operators" || exit 1; fi
+        chmod 644 "$RX/operators" || exit 1
+    }
+    pin "ops $old_pub revoked" "ops $ops_pub active"
     # the genuine antidote is exactly one datagram long: the poison's case, padded.
     # The header grows with case-bytes' digits, so pad once more if it did.
     sign ops ops 2 "$target" "$OPS/poison.case" "$OPS/probe.ad"
@@ -234,12 +248,13 @@ all)
     sign ops ops 1 "$target" "$OPS/poison.case" "$IMG/older.ad"
     sed 's/^REPRIEVE-CASE 1$/REPRIEVE-CASE 2/' "$OPS/poison.case" > "$OPS/bad-format.case"
     sign ops ops 3 "$target" "$OPS/bad-format.case" "$IMG/bad-format.ad"
-    sed '$d' "$OPS/poison.case" > "$OPS/no-end.case"
+    sed '$s/^end$/note-1: weekend/' "$OPS/poison.case" > "$OPS/no-end.case"
     sign ops ops 4 "$target" "$OPS/no-end.case" "$IMG/no-end.ad"
     sed "s/^binary-sha256: .*/binary-sha256: $other/" "$OPS/poison.case" > "$OPS/unknown-binary.case"
     sign ops ops 5 "$other" "$OPS/unknown-binary.case" "$IMG/unknown-binary.ad"
     sign ops ops 6 "$target" "$OPS/poison.case" "$IMG/same-case.ad"
     sign ops ops 7 "$target" "$OPS/big.case" "$IMG/big.ad"
+    sign ops ops 8 "$target" "$OPS/poison.case" "$IMG/race.ad"
 
     echo "== unit: the antidote arrives one way, before the poison"
     start_sup unit
@@ -274,8 +289,12 @@ all)
         "$(deliver send "$IMG/unpinned-key.ad")"
     check "the operator's revoked key: dropped" "dropped: revoked key for operator ops" \
         "$(deliver send "$IMG/revoked-key.ad")"
+    pin "ops $old_pub active" "ops $ops_pub active" "ops $old_pub revoked"
+    check "  revoked after an active line for the same key: still dropped" "dropped: revoked key for operator ops" \
+        "$(deliver send "$IMG/revoked-key.ad")"
+    pin "ops $old_pub revoked" "ops $ops_pub active"
     check "signed for another executable than the case names: dropped" \
-        "dropped: operator ops sequence 1: the body names another executable than the signed target" \
+        "dropped: operator ops sequence 1: malformed: the body names another executable than the signed target" \
         "$(deliver send "$IMG/wrong-target.ad")"
     check "the genuine antidote, after a forged sequence 999999999999999999" \
         "stored: operator ops sequence 2 target $(echo "$target" | cut -c1-16), IMPORTED, UNPROVEN, not armed" \
@@ -285,21 +304,23 @@ all)
     check "an older sequence, validly signed: dropped" \
         "dropped: operator ops sequence 1 is not after 2 (replayed or older)" "$(deliver send "$IMG/older.ad")"
     check "a malformed case, validly signed: dropped by the import" \
-        "dropped: operator ops sequence 3: refused by the import: Invalid argument" "$(deliver send "$IMG/bad-format.ad")"
-    check "a case with no end line, validly signed: dropped" \
-        "dropped: operator ops sequence 4: the body has no end line" "$(deliver send "$IMG/no-end.ad")"
+        "dropped: operator ops sequence 3: refused by the import: EINVAL" "$(deliver send "$IMG/bad-format.ad")"
+    check "  a definitive refusal uses the sequence up" "ops 3" "$(cat "$STATE")"
+    check "a last line ending in end that is not the end line: dropped" \
+        "dropped: operator ops sequence 4: malformed: the body has no end line" "$(deliver send "$IMG/no-end.ad")"
+    check "  a malformed body does not use the sequence up" "ops 3" "$(cat "$STATE")"
     check "a case for an executable never run here: dropped by the import" \
-        "dropped: operator ops sequence 5: refused by the import: No such file or directory" \
+        "dropped: operator ops sequence 5: refused by the import: ENOENT" \
         "$(deliver send "$IMG/unknown-binary.ad")"
     check "the same case under a new sequence: dropped by the import" \
-        "dropped: operator ops sequence 6: refused by the import: File exists" "$(deliver send "$IMG/same-case.ad")"
+        "dropped: operator ops sequence 6: refused by the import: EEXIST" "$(deliver send "$IMG/same-case.ad")"
     check "the unit holds one case: the antidote" 1 "$(ls /dev/reprieve/cases | wc -l | tr -d ' ')"
     check "  its origin, status and arming" "import IMPORTED, UNPROVEN no" \
         "$(field /dev/reprieve/cases/0 origin) $(field /dev/reprieve/cases/0 status) $(field /dev/reprieve/cases/0 armed)"
     check "  its request is the exact poison" same "$(cmp -s "$SPOOL/unit/case-0.bin" poison.id3 && echo same)"
-    check "the unit's sequence state" "ops 6" "$(cat "$RX/state")"
+    check "the unit's sequence state" "ops 6" "$(cat "$STATE")"
     rx_stop
-    check "receiver's tally" "  ANTIDOTE received=19 stored=1 dropped=18 held=0" "$(grep '^  ANTIDOTE ' "$RXLOG")"
+    check "receiver's tally" "  ANTIDOTE received=20 stored=1 dropped=19 held=0" "$(grep '^  ANTIDOTE ' "$RXLOG")"
     rx_start
     check "after a receiver restart, the genuine antidote replayed: dropped" \
         "dropped: operator ops sequence 2 is not after 6 (replayed or older)" "$(deliver send "$IMG/genuine.ad")"
@@ -311,14 +332,58 @@ all)
     stop_svc
     stop_sup
     check "from a file while the import is down: held back, not used up" \
-        "held back: /dev/reprieve/import: No such file or directory; operator ops stays at sequence 6 (exit 1)" "$(from_file "$IMG/big.ad")"
-    check "  the sequence is unchanged" "ops 6" "$(cat "$RX/state")"
+        "held back: /dev/reprieve/import: ENOENT; operator ops stays at sequence 6 (exit 1)" "$(from_file "$IMG/big.ad")"
+    check "  the sequence is unchanged" "ops 6" "$(cat "$STATE")"
     start_sup unit
+    cases_before=$(ls /dev/reprieve/cases | wc -l | tr -d ' ')
+    mv "$SEQ" "$SEQ.away" || exit 1
+    check "the state's directory missing: held back" \
+        "held back: state lock for $STATE: ENOENT (exit 1)" "$(from_file "$IMG/big.ad")"
+    mv "$SEQ.away" "$SEQ" || exit 1
+    if [ "$REPRIEVE_TYPED" = 1 ]; then
+        # root writes through any mode bits; the receiver's own uid does not
+        chmod 500 "$SEQ" || exit 1
+        check "the state's directory unwritable: held back, nothing imported" \
+            "held back: state $STATE not saved: EACCES; nothing imported (exit 1)" "$(from_file "$IMG/big.ad")"
+        chmod 700 "$SEQ" || exit 1
+    fi
+    # the import cannot answer: its supervisor is stopped with the write in
+    # flight, then killed, so the write fails with no verdict on the case
+    # by name: on an enforcing image $SUP is the launcher, not the supervisor
+    slay -s SIGSTOP -f reprieved > /dev/null  # slay exits with the count it signalled
+    from_file "$IMG/big.ad" > antidote-transient.out &
+    bg=$!
+    sleep 0.5
+    slay -s SIGKILL -f reprieved > /dev/null
+    wait "$SUP" 2>/dev/null
+    SUP=
+    wait "$bg"
+    check "the import's supervisor killed mid-write: held back" \
+        "held back: the import answered ESRCH; operator ops stays at sequence 6 (exit 1)" "$(cat antidote-transient.out)"
+    k=0
+    while [ -e /dev/reprieve/import ] && [ "$k" -lt 100 ]; do sleep 0.05; k=$((k+1)); done
+    check "  the sequence is unchanged" "ops 6" "$(cat "$STATE")"
+    start_sup unit
+    check "  none of those stored a case" "$cases_before" "$(ls /dev/reprieve/cases | wc -l | tr -d ' ')"
     start_svc
-    check "from a file: stored" \
+    check "from a file, sent again: stored" \
         "stored: operator ops sequence 7 target $(echo "$target" | cut -c1-16), IMPORTED, UNPROVEN, not armed (exit 0)" "$(from_file "$IMG/big.ad")"
     check "from a file, again: dropped" "dropped: operator ops sequence 7 is not after 7 (replayed or older) (exit 1)" "$(from_file "$IMG/big.ad")"
     check "from a file, forged: dropped" "dropped: forged signature for operator ops (exit 1)" "$(from_file "$IMG/forged-signature.ad")"
+    # the group receiver and a --from run take the same antidote at once: one
+    # sequence, so one of them reaches the import and the other sees a replay
+    rx_start
+    ./reprieve-antidote send "$IMG/race.ad" > /dev/null &
+    from_file "$IMG/race.ad" > antidote-race.out
+    wait $!
+    k=0
+    while ! grep -q '^  antidote ' "$RXLOG" && [ "$k" -lt 100 ]; do sleep 0.05; k=$((k+1)); done
+    race="$(grep '^  antidote ' "$RXLOG" | sed 's/^  antidote [^:]*: //') $(cat antidote-race.out)"
+    check "the same antidote by group and by file at once: one import" 1 \
+        "$(echo "$race" | grep -o 'sequence 8: refused by the import: EEXIST' | wc -l | tr -d ' ')"
+    check "  and one replay" 1 "$(echo "$race" | grep -o 'sequence 8 is not after 8' | wc -l | tr -d ' ')"
+    check "  the sequence" "ops 8" "$(cat "$STATE")"
+    rx_stop
 
     echo "== unit: exposure, with the antidote stored and unarmed"
     # the receiver stays up, so the supervisor's walk of every process meets it
@@ -336,7 +401,7 @@ all)
     check "the imports are still unarmed" "no no" \
         "$(field /dev/reprieve/cases/0 armed) $(field /dev/reprieve/cases/1 armed)"
     LOG=$SPOOL/unit/reprieved.log
-    check "unit supervisor: imports stored, imports refused, cases recovered" "2 3 1" \
+    check "unit supervisor: imports stored, imports refused, cases recovered" "2 4 1" \
         "$(grep -c 'import: stored' "$LOG") $(grep -c 'import rejected' "$LOG") $(grep -c 'RECOVERED via' "$LOG")"
     rx_stop
     stop_svc
@@ -346,12 +411,12 @@ after-reboot)
     reset
     rm -f "$RXLOG"
     echo "== unit, after a reboot: its sequence and its cases"
-    check "the sequence state survived" "ops 7" "$(cat "$RX/state")"
+    check "the sequence state survived" "ops 8" "$(cat "$STATE")"
     rx_start
     check "the genuine antidote replayed after a reboot: dropped" \
-        "dropped: operator ops sequence 2 is not after 7 (replayed or older)" "$(deliver send "$IMG/genuine.ad")"
+        "dropped: operator ops sequence 2 is not after 8 (replayed or older)" "$(deliver send "$IMG/genuine.ad")"
     rx_stop
-    check "the file replayed after a reboot: dropped" "dropped: operator ops sequence 7 is not after 7 (replayed or older) (exit 1)" "$(from_file "$IMG/big.ad")"
+    check "the file replayed after a reboot: dropped" "dropped: operator ops sequence 7 is not after 8 (replayed or older) (exit 1)" "$(from_file "$IMG/big.ad")"
     start_sup unit
     start_svc
     check "after a reboot the unit still refuses the poison it died of" refused "$(send_tag poison.id3)"
@@ -406,6 +471,31 @@ denials)
         denied channel_connect:radio_rm_t open /dev/radio w
     else
         check "control: the administrator opens /dev/radio" ALLOWED "$(cat antidote-control.out)"
+    fi
+    # The supervisor's channel: the administrator connects, and the supervisor
+    # itself refuses an import from anyone but its case manager; the receiver's
+    # type cannot connect at all.
+    if [ "$(./antidote_forge sup-import)" = "SUP-IMPORT refused EPERM" ]; then
+        secpolgenerate -C clear errors || exit 1
+        out=$(on -T reprieve_antidote_t -u 1019:1010 ./antidote_forge sup-import)
+        pid=$(echo "$out" | sed -n 's/^SUP-IMPORT pid=\([0-9][0-9]*\) not connected errno=1$/\1/p')
+        k=0
+        seen=no
+        while [ -n "$pid" ] && [ "$k" -lt 40 ]; do
+            sleep 0.1
+            cat /dev/secpolgenerate/errors > antidote-denial.audit || break
+            if grep -F "pid:$pid type:reprieve_antidote_t)" antidote-denial.audit |
+                grep -F "failed to use ability channel_connect:reprieved_t " > /dev/null; then
+                seen=yes
+                break
+            fi
+            k=$((k+1))
+        done
+        [ "$seen" = yes ] || { echo "$out"; cat antidote-denial.audit; }
+        check "reprieve_antidote_t denied channel_connect:reprieved_t (the supervisor), and audited" yes "$seen"
+    else
+        check "control: the administrator reaches the supervisor, which refuses its import" \
+            "SUP-IMPORT refused EPERM" "$(./antidote_forge sup-import)"
     fi
     denied public_channel dumper
     stop_svc

@@ -65,8 +65,11 @@ allow reprieve_herd_t self:ability {
 };
 
 # The antidote receiver reads its uid-owned operators and sequence state on
-# /data, hears one multicast group and only verifies, so it needs no random
-# bytes; a valid case leaves solely through the case resource manager.
+# /data and only verifies, so it needs no random bytes; a valid case leaves
+# solely through the case resource manager. io_sock_t is the whole network
+# stack: the type does not confine the receiver to its one multicast group,
+# the program does; the policy keeps it from the spool, the supervisor and
+# every other component.
 allow reprieve_antidote_t self:ability {
     nonroot prot_exec map_fixed
     channel_connect:devb_t,io_sock_t,reprieve_cases_t

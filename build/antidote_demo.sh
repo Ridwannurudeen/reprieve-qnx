@@ -103,7 +103,7 @@ target=$(sed -n 's/^binary-sha256: //p' "$REPRIEVE_WORK/demo-unit2.case" | cut -
 for n in 2 3; do
     check "unit $n: the forged antidote" "from $OP_IP: dropped: forged signature for operator ops" "$(u $n verdicts | sed -n 1p)"
     check "unit $n: the genuine one, for a case it already holds" \
-        "from $OP_IP: dropped: operator ops sequence 1: refused by the import: File exists" "$(u $n verdicts | sed -n 2p)"
+        "from $OP_IP: dropped: operator ops sequence 1: refused by the import: EEXIST" "$(u $n verdicts | sed -n 2p)"
     check "unit $n: the same datagram again" \
         "from $OP_IP: dropped: operator ops sequence 1 is not after 1 (replayed or older)" "$(u $n verdicts | sed -n 3p)"
 done
@@ -129,7 +129,7 @@ u 1 send $OP_IP antidote-2.ad
 for n in 2 3 4; do
     u $n waitrx 4
     check "unit $n: it arrived whole across the segment" \
-        "from $OP_IP: dropped: operator ops sequence 2: refused by the import: File exists" "$(u $n verdicts | sed -n 4p)"
+        "from $OP_IP: dropped: operator ops sequence 2: refused by the import: EEXIST" "$(u $n verdicts | sed -n 4p)"
 done
 
 echo "== the poison again, and once more"
