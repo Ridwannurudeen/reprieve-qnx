@@ -38,9 +38,22 @@ running() {
     [ -f "$DIR/output/qemu.pid" ] && kill -0 "$(cat "$DIR/output/qemu.pid")" 2>/dev/null
 }
 
+# Every overlay reads the base's disk as it is; a base booted on its own would
+# change it under them. Refuse while it runs, and keep its disk read-only (make
+# it writable again by hand only to rebuild or boot the base itself).
+base_guard() {
+    if { [ -f "$BASE/output/qemu.pid" ] && kill -0 "$(cat "$BASE/output/qemu.pid")" 2>/dev/null; } ||
+       pgrep -f "file=$BASE/output/disk-qemu" > /dev/null; then
+        echo "the base $BASE is running; stop it before using its units" >&2
+        exit 1
+    fi
+    chmod a-w "$BASE/output/disk-qemu"
+}
+
 case "$ACTION" in
 create)
     if running; then echo "unit $N is running; stop it first" >&2; exit 1; fi
+    base_guard
     mkdir -p "$DIR/output"
     rm -f "$DIR/output/wall.qcow2"
     qemu-img create -q -f qcow2 -b "$BASE/output/disk-qemu" -F raw "$DIR/output/wall.qcow2"
@@ -63,6 +76,7 @@ boot)
     if running; then
         echo "unit $N already running (pid $(cat "$DIR/output/qemu.pid"))"
     else
+        base_guard
         test -s "$DIR/output/wall.qcow2"
         qemu-system-x86_64 -daemonize -pidfile "$DIR/output/qemu.pid" -display none \
           -serial "file:$DIR/output/serial.log" -smp 2 -enable-kvm -cpu host -m "$MEM" \

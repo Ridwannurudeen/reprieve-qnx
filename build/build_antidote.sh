@@ -4,13 +4,14 @@
 # copy them to the guest. Run inside WSL as arsandbox:
 #   bash build/build_antidote.sh
 # It honours REPRIEVE_WORK (default ~/work/reprieve-antidote-build),
-# REPRIEVE_GUEST_DIR (default /tmp/antidote) and REPRIEVE_GUEST_PORT (default 2222).
+# REPRIEVE_GUEST_DIR (default /tmp/antidote) and REPRIEVE_GUEST_PORT (default 2229,
+# lane B's guest; never the shared 2222).
 set -e
 
 SRC="$(cd "$(dirname "$0")/.." && pwd)"
 export REPRIEVE_WORK=${REPRIEVE_WORK:-/home/arsandbox/work/reprieve-antidote-build}
 export REPRIEVE_GUEST_DIR=${REPRIEVE_GUEST_DIR:-/tmp/antidote}
-export REPRIEVE_GUEST_PORT=${REPRIEVE_GUEST_PORT:-2222}
+export REPRIEVE_GUEST_PORT=${REPRIEVE_GUEST_PORT:-2229}
 GDIR=$REPRIEVE_GUEST_DIR
 GUEST=root@127.0.0.1
 SSHOPT="-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR"
