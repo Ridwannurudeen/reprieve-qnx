@@ -670,9 +670,10 @@ static int take(const char *src, const unsigned char *b, size_t n, size_t max, c
         goto out;
     }
     /* Renamed into place: the new sequence is in force, so the case goes on to
-     * the import. Not importing would use the sequence up with no case at all; a
-     * power cut before the directory reaches the disk can only bring back the
-     * old sequence, and the case it lets in again is refused as EEXIST. */
+     * the import; not importing would use the sequence up with no case at all.
+     * A power cut before the directory reaches the disk can bring back an
+     * earlier sequence, so a signed antidote that was dropped as older, or never
+     * received, may be accepted after it: still operator-signed, stored unarmed. */
     if (sv == 1) {
         printf("  state %s: sequence %llu in force, its directory not synced: %s\n", state_path, a.seq,
                errname(errno));

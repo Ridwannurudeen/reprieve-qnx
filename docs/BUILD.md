@@ -629,8 +629,10 @@ reprieve-antidote receive -o <operators> -s <state> --from <path>
   end line, or names another executable, is dropped without using the sequence
   up. If the new sequence was renamed into place but its directory could not be
   synced, the receiver logs that and goes on to the import: the sequence is in
-  force, and a power cut that brought back the old one would only let the same
-  case in again, which the import refuses as `EEXIST`.
+  force. A power cut before the directory reaches the disk can bring back an
+  earlier sequence, so a signed antidote that was dropped as older, or never
+  received, may be accepted after it; it is still operator-signed and stored
+  unarmed.
 - **What fails closed costs.** A crash, kill or power loss after the new sequence
   is saved and before the import answers, or a restore that cannot be saved,
   leaves that sequence used and no case stored: the operator resends the case
