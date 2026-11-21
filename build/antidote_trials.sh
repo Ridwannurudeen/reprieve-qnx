@@ -121,8 +121,8 @@ rx_start() {
     $R_RX ./reprieve-antidote receive -o "$RX/operators" -s "$RX/state" > "$RXLOG" 2>&1 < /dev/null &
     RXP=$!
     k=0
-    while ! grep -q '^antidote receive: ' "$RXLOG" 2>/dev/null && [ "$k" -lt 100 ]; do sleep 0.05; k=$((k+1)); done
-    grep -q '^antidote receive: ' "$RXLOG" || { cat "$RXLOG"; die "the receiver did not start"; }
+    while ! grep -q '^  receiving antidotes: ' "$RXLOG" 2>/dev/null && [ "$k" -lt 100 ]; do sleep 0.05; k=$((k+1)); done
+    grep -q '^  receiving antidotes: ' "$RXLOG" || { cat "$RXLOG"; die "the receiver did not start"; }
 }
 
 rx_stop() {
@@ -256,9 +256,9 @@ all)
         check "forged ($m byte or field changed): dropped" "dropped: forged signature for operator ops" \
             "$(deliver send "$IMG/forged-$m.ad")"
     done
-    check "one byte short: dropped" "dropped: malformed: its length does not match case-bytes and one signature" \
+    check "one byte short: dropped" "dropped: malformed: its size does not match the declared length and one signature" \
         "$(deliver send "$IMG/forged-short.ad")"
-    check "one byte after the signature: dropped" "dropped: malformed: its length does not match case-bytes and one signature" \
+    check "one byte after the signature: dropped" "dropped: malformed: its size does not match the declared length and one signature" \
         "$(deliver send "$IMG/forged-long.ad")"
     check "another format version: dropped" "dropped: malformed: not a version 1 antidote" \
         "$(deliver send "$IMG/forged-version.ad")"
@@ -275,7 +275,7 @@ all)
     check "the operator's revoked key: dropped" "dropped: revoked key for operator ops" \
         "$(deliver send "$IMG/revoked-key.ad")"
     check "signed for another executable than the case names: dropped" \
-        "dropped: operator ops sequence 1: the case is not for the signed target" \
+        "dropped: operator ops sequence 1: the body names another executable than the signed target" \
         "$(deliver send "$IMG/wrong-target.ad")"
     check "the genuine antidote, after a forged sequence 999999999999999999" \
         "stored: operator ops sequence 2 target $(echo "$target" | cut -c1-16), IMPORTED, UNPROVEN, not armed" \
@@ -287,7 +287,7 @@ all)
     check "a malformed case, validly signed: dropped by the import" \
         "dropped: operator ops sequence 3: refused by the import: Invalid argument" "$(deliver send "$IMG/bad-format.ad")"
     check "a case with no end line, validly signed: dropped" \
-        "dropped: operator ops sequence 4: the case has no end line" "$(deliver send "$IMG/no-end.ad")"
+        "dropped: operator ops sequence 4: the body has no end line" "$(deliver send "$IMG/no-end.ad")"
     check "a case for an executable never run here: dropped by the import" \
         "dropped: operator ops sequence 5: refused by the import: No such file or directory" \
         "$(deliver send "$IMG/unknown-binary.ad")"
@@ -299,7 +299,7 @@ all)
     check "  its request is the exact poison" same "$(cmp -s "$SPOOL/unit/case-0.bin" poison.id3 && echo same)"
     check "the unit's sequence state" "ops 6" "$(cat "$RX/state")"
     rx_stop
-    check "receiver's tally" "ANTIDOTE received=19 stored=1 dropped=18 held=0" "$(grep '^ANTIDOTE ' "$RXLOG")"
+    check "receiver's tally" "  ANTIDOTE received=19 stored=1 dropped=18 held=0" "$(grep '^  ANTIDOTE ' "$RXLOG")"
     rx_start
     check "after a receiver restart, the genuine antidote replayed: dropped" \
         "dropped: operator ops sequence 2 is not after 6 (replayed or older)" "$(deliver send "$IMG/genuine.ad")"
@@ -321,6 +321,8 @@ all)
     check "from a file, forged: dropped" "dropped: forged signature for operator ops (exit 1)" "$(from_file "$IMG/forged-signature.ad")"
 
     echo "== unit: exposure, with the antidote stored and unarmed"
+    # the receiver stays up, so the supervisor's walk of every process meets it
+    rx_start
     check "the poison: not refused, the service dies once" lost "$(send_tag poison.id3)"
     svc_wait
     check "the unit's service died of SIGSEGV" 139 "$STATUS"
@@ -336,6 +338,7 @@ all)
     LOG=$SPOOL/unit/reprieved.log
     check "unit supervisor: imports stored, imports refused, cases recovered" "2 3 1" \
         "$(grep -c 'import: stored' "$LOG") $(grep -c 'import rejected' "$LOG") $(grep -c 'RECOVERED via' "$LOG")"
+    rx_stop
     stop_svc
     stop_sup
     ;;

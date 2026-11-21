@@ -621,7 +621,7 @@ reprieve-antidote receive -o <operators> -s <state> --from <path>
 - **The log.** One line per antidote, two spaces first, naming its source
   (`from <ip>` or the file): `dropped: <why>`, `stored: operator <name> sequence
   <n> target <16 hex>, IMPORTED, UNPROVEN, not armed`, or `held back: <why>`. On
-  SIGTERM the receiver prints `ANTIDOTE received= stored= dropped= held=`. With
+  SIGTERM the receiver prints `  ANTIDOTE received= stored= dropped= held=`. With
   `--from` the exit status is 0 stored, 1 dropped or held back, 2 usage or I/O.
 - **Unarmed, like every import.** An imported case arms only after a re-proof on
   the unit (item 3), which is not built. Until then an antidote does not stop the

@@ -73,7 +73,7 @@ allow reprieve_antidote_t self:ability {
     network/jailroot # socket open checks PRIV_JAIL_ROOT for unjailed prison0
 };
 # handle_case enumerates every process, the receiver's uid included. Metadata only.
-allow reprieved_t self:ability { xprocess_query:1019 };
+allow reprieved_t self:ability { nonroot xprocess_query:1019 };
 
 # Victim owns /dev/radio and asks the supervisor for its own door/ledger.
 # Rewind's self-read is authorized by uid; the SDP cannot express self-only.

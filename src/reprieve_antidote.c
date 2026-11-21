@@ -227,13 +227,13 @@ static int parse_antidote(const unsigned char *b, size_t n, struct antidote *a, 
     memcpy(a->target, v, 64);
     a->target[64] = '\0';
     unsigned long long body_n;
-    *why = "malformed: a bad case-bytes line";
+    *why = "malformed: a bad length line";
     if (header_line(&p, head_end, "case-bytes", &v, &vn) == -1 || parse_seq(v, vn, &body_n) == -1 ||
         body_n > REPRIEVE_CASE_FILE_MAX) {
         return -1;
     }
     size_t left = (size_t)(end - p);
-    *why = "malformed: its length does not match case-bytes and one signature";
+    *why = "malformed: its size does not match the declared length and one signature";
     if (left < ANTIDOTE_SIG_BYTES || left - ANTIDOTE_SIG_BYTES != body_n) {
         return -1;
     }
@@ -418,9 +418,9 @@ static int take(const char *src, const unsigned char *b, size_t n, size_t max, c
     int bl = snprintf(bound, sizeof(bound), "\nbinary-sha256: %s\n", a.target);
     int err = 0;
     if (a.body_n < 4 || memcmp(a.body + a.body_n - 4, "end\n", 4) != 0) {
-        why = "the case has no end line";
+        why = "the body has no end line";
     } else if (memmem(a.body, a.body_n, bound, (size_t)bl) == NULL) {
-        why = "the case is not for the signed target";
+        why = "the body names another executable than the signed target";
     } else if (import_case(a.body, a.body_n, &err) == -1) {
         printf("  antidote %s: held back: %s: %s; operator %s stays at sequence %llu\n", src, IMPORT_PATH,
                strerror(errno), a.op, slot < st.n ? st.seq[slot] : 0ULL);
@@ -454,7 +454,7 @@ static int take(const char *src, const unsigned char *b, size_t n, size_t max, c
 }
 
 static void summary(void) {
-    printf("ANTIDOTE received=%u stored=%u dropped=%u held=%u\n", received, stored, dropped, held);
+    printf("  ANTIDOTE received=%u stored=%u dropped=%u held=%u\n", received, stored, dropped, held);
 }
 
 static int sign(const char *op, const char *keyfile, const char *seq_s, const char *target, const char *case_path,
@@ -577,7 +577,7 @@ static int receive_group(const char *group, int port, const char *ifa_s, const c
         perror("reprieve-antidote: join group");
         return 2;
     }
-    printf("antidote receive: uid %d, joined %s:%d via %s\n", (int)getuid(), group, port, ifa_s);
+    printf("  receiving antidotes: uid %d, joined %s:%d via %s\n", (int)getuid(), group, port, ifa_s);
     /* one byte over the limit, so a longer datagram is seen as too long, not cut */
     static unsigned char b[ANTIDOTE_DGRAM_MAX + 1];
     while (!stop) {

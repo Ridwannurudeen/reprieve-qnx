@@ -38,13 +38,13 @@ pin)
   ;;
 rx)
   ./reprieve-antidote receive -o "$RX/operators" -s "$RX/state" -I "$1" > antidote-rx.log 2>&1 < /dev/null &
-  k=0; while ! grep -q '^antidote receive: ' antidote-rx.log 2>/dev/null && [ $k -lt 100 ]; do sleep 0.05; k=$((k+1)); done
-  grep -q '^antidote receive: ' antidote-rx.log || { cat antidote-rx.log; exit 1; }
+  k=0; while ! grep -q '^  receiving antidotes: ' antidote-rx.log 2>/dev/null && [ $k -lt 100 ]; do sleep 0.05; k=$((k+1)); done
+  grep -q '^  receiving antidotes: ' antidote-rx.log || { cat antidote-rx.log; exit 1; }
   ;;
 rx-stop)
   slay -s SIGTERM -f reprieve-antidote 2>/dev/null
-  k=0; while ! grep -q '^ANTIDOTE ' antidote-rx.log && [ $k -lt 100 ]; do sleep 0.05; k=$((k+1)); done
-  grep '^ANTIDOTE ' antidote-rx.log
+  k=0; while ! grep -q '^  ANTIDOTE ' antidote-rx.log && [ $k -lt 100 ]; do sleep 0.05; k=$((k+1)); done
+  grep '^  ANTIDOTE ' antidote-rx.log
   ;;
 sign)
   target=$(sed -n 's/^binary-sha256: //p' "$2")
