@@ -363,8 +363,15 @@ all)
     wait "$SUP" 2>/dev/null
     SUP=
     wait "$bg"
+    # where the kill lands decides the errno (ESRCH, EBADF, ...); any answer
+    # outside the import's definitive set must hold the antidote back
+    transient=$(sed -n 's/^held back: the import answered \([^;]*\); .*/\1/p' antidote-transient.out)
+    case "$transient" in
+    ""|EINVAL|EBADMSG|ENOENT|EEXIST|EFBIG) shown=$(cat antidote-transient.out) ;;
+    *) shown=$(sed "s/answered $transient;/answered a non-definitive errno;/" antidote-transient.out) ;;
+    esac
     check "the import's supervisor killed mid-write: held back" \
-        "held back: the import answered ESRCH; operator ops stays at sequence 6 (exit 1)" "$(cat antidote-transient.out)"
+        "held back: the import answered a non-definitive errno; operator ops stays at sequence 6 (exit 1)" "$shown"
     k=0
     while [ -e /dev/reprieve/import ] && [ "$k" -lt 100 ]; do sleep 0.05; k=$((k+1)); done
     check "  the sequence is unchanged" "ops 6" "$(cat "$STATE")"
