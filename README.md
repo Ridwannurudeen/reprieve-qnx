@@ -57,7 +57,9 @@ request into a ledger slot the supervisor reads instead.
 - **What a local crash proves.** Today a case arms when this machine saw that request
   in flight as the service died. A request that happened to be in flight when the
   service died for some other reason is refused too, until the executable changes.
-  Proving a case on a sandbox copy before arming it is designed but not yet built.
+  Proving a case on a sandbox copy before arming it is built: an imported case
+  arms only after a clean-copy re-proof verdicts it FATAL ALONE on this machine
+  (`reprieve-repro`), and a local crash arms on the request as it was in flight.
 - **Which request is captured depends on the server.** Without a ledger slot per
   worker, the request is recovered only when exactly one client is waiting on the
   dead service; with two or more in flight, as on a busy thread pool, only a ledger
@@ -77,9 +79,9 @@ request into a ledger slot the supervisor reads instead.
 |---|---|
 | 1. `reprieved` holds the dumper slot; the case is on disk before termination continues | done |
 | 2. `libreprieve` ledger: each request received into memory the supervisor can read | done |
-| 3. Proof on a sandbox copy before arming, with a three-way verdict | designed, not built |
+| 3. Proof on a sandbox copy before arming, with a three-way verdict | done |
 | 4. Refusal at the door: exact bytes, bound to the digest of the running executable, kept across a supervisor restart | done |
-| 5. Case files: `/dev/reprieve/cases/N`, export, import, forged-case rejection | done (imports stay unarmed until 3) |
+| 5. Case files: `/dev/reprieve/cases/N`, export, import, forged-case rejection | done (an import arms after a FATAL ALONE re-proof on this machine) |
 | 6. Demonstration stack: tower, untrusted tuner, `/dev/radio`, head unit | done |
 
 Stretch goals now built:
