@@ -30,7 +30,7 @@ if grep -qxF "\$1" "$T/fail"; then echo "dummy \$1 | FAIL"; exit 1; fi
 echo "dummy \$1 | PASS"
 STUB
     for s in run_trials stack_demo build_secpol_tests run_door_trials run_rewind_trials run_hardening_trials \
-        build_secpol_image build_antidote; do
+        build_secpol_image build_antidote build_stack; do
         printf '#!/bin/bash\nexec outcome %s${1:+-$1}\n' "$s" > "$T/src/build/$s.sh"
     done
     cat > "$T/bin/ssh" <<STUB
@@ -44,6 +44,8 @@ case "\$cmd" in
     *secpol_denials.sh*) exec outcome denials ;;
     *antidote_trials.sh*) cat "$T/antidote-\${cmd##* }.out" 2>/dev/null; exec outcome "antidote-\${cmd##* }" ;;
     *twoboot_trials.sh*) exec outcome "twoboot-\${cmd##* }" ;;
+    *campaign_trials.sh*) outcome campaign-round > /dev/null || exit 1; cat "$T/campaign-round.out" 2>/dev/null ;;
+    *'pidin -p dumper arg'*) outcome dumper-check > /dev/null || exit 1; cat "$T/dumper-check.out" 2>/dev/null ;;
     *) exec outcome "ssh-\${cmd%% *}" ;;
 esac
 STUB
@@ -69,6 +71,15 @@ runner() { # $1 runner, rest: its arguments; sets OUT and RC
     local r=$1
     shift
     OUT=$(cd "$T" && PATH="$T/bin:$PATH" REPRIEVE_WORK="$T/work" REPRIEVE_SECPOL_PORT=2234 \
+        bash "$T/src/build/$r" "$@" 2>&1)
+    RC=$?
+}
+
+# The campaign runner also needs the guest port it refuses to run without.
+crunner() { # $1 runner, rest: its arguments; sets OUT and RC
+    local r=$1
+    shift
+    OUT=$(cd "$T" && PATH="$T/bin:$PATH" REPRIEVE_WORK="$T/work" REPRIEVE_GUEST_PORT=2237 \
         bash "$T/src/build/$r" "$@" 2>&1)
     RC=$?
 }
@@ -247,6 +258,78 @@ check "client route never names an unknown sender" 1 "$(rcons client unknown)"
 check "ledger route names no sender" 0 "$(rcons ledger unknown)"
 check "ledger route never names a sender" 1 "$(rcons ledger 0)"
 check "no route is not a sender classification" 0 "$(rcons none unknown)"
+
+echo "== run_campaign.sh: the summary host test (test_run_campaign.sh, NIT 9)"
+OUT=$(bash "$SRC/build/test_run_campaign.sh" 2>&1); rc=$?
+printf '%s\n' "$OUT"
+check "test_run_campaign.sh: all its checks pass" 0 "$rc"
+
+# A clean campaign round log: what a finished guest round prints, with the
+# dumper line at the top, three CAMPAIGN arms and the suite's last line.
+campaign_log() { # $1 n
+  local n=$1
+  echo "dumper before the suite: dumper -U 30:30 -d /data/var/dumper -M 1000 -D cores"
+  echo "== arm restart: noise the parser skips | expected 1 | got 1 | PASS"
+  echo "CAMPAIGN arm=restart n=$n crashes=$n refused=0 rewound=0 good_answered=$((2*n)) good_sent=$((2*n)) poison_lost=$n poison_ebadmsg=0 poison_admitted=0 cases=0 service_runs=$((n+1)) same_pid=no holder_restarts=40 free_before_kb=254000 free_after_kb=253990 used_kb=10 core_files_new=0"
+  echo "CAMPAIGN arm=door n=$n crashes=1 refused=$((n-1)) rewound=0 good_answered=$((2*n)) good_sent=$((2*n)) poison_lost=1 poison_ebadmsg=$((n-1)) poison_admitted=0 cases=1 service_runs=2 same_pid=no holder_restarts=1 free_before_kb=254000 free_after_kb=253980 used_kb=20 core_files_new=0"
+  echo "CAMPAIGN arm=rewind n=$n crashes=0 refused=$((n-1)) rewound=1 good_answered=$((2*n)) good_sent=$((2*n)) poison_lost=0 poison_ebadmsg=$n poison_admitted=0 cases=1 service_runs=1 same_pid=yes holder_restarts=0 free_before_kb=254000 free_after_kb=253980 used_kb=20 core_files_new=0"
+  echo "== campaign n=$n: 0 failed"
+}
+
+echo "== run_campaign.sh: an unfinished round stops the run before a second round"
+tree run_campaign.sh
+crunner run_campaign.sh 5 2
+check "an unfinished round fails the run" 1 "$([ "$RC" -ne 0 ] && echo 1 || echo 0)"
+check "  it runs no second round" 1 "$(called campaign-round)"
+check "  it says the guest may need a reboot" 1 "$(said 'Reboot the guest')"
+rm -rf "$T"
+
+echo "== run_campaign.sh: after a clean round the dumper is re-checked across another session"
+tree run_campaign.sh
+campaign_log 5 > "$T/campaign-round.out"
+printf ' 22 dumper -U 30:30 -d /data/var/dumper -M 1000 -D cores\n' > "$T/dumper-check.out"
+crunner run_campaign.sh 5 1
+check "a matching dumper recheck passes the run" 0 "$RC"
+check "  and says the dumper survived with the same arguments" 1 "$(said 'the dumper is running after the session with the same arguments')"
+check "  and the recheck was made" 1 "$(called dumper-check)"
+check "  and the summary accepts the round" 1 "$(said 'campaign: every count as expected')"
+rm -rf "$T"
+
+tree run_campaign.sh
+campaign_log 5 > "$T/campaign-round.out"
+: > "$T/dumper-check.out"
+crunner run_campaign.sh 5 1
+check "a dumper gone after the session fails the run" 1 "$([ "$RC" -ne 0 ] && echo 1 || echo 0)"
+check "  and it reports the dumper did not survive" 1 "$(said 'did not survive the session')"
+rm -rf "$T"
+
+echo "== campaign_trials.sh: an interrupted run restarts the dumper through its EXIT trap"
+D=$(mktemp -d)
+cp "$SRC/build/campaign_trials.sh" "$SRC/build/runtime_types.sh" "$D/"
+mkdir "$D/bin"
+MARKER="$D/dumper-restarted"
+cat > "$D/bin/pidin" <<STUB
+#!/bin/sh
+case "\$*" in
+  *" arg") echo " 42 touch $MARKER" ;;
+  *) exit 0 ;;
+esac
+STUB
+printf '#!/bin/sh\nexit 0\n' > "$D/bin/slay"
+chmod +x "$D/bin/"*
+( cd "$D" && PATH="$D/bin:$PATH" exec sh campaign_trials.sh "$D" 100 > "$D/out" 2>&1 ) &
+pid=$!
+k=0
+while ! grep -q '^== arm restart:' "$D/out" 2>/dev/null && [ $k -lt 400 ]; do
+    /bin/sleep 0.05; k=$((k+1))
+done
+kill -INT "$pid" 2>/dev/null
+wait "$pid" 2>/dev/null
+k=0
+while [ ! -e "$MARKER" ] && [ $k -lt 200 ]; do /bin/sleep 0.05; k=$((k+1)); done
+check "the interrupted suite restarts the dumper (EXIT trap ran restore)" yes "$([ -e "$MARKER" ] && echo yes || echo no)"
+check "  and the suite did not run to its end" 0 "$(grep -c '^== campaign n=' "$D/out")"
+rm -rf "$D"
 
 echo "== host tests: $passes passed, $fails failed"
 [ "$fails" -eq 0 ]

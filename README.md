@@ -94,6 +94,38 @@ Stretch goals now built:
   process, with every client still connected, and that one request gets `EBADMSG`.
   When it cannot rewind safely, it says so and restarts once.
 
+## The campaign
+
+`build/run_campaign.sh` sends the same poison tag (`poison.id3`) N times to
+`/dev/radio`, each copy between two good tags (`good.id3`), one sender at a time.
+It runs three arms, each on a fresh service under the same plain relaunch loop,
+with a head unit holding a connection throughout. Each send waits until the
+service is back, so the restart arm's good-tag count says nothing about tags
+sent while it restarts: a broadcast that arrives in that gap is lost. Counts per
+arm, identical in three rounds at N=100 and in one round at N=1,000, on the
+plain QEMU image; the runner fails on any other count:
+
+| Arm | N | Crashes | Refused at the door | Rewound | Good tags answered |
+|---|---|---|---|---|---|
+| Restart only (no `reprieved`, no dumper, so no core files) | 100 | 100 | 0 | 0 | 200 of 200 (the harness waits out each restart) |
+| Door | 100 | 1 | 99 | 0 | 200 of 200 |
+| Door with rewind | 100 | 0 | 99 | 1 | 200 of 200 |
+| Restart only | 1,000 | 1,000 | 0 | 0 | 2,000 of 2,000 (the harness waits out each restart) |
+| Door | 1,000 | 1 | 999 | 0 | 2,000 of 2,000 |
+| Door with rewind | 1,000 | 0 | 999 | 1 | 2,000 of 2,000 |
+
+With opt-in rewind on this single-threaded service, the poison does not crash
+it: the same process answered every request, and the head unit never
+reconnected. That holds while a client keeps a connection open; once none does,
+a service that has rewound restarts itself cleanly. Free space on `/data`,
+where the spool and the harness's files live, is read before and after each
+arm, and the runner fails if an arm uses more than a fixed 1,024 KB, a bound
+that does not grow with N. The head unit's screen log is kept in RAM, outside
+that count; the restart arm's own use grows with N (its relaunch loop logs one
+line per run). The suite stops the guest's dumper and starts it again when it
+exits. Run one campaign on a guest at a time; after an interrupted round, wait
+for it to unwind or reboot the guest before the next run.
+
 ## Build and run
 
 See [docs/BUILD.md](docs/BUILD.md): the QNX SDP and QEMU setup, the one-time
