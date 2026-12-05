@@ -4,6 +4,7 @@
 #   sh antidote_trials.sh <deployed directory> all            # every trial, from a clean state
 #   sh antidote_trials.sh <deployed directory> after-reboot   # the unit's state after a reboot
 #   sh antidote_trials.sh <deployed directory> denials        # enforcing image: what the receiver's type may not do
+#   sh antidote_trials.sh <deployed directory> status         # what this image supports for an imported case
 #
 # Two units on one guest, one after the other (a guest has one dumper slot):
 #   canary  meets the poison before any antidote exists: it dies once, then
@@ -11,10 +12,16 @@
 #   unit    receives the antidote one way: from the operator's multicast group
 #           (loopback here; build/antidote_demo.sh crosses a real segment) and
 #           from a file, as a mounted image would carry it. Every forged,
-#           replayed, older and malformed antidote is dropped; the genuine one is
-#           stored IMPORTED, UNPROVEN, and the unit still dies once on exposure,
-#           because an import arms nothing until item 3's re-proof exists.
-# On an enforcing image the receiver runs as uid 1019 in reprieve_antidote_t.
+#           replayed, older and malformed antidote is dropped; a genuine one is
+#           stored and then re-proved on item 3's clean-start engine: a poison
+#           re-proves FATAL ALONE and is armed (the poison is then refused with
+#           no death), and an operator-signed harmless case re-proves NOT
+#           REPRODUCED and is declined (left unarmed).
+# On an enforcing image the receiver runs as uid 1019 in reprieve_antidote_t,
+# and re-proof arming is not supported yet: a genuine antidote is stored
+# IMPORTED, UNPROVEN and never armed, and the unit dies once on exposure. The
+# status step states which of the two this image supports; each step's checks
+# follow it.
 DIR=$1
 STEP=${2:-all}
 cd "$DIR" || exit 1
@@ -29,6 +36,7 @@ if [ "$REPRIEVE_TYPED" = 1 ]; then
     RX=/data/var/reprieve-antidote
     R_RX='on -T reprieve_antidote_t -u 1019:1010'
 fi
+if [ "$REPRIEVE_TYPED" = 1 ]; then REPROOF=unsupported; else REPROOF=armed; fi
 SEQ=$RX/seq                  # the sequence state and its lock, in their own directory
 STATE=$SEQ/state
 fails=0
@@ -119,6 +127,28 @@ field() { # $1 case file, $2 key
     sed -n "s/^$2: //p" "$1"
 }
 
+# Wait until a case's re-proof finishes and records a verdict. Item 3's
+# byte-level minimisation re-runs the victim once per candidate cut, so a
+# non-shrinking request can take tens of seconds; the budget mirrors
+# build/door_trials.sh and fails the check that follows on timeout.
+reprove_wait() { # $1 case number
+    k=0
+    while [ -z "$(field /dev/reprieve/cases/$1 verdict 2>/dev/null)" ] && [ "$k" -lt 450 ]; do
+        sleep 0.2; k=$((k+1))
+    done
+}
+
+# Wait until the supervisor's log says how a case's re-proof ended, or that
+# none was started: armed, not armed, or left unproven. A row read before that
+# could pass on a record the re-proof is about to change.
+reprove_settle() { # $1 case number, $2 the supervisor's log
+    k=0
+    while ! grep -q -e "case-$1: .*armed\$" -e "case-$1: .*left unproven\$" -e "faulted; case-$1 left unproven" "$2" 2>/dev/null &&
+        [ "$k" -lt 450 ]; do
+        sleep 0.2; k=$((k+1))
+    done
+}
+
 rx_start() {
     $R_RX ./reprieve-antidote receive -o "$RX/operators" -s "$STATE" > "$RXLOG" 2>&1 < /dev/null &
     RXP=$!
@@ -174,7 +204,18 @@ reset() {
     [ ! -e /dev/radio ] && [ ! -e /dev/reprieve/import ] || die "earlier processes did not stop"
 }
 
+echo "re-proof arming: $REPROOF"
 case "$STEP" in
+status)
+    if [ "$REPROOF" = armed ]; then
+        echo "  plain image: an imported case is re-proved on item 3's clean-start engine;"
+        echo "  FATAL ALONE arms it, NOT REPRODUCED declines it"
+    else
+        echo "  enforcing image: an imported case is stored IMPORTED, UNPROVEN and never armed;"
+        echo "  the unit dies once on exposure (re-proof under the policy is not supported yet)"
+    fi
+    exit 0
+    ;;
 all)
     reset
     rm -rf "$SPOOL" "$OPS" "$IMG" "$RX" "$RXLOG"
@@ -320,8 +361,17 @@ all)
     check "the same case under a new sequence: dropped by the import" \
         "dropped: operator ops sequence 6: refused by the import: EEXIST" "$(deliver send "$IMG/same-case.ad")"
     check "the unit holds one case: the antidote" 1 "$(ls /dev/reprieve/cases | wc -l | tr -d ' ')"
-    check "  its origin, status and arming" "import IMPORTED, UNPROVEN no" \
-        "$(field /dev/reprieve/cases/0 origin) $(field /dev/reprieve/cases/0 status) $(field /dev/reprieve/cases/0 armed)"
+    if [ "$REPROOF" = armed ]; then
+        reprove_wait 0
+        check "  its re-proof verdict" "FATAL ALONE" "$(field /dev/reprieve/cases/0 verdict)"
+        check "  its re-proof crashes" "3/3" "$(field /dev/reprieve/cases/0 crashes)"
+        check "  its origin, status and arming" "import IMPORTED, PROVEN yes" \
+            "$(field /dev/reprieve/cases/0 origin) $(field /dev/reprieve/cases/0 status) $(field /dev/reprieve/cases/0 armed)"
+    else
+        reprove_settle 0 "$SPOOL/unit/reprieved.log"
+        check "  its origin, status and arming" "import IMPORTED, UNPROVEN no" \
+            "$(field /dev/reprieve/cases/0 origin) $(field /dev/reprieve/cases/0 status) $(field /dev/reprieve/cases/0 armed)"
+    fi
     check "  its request is the exact poison" same "$(cmp -s "$SPOOL/unit/case-0.bin" poison.id3 && echo same)"
     check "the unit's sequence state" "ops 6" "$(cat "$STATE")"
     rx_stop
@@ -436,24 +486,66 @@ all)
         "$(echo "$out" | grep '^  state ') $([ -e "$STATE.4242.new" ] || echo gone)"
     check "  the sequence untouched" "ops 8" "$(cat "$STATE")"
 
-    echo "== unit: exposure, with the antidote stored and unarmed"
-    # the receiver stays up, so the supervisor's walk of every process meets it
-    rx_start
-    check "the poison: not refused, the service dies once" lost "$(send_tag poison.id3)"
-    svc_wait
-    check "the unit's service died of SIGSEGV" 139 "$STATUS"
-    start_svc
-    refused=0
-    for i in 1 2 3; do [ "$(send_tag poison.id3)" = refused ] && refused=$((refused+1)); done
-    check "the unit refuses that poison from then on" 3 "$refused"
-    check "the unit still serves a good tag" ok "$(send_tag good.id3)"
-    check "the unit's own case is local and armed" "local yes" \
-        "$(field /dev/reprieve/cases/3 origin) $(field /dev/reprieve/cases/3 armed)"
-    check "the imports are still unarmed" "no no no" \
-        "$(field /dev/reprieve/cases/0 armed) $(field /dev/reprieve/cases/1 armed) $(field /dev/reprieve/cases/2 armed)"
-    LOG=$SPOOL/unit/reprieved.log
-    check "unit supervisor: imports stored, imports refused, cases recovered" "3 3 1" \
-        "$(grep -c 'import: stored' "$LOG") $(grep -c 'import rejected' "$LOG") $(grep -c 'RECOVERED via' "$LOG")"
+    if [ "$REPROOF" = armed ]; then
+        echo "== unit: the file-borne antidotes re-prove and arm"
+        reprove_wait 1
+        check "the 6 KB poison's antidote: re-proof verdict" "FATAL ALONE" "$(field /dev/reprieve/cases/1 verdict)"
+        check "  armed" yes "$(field /dev/reprieve/cases/1 armed)"
+        reprove_wait 2
+        check "the third poison's antidote: re-proof verdict" "FATAL ALONE" "$(field /dev/reprieve/cases/2 verdict)"
+        check "  armed" yes "$(field /dev/reprieve/cases/2 armed)"
+
+        echo "== unit: a harmless case, signed by the operator, is declined"
+        # good.id3 does not crash radio_rm. The operator signs a case that claims it
+        # does (the same executable, the harmless bytes); this unit's re-proof must
+        # decline it: stored, verdict NOT REPRODUCED, and left unarmed.
+        sed "s/^binary-sha256: .*/binary-sha256: $target/" "$DIR/good.case" > "$OPS/good.case" || exit 1
+        sign ops ops 9 "$target" "$OPS/good.case" "$IMG/harmless.ad"
+        check "the harmless case is stored, then re-proved" \
+            "stored: operator ops sequence 9 target $(echo "$target" | cut -c1-16), IMPORTED, UNPROVEN, not armed (exit 0)" \
+            "$(from_file "$IMG/harmless.ad")"
+        check "the unit's sequence state" "ops 9" "$(cat "$STATE")"
+        check "the unit holds four cases now" 4 "$(ls /dev/reprieve/cases | wc -l | tr -d ' ')"
+        reprove_wait 3
+        check "  its re-proof verdict" "NOT REPRODUCED" "$(field /dev/reprieve/cases/3 verdict)"
+        check "  its re-proof crashes" "0/3" "$(field /dev/reprieve/cases/3 crashes)"
+        check "  declined: status and arming" "import IMPORTED, NOT REPRODUCED no" \
+            "$(field /dev/reprieve/cases/3 origin) $(field /dev/reprieve/cases/3 status) $(field /dev/reprieve/cases/3 armed)"
+        check "  its request is the exact harmless tag" same "$(cmp -s "$SPOOL/unit/case-3.bin" good.id3 && echo same)"
+
+        echo "== unit: exposure, with the antidote re-proved and armed"
+        # the receiver stays up, so the supervisor's walk of every process meets it
+        rx_start
+        check "the poison, re-proved FATAL ALONE: refused, no death" refused "$(send_tag poison.id3)"
+        check "  the service never died on it" yes "$(kill -0 "$SVC" 2>/dev/null && echo yes)"
+        check "the unit still serves a good tag" ok "$(send_tag good.id3)"
+        check "the imports: three poisons armed, the harmless one not" "yes yes yes no" \
+            "$(field /dev/reprieve/cases/0 armed) $(field /dev/reprieve/cases/1 armed) $(field /dev/reprieve/cases/2 armed) $(field /dev/reprieve/cases/3 armed)"
+        LOG=$SPOOL/unit/reprieved.log
+        check "unit supervisor: imports stored, imports rejected, cases recovered" "4 3 0" \
+            "$(grep -c 'import: stored' "$LOG") $(grep -c 'import rejected' "$LOG") $(grep -c 'RECOVERED via' "$LOG")"
+    else
+        echo "== unit: exposure, with the antidote stored and unarmed"
+        reprove_settle 1 "$SPOOL/unit/reprieved.log"
+        reprove_settle 2 "$SPOOL/unit/reprieved.log"
+        # the receiver stays up, so the supervisor's walk of every process meets it
+        rx_start
+        check "the poison: not refused, the service dies once" lost "$(send_tag poison.id3)"
+        svc_wait
+        check "the unit's service died of SIGSEGV" 139 "$STATUS"
+        start_svc
+        refused=0
+        for i in 1 2 3; do [ "$(send_tag poison.id3)" = refused ] && refused=$((refused+1)); done
+        check "the unit refuses that poison from then on" 3 "$refused"
+        check "the unit still serves a good tag" ok "$(send_tag good.id3)"
+        check "the unit's own case is local and armed" "local yes" \
+            "$(field /dev/reprieve/cases/3 origin) $(field /dev/reprieve/cases/3 armed)"
+        check "the imports are still unarmed" "no no no" \
+            "$(field /dev/reprieve/cases/0 armed) $(field /dev/reprieve/cases/1 armed) $(field /dev/reprieve/cases/2 armed)"
+        LOG=$SPOOL/unit/reprieved.log
+        check "unit supervisor: imports stored, imports refused, cases recovered" "3 3 1" \
+            "$(grep -c 'import: stored' "$LOG") $(grep -c 'import rejected' "$LOG") $(grep -c 'RECOVERED via' "$LOG")"
+    fi
     rx_stop
     stop_svc
     stop_sup
@@ -462,17 +554,24 @@ after-reboot)
     reset
     rm -f "$RXLOG"
     echo "== unit, after a reboot: its sequence and its cases"
-    check "the sequence state survived" "ops 8" "$(cat "$STATE")"
+    if [ "$REPROOF" = armed ]; then seq=9; else seq=8; fi
+    check "the sequence state survived" "ops $seq" "$(cat "$STATE")"
     rx_start
     check "the genuine antidote replayed after a reboot: dropped" \
-        "dropped: operator ops sequence 2 is not after 8 (replayed or older)" "$(deliver send "$IMG/genuine.ad")"
+        "dropped: operator ops sequence 2 is not after $seq (replayed or older)" "$(deliver send "$IMG/genuine.ad")"
     rx_stop
-    check "the file replayed after a reboot: dropped" "dropped: operator ops sequence 7 is not after 8 (replayed or older) (exit 1)" "$(from_file "$IMG/big.ad")"
+    check "the file replayed after a reboot: dropped" "dropped: operator ops sequence 7 is not after $seq (replayed or older) (exit 1)" "$(from_file "$IMG/big.ad")"
     start_sup unit
     start_svc
-    check "after a reboot the unit still refuses the poison it died of" refused "$(send_tag poison.id3)"
-    check "  and the imports are still unarmed" "no no no yes" \
-        "$(field /dev/reprieve/cases/0 armed) $(field /dev/reprieve/cases/1 armed) $(field /dev/reprieve/cases/2 armed) $(field /dev/reprieve/cases/3 armed)"
+    if [ "$REPROOF" = armed ]; then
+        check "after a reboot the unit still refuses the poison from the re-proved antidote" refused "$(send_tag poison.id3)"
+        check "  the three poisons stay armed, the harmless one stays declined" "yes yes yes no" \
+            "$(field /dev/reprieve/cases/0 armed) $(field /dev/reprieve/cases/1 armed) $(field /dev/reprieve/cases/2 armed) $(field /dev/reprieve/cases/3 armed)"
+    else
+        check "after a reboot the unit still refuses the poison it died of" refused "$(send_tag poison.id3)"
+        check "  and the imports are still unarmed" "no no no yes" \
+            "$(field /dev/reprieve/cases/0 armed) $(field /dev/reprieve/cases/1 armed) $(field /dev/reprieve/cases/2 armed) $(field /dev/reprieve/cases/3 armed)"
+    fi
     stop_svc
     stop_sup
     ;;

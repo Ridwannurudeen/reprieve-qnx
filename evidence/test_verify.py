@@ -15,6 +15,9 @@ from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 import verify
 
 REQUEST = bytes(range(47))
+# A shorter still-crashing form of the request, as item 3's minimiser would
+# produce: fewer bytes, so a legitimately different SHA-256.
+MINIMISED = bytes(range(32))
 
 
 def public_hex(key):
@@ -22,6 +25,13 @@ def public_hex(key):
 
 
 FAULT = ("signal: 11", "fault-object: radio_rm", "fault-offset: 0x9f90")
+
+
+def minimised_lines():
+    return (
+        f"minimised-bytes: {len(MINIMISED)}",
+        "minimised-sha256: " + hashlib.sha256(MINIMISED).hexdigest(),
+    )
 
 
 def case_lines(origin, status, armed, request, extra=()):
@@ -74,9 +84,15 @@ class Pack:
             ).encode(),
             "received.meta": (
                 "reprieve-meta: 1\n"
-                + "\n".join(case_lines("import", "IMPORTED, UNPROVEN", "no", REQUEST))
+                + "\n".join(
+                    case_lines(
+                        "import", "IMPORTED, PROVEN", "yes", REQUEST,
+                        ("verdict: FATAL ALONE", "crashes: 3/3") + minimised_lines(),
+                    )
+                )
                 + "\n"
             ).encode(),
+            "minimised.bin": MINIMISED,
         }
         self.herd()
         self.roster_text = (
@@ -244,14 +260,211 @@ class VerifyTests(unittest.TestCase):
         self.log_with(b"  RECOVERED via client", b"  LOST: request not recovered\n  was")
         self.refused("reprieved.log: no recovery")
 
-    def test_receiver_armed(self):
+    def test_receiver_unproven(self):
         self.pack.files["received.meta"] = (
             "reprieve-meta: 1\n"
-            + "\n".join(case_lines("import", "IMPORTED, UNPROVEN", "yes", REQUEST))
+            + "\n".join(case_lines("import", "IMPORTED, UNPROVEN", "no", REQUEST))
             + "\n"
         ).encode()
         self.pack.write()
-        self.refused("received.meta: not stored IMPORTED, UNPROVEN and unarmed")
+        self.refused("received.meta: not stored IMPORTED, PROVEN and armed")
+
+    def test_receiver_armed_but_no_verdict(self):
+        self.pack.files["received.meta"] = (
+            "reprieve-meta: 1\n"
+            + "\n".join(case_lines("import", "IMPORTED, PROVEN", "yes", REQUEST))
+            + "\n"
+        ).encode()
+        self.pack.write()
+        self.refused("received.meta: no FATAL ALONE re-proof")
+
+    def test_receiver_verdict_not_fatal_alone(self):
+        self.pack.files["received.meta"] = (
+            "reprieve-meta: 1\n"
+            + "\n".join(
+                case_lines(
+                    "import", "IMPORTED, NOT REPRODUCED", "no", REQUEST,
+                    ("verdict: NOT REPRODUCED", "crashes: 0/3"),
+                )
+            )
+            + "\n"
+        ).encode()
+        self.pack.write()
+        self.refused("received.meta: not stored IMPORTED, PROVEN and armed")
+
+    def test_receiver_missing_minimised_binding(self):
+        self.pack.files["received.meta"] = (
+            "reprieve-meta: 1\n"
+            + "\n".join(
+                case_lines(
+                    "import", "IMPORTED, PROVEN", "yes", REQUEST,
+                    ("verdict: FATAL ALONE", "crashes: 3/3"),
+                )
+            )
+            + "\n"
+        ).encode()
+        self.pack.write()
+        self.refused("received.meta: no minimised-bytes")
+
+    def test_receiver_malformed_minimised_bytes(self):
+        self.pack.files["received.meta"] = (
+            "reprieve-meta: 1\n"
+            + "\n".join(
+                case_lines(
+                    "import", "IMPORTED, PROVEN", "yes", REQUEST,
+                    ("verdict: FATAL ALONE", "crashes: 3/3") + ("minimised-bytes: x",),
+                )
+            )
+            + "\n"
+        ).encode()
+        self.pack.write()
+        self.refused("received.meta: no minimised-bytes")
+
+    def test_receiver_minimised_digest_mismatch(self):
+        # A shorter form must have a different digest than the full request;
+        # here the shorter length is paired with the original request's digest.
+        self.pack.files["received.meta"] = (
+            "reprieve-meta: 1\n"
+            + "\n".join(
+                case_lines(
+                    "import", "IMPORTED, PROVEN", "yes", REQUEST,
+                    (
+                        "verdict: FATAL ALONE",
+                        "crashes: 3/3",
+                        f"minimised-bytes: {len(MINIMISED)}",
+                        "minimised-sha256: " + hashlib.sha256(REQUEST).hexdigest(),
+                    ),
+                )
+            )
+            + "\n"
+        ).encode()
+        self.pack.write()
+        self.refused("minimised.bin: its SHA-256 is not the one received.meta binds")
+
+    def test_receiver_minimised_longer_than_the_request(self):
+        self.pack.files["received.meta"] = (
+            "reprieve-meta: 1\n"
+            + "\n".join(
+                case_lines(
+                    "import", "IMPORTED, PROVEN", "yes", REQUEST,
+                    (
+                        "verdict: FATAL ALONE",
+                        "crashes: 3/3",
+                        f"minimised-bytes: {len(REQUEST) * 2}",
+                        "minimised-sha256: " + hashlib.sha256(MINIMISED).hexdigest(),
+                    ),
+                )
+            )
+            + "\n"
+        ).encode()
+        self.pack.write()
+        self.refused("received.meta: the minimised form is longer than the request")
+
+    def received_binding(self, minimised):
+        self.pack.files["received.meta"] = (
+            "reprieve-meta: 1\n"
+            + "\n".join(
+                case_lines(
+                    "import", "IMPORTED, PROVEN", "yes", REQUEST,
+                    (
+                        "verdict: FATAL ALONE",
+                        "crashes: 3/3",
+                        f"minimised-bytes: {len(minimised)}",
+                        "minimised-sha256: " + hashlib.sha256(minimised).hexdigest(),
+                    ),
+                )
+            )
+            + "\n"
+        ).encode()
+
+    def test_receiver_minimised_digest_malformed_or_missing(self):
+        for line in ("minimised-sha256: " + "AB" * 32, "minimised-sha256: " + "ab" * 31, None):
+            with self.subTest(line=line):
+                extra = ("verdict: FATAL ALONE", "crashes: 3/3", f"minimised-bytes: {len(MINIMISED)}")
+                if line is not None:
+                    extra += (line,)
+                self.pack.files["received.meta"] = (
+                    "reprieve-meta: 1\n"
+                    + "\n".join(case_lines("import", "IMPORTED, PROVEN", "yes", REQUEST, extra))
+                    + "\n"
+                ).encode()
+                self.pack.write()
+                self.refused("received.meta: no minimised-sha256")
+
+    def test_minimised_bytes_not_signed(self):
+        self.pack.write(names=[n for n in verify.FILES if n != "minimised.bin"])
+        self.refused("MANIFEST: lists")
+
+    def test_minimised_bytes_shorter_than_bound(self):
+        self.pack.files["minimised.bin"] = MINIMISED[:-1]
+        self.pack.write()
+        self.refused(f"minimised.bin: {len(MINIMISED) - 1} bytes, but received.meta binds {len(MINIMISED)}")
+
+    def test_minimised_bytes_differ_from_bound(self):
+        # same length, still the request with bytes removed, but not the bound bytes
+        self.pack.files["minimised.bin"] = REQUEST[1 : len(MINIMISED) + 1]
+        self.pack.write()
+        self.refused("minimised.bin: its SHA-256 is not the one received.meta binds")
+
+    def test_minimised_bytes_not_from_the_request(self):
+        other = b"\xff" * len(MINIMISED)
+        self.received_binding(other)
+        self.pack.files["minimised.bin"] = other
+        self.pack.write()
+        self.refused("minimised.bin: not the request with bytes removed")
+
+    def test_unreduced_minimised_form_verifies(self):
+        self.received_binding(REQUEST)
+        self.pack.files["minimised.bin"] = REQUEST
+        self.pack.write()
+        self.verdict()
+
+    def test_shorter_minimised_form_verifies(self):
+        # every other byte: shorter, so another digest, and still the request with bytes removed
+        self.received_binding(REQUEST[::2])
+        self.pack.files["minimised.bin"] = REQUEST[::2]
+        self.pack.write()
+        self.verdict()
+
+    def said(self):
+        lines = []
+        verify.verify(self.pack.dir, self.pack.roster, say=lines.append)
+        return "\n".join(lines)
+
+    def test_unreduced_minimised_form_is_called_unreduced(self):
+        self.received_binding(REQUEST)
+        self.pack.files["minimised.bin"] = REQUEST
+        self.pack.write()
+        out = self.said()
+        self.assertIn("unreduced (the whole request)", out)
+        self.assertNotIn("bytes removed", out)
+
+    def test_shorter_minimised_form_names_the_bytes_removed(self):
+        self.received_binding(REQUEST[::2])
+        self.pack.files["minimised.bin"] = REQUEST[::2]
+        self.pack.write()
+        removed = len(REQUEST) - len(REQUEST[::2])
+        self.assertIn(f"the request with {removed} bytes removed", self.said())
+
+    def test_receiver_fatal_alone_with_two_of_three_crashes(self):
+        self.pack.files["received.meta"] = (
+            "reprieve-meta: 1\n"
+            + "\n".join(
+                case_lines(
+                    "import", "IMPORTED, PROVEN", "yes", REQUEST,
+                    ("verdict: FATAL ALONE", "crashes: 2/3") + minimised_lines(),
+                )
+            )
+            + "\n"
+        ).encode()
+        self.pack.write()
+        self.refused("received.meta: no FATAL ALONE re-proof with 3/3 clean-start crashes")
+
+    def test_minimised_length_zero(self):
+        self.received_binding(b"")
+        self.pack.files["minimised.bin"] = b""
+        self.pack.write()
+        self.refused("received.meta: minimised-bytes out of range")
 
     def test_receiver_signature_by_another_key(self):
         self.pack.herd(receiver_key=Ed25519PrivateKey.generate())

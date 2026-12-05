@@ -22,7 +22,7 @@ RUN=$SRC/evidence/runs/$NAME
 bash "$SRC/build/build_evidence.sh"
 ssh $SSHOPT -p "$PORT" "$GUEST" "cd $GDIR; rm -rf $GDIR/evidence-out; sh evidence_guest.sh $GDIR $GDIR/evidence-out"
 mkdir -p "$RUN/pack"
-for f in demo.txt case.meta request.bin export.case reprieved.log herd.up herd.down received.meta MANIFEST MANIFEST.sig; do
+for f in demo.txt case.meta request.bin export.case reprieved.log herd.up herd.down received.meta minimised.bin MANIFEST MANIFEST.sig; do
     scp $SSHOPT -P "$PORT" "$GUEST:$GDIR/evidence-out/pack/$f" "$RUN/pack/" >/dev/null
 done
 scp $SSHOPT -P "$PORT" "$GUEST:$GDIR/evidence-out/roster" "$RUN/roster" >/dev/null

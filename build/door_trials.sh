@@ -120,8 +120,20 @@ if [ "$PHASE" = door ]; then
 
   check "hit-and-run sender, new poison: service dies" lost $(send poison-05.id3 100)
   died; check "  exit status" 139 $STATUS
-  check "  case 1 route" ledger "$(key 1 route)"
-  check "  case 1 sender unknown (sender gone)" unknown "$(key 1 sender-uid)"
+  # The hit-and-run sender exits 100us after it sends; on the TCG guest it is
+  # sometimes still REPLY-blocked and readable when the supervisor walks the
+  # clients. Then client is the honest route and the sender it read is named
+  # (the trial sender); otherwise the sender is gone and ledger names no one.
+  # The route and the sender must agree either way.
+  case1_route=$(key 1 route); case1_sender=$(key 1 sender-uid)
+  case1_ok=no
+  if route_matches_sender "$case1_route" "$case1_sender"; then
+    case1_ok=yes
+    # A client-routed hit-and-run names the trial sender, and no one else.
+    [ "$case1_route" != client ] || [ "$case1_sender" = "$R_SEND_UID" ] || case1_ok=no
+  fi
+  echo "  case 1 route $case1_route, sender-uid $case1_sender"
+  check "  case 1 route matches the sender it names" yes "$case1_ok"
   check "  case 1 armed" yes "$(key 1 armed)"
   start_svc radio_rm
   hitrun_n 5 poison-05.id3; check "same poison, hit-and-run again: service alive after" 5 $alive

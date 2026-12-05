@@ -112,7 +112,7 @@ static pid_t spawn_copy(void) {
         }
         char arg_dev[80];
         snprintf(arg_dev, sizeof(arg_dev), "dev=%s", devname);
-        char *argv[] = {exe_path, arg_dev, NULL};
+        char *argv[] = {exe_path, arg_dev, "nodoor", NULL};
         /* No core dump: a faulting copy must die by its signal, not fire the
          * system coredump event, which reprieved (the dumper-slot holder) would
          * otherwise intercept and could mistake for a real service fault. */

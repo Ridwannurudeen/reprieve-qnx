@@ -1273,7 +1273,7 @@ static void handle_case(int c, pid64_t dead) {
     } else if (candidates > 1) {
         dprintf(fd, "  client route ambiguous: %d clients REPLY-blocked\n", candidates);
     }
-    if (candidates != 1) {
+    if (candidates != 1 || route == NULL) {
         rec.sender_known = false;
     }
     if (route == NULL) {

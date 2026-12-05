@@ -126,6 +126,13 @@ used() { grep -o '[0-9]* of 64 slots used' "$LOG" | tail -1 | sed 's/ of .*//'; 
 subs() { c=$(grep -c "door: pid $1 subscribed" "$LOG" 2>/dev/null); echo "${c:-0}"; }
 regs() { c=$(grep -c "service: pid $1 registered" "$LOG" 2>/dev/null); echo "${c:-0}"; }
 maps() { c=$(grep -c '' /proc/$1/pmap 2>/dev/null); echo "${c:-0}"; }
+# A digest the checks compare: the value, or for a missing one a marker that
+# names it (and the message on stderr), so two missing values never match.
+need() { # $1 what, $2 value
+  if [ -n "$2" ] && [ "$2" != unknown ]; then echo "$2"; else echo "hardening: missing $1" >&2; echo "missing:$1"; fi
+}
+# Both service digests of the executable-digest section are known.
+digests_known() { case "$running $replaced" in *missing:*) return 1 ;; esac; }
 
 # Plain mode on purpose: its door subscription happens on the first request, so
 # the file is already replaced when the supervisor would read the path - the
@@ -147,18 +154,23 @@ check "  case 0 armed" yes "$(key 0 armed)"
 stop_svc
 start_svc radio_rm
 send good.id3 -1 > /dev/null
-running=$(digest $SVC)
+check "the running service subscribed to the door once" 1 "$(subs $SVC)"
+running=$(need "the running service's door digest" "$(digest $SVC)")
 stop_svc
 start_svc swap/radio_rm
 send good.id3 -1 > /dev/null
-replaced=$(digest $SVC)
+check "the replaced service subscribed to the door once" 1 "$(subs $SVC)"
+replaced=$(need "the replaced service's door digest" "$(digest $SVC)")
 stop_svc
-check "a service running those same bytes digests the same way" "$running" "$(key 0 binary-sha256)"
-check "  and the replaced file is a different program" differs   "$([ "$replaced" != "$running" ] && echo differs || echo same)"
+check "the door recorded a digest for each plain service" yes \
+  "$(digests_known && echo yes || echo no)"
+check "a service running those same bytes digests the same way" "$running" "$(need "case 0's binary-sha256" "$(key 0 binary-sha256)")"
+check "  and the replaced file is a different program" differs \
+  "$(if digests_known; then [ "$replaced" != "$running" ] && echo differs || echo same; else echo missing; fi)"
 start_svc swap/radio_rm
 check "the poison under the replaced bytes: not refused (a different program)" lost "$(send poison-11.id3 -1)"
 died
-check "  its own case is bound to those bytes" "$replaced" "$(key 1 binary-sha256)"
+check "  its own case is bound to those bytes" "$replaced" "$(need "case 1's binary-sha256" "$(key 1 binary-sha256)")"
 start_svc swap/radio_rm
 send_n 3 poison-11.id3 -1
 check "restarted on the replaced bytes: refused" 3 $refused
@@ -311,13 +323,15 @@ stop_svc
 
 echo "== the ledger registration after a supervisor restart"
 start_sup fresh
-start_svc radio_rm ledger
+start_svc radio_rm ledger ackfirst
 svc=$SVC
 send good.id3 -1 > /dev/null
 stop_sup
 start_sup
 sleep 0.5
-check "a hit-and-run poison after the restart" lost "$(send poison-14.id3 100)"
+# ackfirst answers the poison before the parse, so its sender is gone before
+# the service faults: the restarted supervisor must read the ledger slot.
+check "a poison after the restart, answered then fatal" ok "$(send poison-14.id3 -1)"
 died
 check "  the new supervisor has the ledger registration" 2 "$(grep -c "service: pid $svc registered" $LOG)"
 check "  recovered via the ledger, so it can read the slots" ledger "$(key 0 route)"
@@ -345,9 +359,11 @@ sleep 0.3
 check "70 kill-and-restart cycles: the table stays small" 0 \
   "$([ "$(used)" -le 2 ] && echo 0 || echo "$(used)")"
 check "  every one of the 71 deaths freed a slot" 71 "$(grep -c 'died; slot freed' $LOG)"
-start_svc radio_rm ledger
+start_svc radio_rm ledger ackfirst
 check "a service still registers" yes "$(alive $SVC)"
-check "a crash after them still recovers via the ledger" lost "$(send poison-17.id3 100)"
+# ackfirst answers the poison before the parse, so its sender is gone before
+# the service faults: the crash still recovers through the ledger slot.
+check "a crash after them still recovers via the ledger" ok "$(send poison-17.id3 -1)"
 died
 check "  its case says ledger" ledger "$(key 0 route)"
 check "  and is armed" yes "$(key 0 armed)"

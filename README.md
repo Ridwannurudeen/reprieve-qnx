@@ -87,7 +87,9 @@ request into a ledger slot the supervisor reads instead.
 Stretch goals now built:
 
 - **Two-vehicle fleet in QEMU.** One vehicle's case reaches the other over signed
-  messages from a pinned roster. The receiver stores it `IMPORTED, UNPROVEN`.
+  messages from a pinned roster. The receiver stores it `IMPORTED, UNPROVEN`; on
+  the plain image it then re-proves the case on its own copy and arms it only on
+  a FATAL ALONE verdict (on the enforcing image it stays unproven for now).
 - **In-place rewind, opt-in.** The service survives the fatal request in the same
   process, with every client still connected, and that one request gets `EBADMSG`.
   When it cannot rewind safely, it says so and restarts once.

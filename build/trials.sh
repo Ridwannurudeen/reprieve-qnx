@@ -69,13 +69,28 @@ trial() { # $1 label, $2 mode(""/ledger), $3 tag stem, $4 delay_us, $5 ""/devctl
       if cmp -s "$f" "$t"; then same=$((same+1)); break; fi
     done
   done
+  # Classify each case by what the supervisor saw: a client route read the
+  # request from a still-alive sender and names it; a ledger route means the
+  # sender was gone and names no one. Count the cases where they contradict.
+  badclass=0
+  for m in "$SPOOL"/case-*.meta; do
+    [ -f "$m" ] || continue
+    rt=$(sed -n 's/^route: //p' "$m")
+    su=$(sed -n 's/^sender-uid: //p' "$m")
+    route_matches_sender "$rt" "$su" || badclass=$((badclass+1))
+  done
   printf '%s | trials %2s | SIGSEGV %2s | cases %2s | client %2s | ledger %2s | lost %2s | byte-identical %2s | refused %2s\n' \
     "$1" "$6" "$crashed" "${cases:-0}" "${cl:-0}" "${lg:-0}" "${lost:-0}" "$same" "$refused"
   check "  independent SIGSEGV count" "$6" "$crashed"
   check "  one case per crash" "$6" "$cases"
   if [ "$2" = ledger ]; then
-    check "  recovered via ledger" "$6" "$lg"
-    check "  no client-route recovery" 0 "$cl"
+    # A hit-and-run sender exits 100us after it sends; on the TCG guest it is
+    # usually gone when the supervisor walks the clients, but sometimes it is
+    # still REPLY-blocked and readable. Then client is the honest route and the
+    # sender is named; either way the request is recovered byte-identically, so
+    # assert client + ledger and internal consistency, not one specific route.
+    check "  every request recovered (client or ledger)" "$6" "$((cl + lg))"
+    check "  route matches the sender that was readable" 0 "$badclass"
   else
     check "  recovered via client" "$6" "$cl"
     check "  no ledger-route recovery" 0 "$lg"
@@ -83,6 +98,17 @@ trial() { # $1 label, $2 mode(""/ledger), $3 tag stem, $4 delay_us, $5 ""/devctl
   check "  no lost requests" 0 "$lost"
   check "  recovered bytes match sent tags" "$6" "$same"
   check "  no previously unseen poison refused" 0 "$refused"
+  # A case that is not armed (or bound to an unknown executable) means the door
+  # never saw the service subscribe: the door is dead. Count only the cases that
+  # are armed and bound to a real digest, and require one per crash.
+  armed=0
+  for m in "$SPOOL"/case-*.meta; do
+    [ -f "$m" ] || continue
+    a=$(sed -n 's/^armed: //p' "$m")
+    b=$(sed -n 's/^binary-sha256: //p' "$m")
+    [ "$a" = yes ] && [ -n "$b" ] && [ "$b" != unknown ] && armed=$((armed+1))
+  done
+  check "  every case armed, bound to a known executable" "$6" "$armed"
 }
 
 echo "== sanity: a good tag through /dev/radio, write then devctl, service stays up"

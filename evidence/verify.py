@@ -28,6 +28,7 @@ FILES = (
     "herd.up",
     "herd.down",
     "received.meta",
+    "minimised.bin",
 )
 FILE_MAX = 1 << 20
 CASE_MAX = 270336  # REPRIEVE_CASE_FILE_MAX
@@ -327,16 +328,65 @@ def verify(pack, roster, say=print):
     received = parse_meta(data["received.meta"], "received.meta")
     require(
         received.get("origin") == "import"
-        and received.get("status") == "IMPORTED, UNPROVEN"
-        and received.get("armed") == "no",
-        "received.meta: not stored IMPORTED, UNPROVEN and unarmed",
+        and received.get("status") == "IMPORTED, PROVEN"
+        and received.get("armed") == "yes",
+        "received.meta: not stored IMPORTED, PROVEN and armed",
+    )
+    require(
+        received.get("verdict") == "FATAL ALONE" and received.get("crashes") == "3/3",
+        "received.meta: no FATAL ALONE re-proof with 3/3 clean-start crashes",
     )
     for k in ("request-sha256", "binary-sha256", "request-bytes"):
         require(
             received.get(k) == meta.get(k), f"received.meta: {k} differs from the exported case"
         )
+    # item 3 arms the door on the minimised bytes, not on the full request, so
+    # the signed record must bind the minimised artifact's length and digest,
+    # and the signed pack carries those bytes. The minimiser only removes bytes,
+    # so the form is the request or the request with bytes removed (its bounded
+    # search may remove none); when shorter, it has another SHA-256.
+    min_bytes = received.get("minimised-bytes")
+    min_sha = received.get("minimised-sha256")
+    require(
+        re.fullmatch(r"[0-9]{1,9}", min_bytes or "") is not None,
+        "received.meta: no minimised-bytes (the armed record must bind the minimised length)",
+    )
+    require(
+        re.fullmatch(r"[0-9a-f]{64}", min_sha or "") is not None,
+        "received.meta: no minimised-sha256 (the armed record must bind the minimised digest)",
+    )
+    require(
+        1 <= int(min_bytes) <= REQUEST_MAX,
+        "received.meta: minimised-bytes out of range",
+    )
+    require(
+        int(min_bytes) <= int(received["request-bytes"]),
+        "received.meta: the minimised form is longer than the request",
+    )
+    minimised = data["minimised.bin"]
+    require(
+        len(minimised) == int(min_bytes),
+        f"minimised.bin: {len(minimised)} bytes, but received.meta binds {min_bytes}",
+    )
+    require(
+        hashlib.sha256(minimised).hexdigest() == min_sha,
+        "minimised.bin: its SHA-256 is not the one received.meta binds",
+    )
+    rest = iter(request)
+    require(
+        all(b in rest for b in minimised),
+        "minimised.bin: not the request with bytes removed",
+    )
+    removed = len(request) - len(minimised)
+    form = (
+        "unreduced (the whole request)"
+        if removed == 0
+        else f"the request with {removed} bytes removed"
+    )
     say(
-        "PASS  the receiving unit's record: IMPORTED, UNPROVEN, not armed, same request and executable"
+        "PASS  the receiving unit's record: re-proved FATAL ALONE (3/3) and armed; "
+        f"bound to the {min_bytes}-byte minimised form in minimised.bin "
+        f"(sha256 {min_sha[:16]}...), {form}"
     )
 
     sender, receiver, size = check_herd(data["herd.up"], data["herd.down"], keys)
@@ -369,11 +419,12 @@ def main():
         "VERIFIED. Not proven by this pack: that the encrypted body is export.case (the session key never"
     )
     print(
-        "leaves the two units), that the receiving unit's record came from that body, or that the request"
+        "leaves the two units), or that the receiving unit's record came from that body. The record"
     )
     print(
-        "would kill the service again. The case is UNPROVEN: one unit saw it in flight when the service died."
+        "claims a FATAL ALONE re-proof and arming; checking that claim means re-running the re-proof,"
     )
+    print("which needs the QNX target.")
     return 0
 
 

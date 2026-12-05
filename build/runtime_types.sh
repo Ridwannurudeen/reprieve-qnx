@@ -29,3 +29,16 @@ if [ -e /proc/boot/reprieve-policy ] || [ -e .reprieve-typed ]; then
         R_PROBE='on -T reprieve_probe_t -u 1013:1013'
     fi
 fi
+
+# A local case's route and the sender it names must agree: a client route read
+# the request from a still-alive, REPLY-blocked sender and names it, while a
+# ledger route means the sender was gone (or its memory unreadable) and names no
+# one. Returns 0 when they agree, 1 when they contradict. A route other than
+# client or ledger (e.g. "none") is not a sender classification here.
+route_matches_sender() { # $1 route, $2 sender-uid
+    case "$1" in
+        client) [ "$2" != unknown ] ;;
+        ledger) [ "$2" = unknown ] ;;
+        *) return 0 ;;
+    esac
+}

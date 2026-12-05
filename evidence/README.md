@@ -14,7 +14,8 @@ and the `cryptography` package. It needs no QNX SDK and no QNX target.
 | `export.case` | the same case exported from `/dev/reprieve/cases/0` |
 | `reprieved.log` | unit-a's supervisor log for the run |
 | `herd.up`, `herd.down` | both byte streams of the Herd transfer of that case from unit-a to unit-b, kept by a relay |
-| `received.meta` | unit-b's record of the case it imported |
+| `received.meta` | unit-b's record of the case it imported, re-proved and armed |
+| `minimised.bin` | the minimised bytes unit-b's re-proof found and armed on |
 | `MANIFEST`, `MANIFEST.sig` | the SHA-256 of every file above, signed by unit-a's Herd key |
 
 The run (`build/evidence_guest.sh`): on one QEMU guest, unit-a runs `reprieved`
@@ -22,7 +23,12 @@ and `/dev/radio`. A good tag passes, the poison kills the service once, the
 restarted service refuses the same bytes at the door, and a good tag still
 passes. Then a second supervisor on an empty spool on the same guest, standing
 for a second unit (unit-b), receives the case over the Herd on loopback and
-stores it `IMPORTED, UNPROVEN`. unit-a seals the pack with `tools/evidence_sign`.
+stores it `IMPORTED, UNPROVEN`. unit-b then re-proves it on its own copy of the
+executable: three clean starts each crash under the request (`FATAL ALONE`,
+`3/3`), the request is minimised to the shortest still-crashing form the
+bounded search finds (it may be the whole request), and the case is armed on
+both: `IMPORTED, PROVEN`, `armed: yes`. unit-a seals the pack
+with `tools/evidence_sign`.
 
 ## Verify a pack
 
@@ -62,8 +68,14 @@ python3 -m unittest discover -s evidence -p 'test_*.py'
   roster pins as `active`. Each signature covers this connection's nonce, both
   names and both ephemeral keys. The sender is the unit that sealed the pack,
   and the encrypted body is exactly `export.case`'s length.
-- **The receiver did not arm it:** unit-b's record is `IMPORTED, UNPROVEN`,
-  `armed: no`, with the same request and executable digests.
+- **The receiver armed it only after a re-proof:** unit-b's record is
+  `IMPORTED, PROVEN`, `armed: yes`, with `verdict: FATAL ALONE` and
+  `crashes: 3/3`, and the same request and executable digests as the exported
+  case. A record without that verdict, or not armed, fails. The record binds
+  the length and SHA-256 of the minimised bytes it armed on; `minimised.bin`
+  must have exactly that length and digest, and must be the request or the
+  request with bytes removed; when shorter, it has another digest. The
+  verifier says which: unreduced, or how many bytes were removed.
 
 ## What it does not prove
 
@@ -73,11 +85,13 @@ python3 -m unittest discover -s evidence -p 'test_*.py'
 - **Anything a dishonest sealer could not also write.** The signature says which
   unit's key sealed the pack, not that the run happened as `demo.txt` says. The
   log, the records and the transcript of a run are only as true as that unit.
-- **That the request kills the service again.** The case is `UNPROVEN`: one unit
-  saw this request in flight when the service died. Re-proving a case before it
-  is armed is designed but not built. To check the request against a build
-  yourself, `tools/case_to_test.py` turns the case into a regression test (see
-  `docs/BUILD.md`).
+- **That the request kills the service again.** unit-a's case is
+  `LOCAL, UNPROVEN`: one unit saw this request in flight when the service died.
+  unit-b's record says its re-proof crashed three clean starts, but the pack
+  holds that record, not the run: it is only as true as the units. Checking it
+  means re-running the re-proof on the QNX target. To check the request against
+  a build yourself, `tools/case_to_test.py` turns the case into a regression
+  test (see `docs/BUILD.md`).
 - **Which executable it was.** `binary-sha256` is the digest of the running
   code, as the supervisor read it from the process. It is not a published
   binary, and this repository publishes none.

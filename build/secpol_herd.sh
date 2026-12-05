@@ -1,5 +1,7 @@
 #!/bin/sh
-# One guest, two fleet identities: authenticated export and unarmed import.
+# One guest, two fleet identities: authenticated export and re-proved import.
+# On the plain image the import re-proves FATAL ALONE and arms (item 3); on an
+# enforcing image the confined re-proof is R1b and the import stays unproven.
 # Usage: sh secpol_herd.sh <deployed directory>
 DIR=$1
 cd "$DIR" || exit 1
@@ -139,13 +141,35 @@ check "receiver authenticated sender and imported its case" 1 "$(grep -c 'as sen
 cat /dev/reprieve/cases/0 > herd-import.case
 check "imported case is readable" 0 "$?"
 check "receiver assigned import origin" 'origin: import' "$(grep '^origin:' herd-import.case)"
-check "receiver assigned unproven status" 'status: IMPORTED, UNPROVEN' "$(grep '^status:' herd-import.case)"
-check "import did not arm the door" 'armed: no' "$(grep '^armed:' herd-import.case)"
+check "receiver supervisor recorded the unproven import" 1 \
+    "$(grep -c 'import: stored as case-0, IMPORTED, UNPROVEN, not armed' "$SPOOL/receiver/reprieved.log")"
+if [ "$REPRIEVE_TYPED" = 0 ]; then
+    # Plain image: item 3 re-proves the received case on the receiver's own
+    # copy and arms it on the FATAL ALONE verdict. The minimiser's clean starts
+    # take tens of seconds; the budget mirrors build/door_trials.sh.
+    k=0; while [ -z "$(grep '^verdict: ' "$SPOOL/receiver/case-0.meta" 2>/dev/null)" ] && [ $k -lt 450 ]; do
+        sleep 0.2; k=$((k+1))
+    done
+    cat /dev/reprieve/cases/0 > herd-import.case
+    check "receiver re-proved the poison" 'verdict: FATAL ALONE' "$(grep '^verdict:' herd-import.case)"
+    check "receiver assigned proven status" 'status: IMPORTED, PROVEN' "$(grep '^status:' herd-import.case)"
+    check "import armed the door" 'armed: yes' "$(grep '^armed:' herd-import.case)"
+else
+    # Enforcing image: the confined re-proof is R1b; for now the import stays
+    # unproven and unarmed. Read the record only once the supervisor's log says
+    # how its re-proof ended, or that none was started.
+    k=0
+    while ! grep -q -e "case-0: .*armed\$" -e "case-0: .*left unproven\$" -e "faulted; case-0 left unproven" \
+        "$SPOOL/receiver/reprieved.log" 2>/dev/null && [ "$k" -lt 450 ]; do
+        sleep 0.2; k=$((k+1))
+    done
+    cat /dev/reprieve/cases/0 > herd-import.case
+    check "receiver assigned unproven status" 'status: IMPORTED, UNPROVEN' "$(grep '^status:' herd-import.case)"
+    check "import did not arm the door" 'armed: no' "$(grep '^armed:' herd-import.case)"
+fi
 check "import preserved the request digest" "$(grep '^request-sha256:' "$KEYS/export.case")" \
     "$(grep '^request-sha256:' herd-import.case)"
 check "import persisted the exact poison" same "$(cmp -s "$SPOOL/receiver/case-0.bin" poison.id3 && echo same)"
-check "receiver supervisor recorded one unarmed import" 1 \
-    "$(grep -c 'import: stored as case-0, IMPORTED, UNPROVEN, not armed' "$SPOOL/receiver/reprieved.log")"
 check "receiver has exactly one case" 1 "$(ls /dev/reprieve/cases | wc -l | tr -d ' ')"
 kill -TERM "$HERD"
 wait "$HERD"

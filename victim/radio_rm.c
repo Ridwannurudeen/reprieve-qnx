@@ -9,7 +9,7 @@
  * rewinds and the last title/artist, for the head unit.
  * Single-threaded dispatch loop.
  *
- * Usage: radio_rm [ledger] [rewind[=budget]] [ucontext] [ackfirst]
+ * Usage: radio_rm [ledger] [rewind[=budget]] [ucontext] [ackfirst] [nodoor] [dev=<path>]
  *   rewind    survive a fatal request in the same process (libreprieve rewind,
  *             needs ledger): the sender gets EBADMSG, clients stay connected, and
  *             the service exits cleanly for its launcher to restart once no
@@ -19,6 +19,9 @@
  *   ackfirst  answer each write() before parsing it, as a service that
  *             acknowledges early does; the reply closes the rewind window, so a
  *             fault in the parse crashes as without rewind.
+ *   nodoor    do not consult the Reprieve door. Only the re-proof copy
+ *             (reprieve-repro) passes this, so it reaches the bare parse path
+ *             and never subscribes a second entry for the binary.
  */
 #include <errno.h>
 #include <stdint.h>
@@ -39,6 +42,7 @@ static reprieve_slot_t ledger;
 
 static unsigned char plain[REPRIEVE_REQUEST_MAX];
 static int use_ledger;
+static int no_door; /* the re-proof copy opts out of the door explicitly */
 static int ack_first;
 static const char *mnt_path = "/dev/radio";
 
@@ -98,10 +102,9 @@ static int radio_write(resmgr_context_t *ctp, io_write_t *msg, RESMGR_OCB_T *ocb
     if (use_ledger) {
         ledger.len = (uint32_t)got;
     }
-    /* The door is part of the ledger service. A bare copy (dev= only, no
-     * ledger) is what reprieve-repro spawns to re-prove a request: it must
-     * reach the real parse path, not subscribe to the door. */
-    long refusing = use_ledger ? reprieve_door_check(buf, (size_t)got) : -1;
+    /* The door is checked by default; only the re-proof copy, which must reach
+     * the real parse path and leak no service entry, opts out with "nodoor". */
+    long refusing = no_door ? -1 : reprieve_door_check(buf, (size_t)got);
     if (refusing != -1) {
         report.refused++;
         report.refused_case = (int32_t)refusing;
@@ -153,10 +156,8 @@ static int radio_devctl(resmgr_context_t *ctp, io_devctl_t *msg, RESMGR_OCB_T *o
     if (use_ledger) {
         ledger.len = (uint32_t)got;
     }
-    /* The door is part of the ledger service. A bare copy (dev= only, no
-     * ledger) is what reprieve-repro spawns to re-prove a request: it must
-     * reach the real parse path, not subscribe to the door. */
-    long refusing = use_ledger ? reprieve_door_check(buf, (size_t)got) : -1;
+    /* The door is checked by default; only the re-proof copy opts out ("nodoor"). */
+    long refusing = no_door ? -1 : reprieve_door_check(buf, (size_t)got);
     if (refusing != -1) {
         report.refused++;
         report.refused_case = (int32_t)refusing;
@@ -184,10 +185,12 @@ int main(int argc, char **argv) {
             rewind_flags |= REPRIEVE_REWIND_UCONTEXT;
         } else if (strcmp(argv[i], "ackfirst") == 0) {
             ack_first = 1;
+        } else if (strcmp(argv[i], "nodoor") == 0) {
+            no_door = 1;
         } else if (strncmp(argv[i], "dev=", 4) == 0) {
             mnt_path = argv[i] + 4;
         } else {
-            fprintf(stderr, "usage: radio_rm [ledger] [rewind[=budget]] [ucontext] [ackfirst] [dev=<path>]\n");
+            fprintf(stderr, "usage: radio_rm [ledger] [rewind[=budget]] [ucontext] [ackfirst] [nodoor] [dev=<path>]\n");
             return 2;
         }
     }

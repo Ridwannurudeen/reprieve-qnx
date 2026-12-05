@@ -6,13 +6,18 @@
 # The guest is build/build_secpol_image.sh's image for that mode (plain is its
 # baseline image), moved with REPRIEVE_SECPOL_VM, REPRIEVE_SECPOL_PORT and
 # REPRIEVE_SECPOL_MEM; private logs stay on the host in $REPRIEVE_WORK.runs.
+# Each image states what it supports for an imported case, and each mode
+# requires its own: plain re-proves and arms (a poison PROVEN and armed, a
+# harmless case declined); an enforcing image does not support re-proof arming
+# yet (imports stay UNPROVEN and unarmed). A guest that states anything else
+# fails before any trial runs.
 set -euo pipefail
 
 MODE=${1:-}
 ROUNDS=${2:-3}
 case "$MODE" in
-    plain) IMAGE=baseline; PORT=2227 ;;
-    secure|test-secure) IMAGE=$MODE; PORT=2223 ;;
+    plain) IMAGE=baseline; PORT=2227; REPROOF=armed ;;
+    secure|test-secure) IMAGE=$MODE; PORT=2223; REPROOF=unsupported ;;
     *) echo "usage: $0 plain|secure|test-secure [rounds]" >&2; exit 2 ;;
 esac
 [[ "$ROUNDS" =~ ^[1-9][0-9]*$ ]] || { echo 'rounds must be a positive integer' >&2; exit 2; }
@@ -60,10 +65,18 @@ check_audit() {
     fi
 }
 
+# The guest's own statement of what this image supports for an imported case.
+check_reproof() {
+    guest "sh $GDIR/antidote_trials.sh $GDIR status" | tee "$LOGDIR/$1.log"
+    grep -qx "re-proof arming: $REPROOF" "$LOGDIR/$1.log" ||
+        { echo "$MODE trials require an image that states re-proof arming: $REPROOF" >&2; exit 1; }
+}
+
 checks() { grep -E ' \| (PASS|FAIL)$' "$LOGDIR/$1.log" || true; }
 
 verify_image initial-policy
 run_log build bash "$SRC/build/build_antidote.sh"
+check_reproof status
 for ((round=1; round<=ROUNDS; round++)); do
     echo "=== antidote $MODE round $round of $ROUNDS"
     clear_audit
@@ -82,7 +95,8 @@ run_log sync guest sync
 run_log stop bash "$SRC/build/build_secpol_image.sh" stop "$IMAGE"
 run_log boot bash "$SRC/build/build_secpol_image.sh" boot "$IMAGE"
 verify_image reboot-policy
+check_reproof reboot-status
 clear_audit
 run_log after-reboot guest "sh $GDIR/antidote_trials.sh $GDIR after-reboot"
 check_audit after-reboot-audit
-echo "All $ROUNDS $MODE rounds passed with identical checks ($(checks round-1 | wc -l) each), and the state held across a reboot; logs: $LOGDIR"
+echo "All $ROUNDS $MODE rounds passed with identical checks ($(checks round-1 | wc -l) each), and the state held across a reboot; re-proof arming: $REPROOF; logs: $LOGDIR"

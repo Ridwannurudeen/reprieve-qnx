@@ -842,8 +842,11 @@ The verdict is FATAL ALONE (N/N), STATE-DEPENDENT (some), or NOT REPRODUCED
 (none). With `-min`, a FATAL ALONE request is delta-debugged to the smallest
 still-crashing input the bounded search finds and written to
 `<request.bin>.min`. It runs in its own process, so it never stalls the
-supervisor's dumper slot, and the copy mounts a private device so it never
-touches the live `/dev/radio` (see `victim/radio_rm.c`, `dev=<path>`).
+supervisor's dumper slot. Each copy is started as `<exe> dev=<path> nodoor`:
+it mounts a private device so it never touches the live `/dev/radio`, and it
+does not consult the door, so a request already armed still reaches the parse
+path (see `victim/radio_rm.c`, `dev=<path>` and `nodoor`). A service that is
+re-proved must accept both words.
 
 What this is for: an imported case (item 5) is armed only after a FATAL ALONE
 re-proof on this machine, and a fixed build's refusal can be said to retire only
