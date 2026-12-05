@@ -1,1 +1,6 @@
 * text=auto eol=lf
+# Signed evidence: every byte as sealed, never converted
+evidence/packs/** -text -whitespace
+evidence/fleet-pins.json -text
+# git archive substitutes the archiving commit into this file
+build/COMMIT export-subst

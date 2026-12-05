@@ -1,0 +1,7 @@
+role: origin. reprieved and /dev/radio (radio_rm ledger) on a fresh boot
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send poison.id3: lost: radio_rm_write: write failed: No such process
+the service exited with status 139
+send poison.id3: refused: radio_rm_write: write failed: Bad message
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+the operator signed case 0 as the antidote (sequence 1) and a harmless case (sequence 2)

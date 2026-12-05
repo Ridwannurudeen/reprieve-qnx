@@ -1,6 +1,7 @@
 #!/bin/sh
 # Reprieve campaign trials (R2), run inside the QNX guest. Counts only.
 # Usage: sh campaign_trials.sh <dir> <n>
+#        sh campaign_trials.sh <dir> <n> armed <spool>
 #
 # The campaign: n sends of the same poison (poison.id3), each between two good
 # tags (good.id3), against three arms. Each arm starts a fresh service under the
@@ -13,6 +14,18 @@
 #            the restarted service refuses every later copy at the door
 #   rewind   radio_rm ledger rewind under reprieved: the first poison is rewound
 #            in the same process, every later copy is refused at the door
+# With "armed <spool>" only one arm runs instead (build/run_fleet_capture.sh):
+#   armed    radio_rm ledger under reprieved started on a copy of a unit's own
+#            spool, whose case for this poison is already armed (its own crash,
+#            or an antidote it re-proved): every poison is refused at the door,
+#            none crashes the service, and no new case is recorded. The
+#            restarted supervisor re-arms the door from the spool's records;
+#            its CAMPAIGN line adds armed_cases= (armed records in the spool)
+#            and rearmed= (door entries the supervisor re-armed from them).
+#            The arm keeps every send as a line "send <tag>: ok|refused|lost:
+#            <the writer's own line>" in <dir>/campaign-sends.txt, and the
+#            supervisor's log in <dir>/campaign-reprieved.log, for the fleet
+#            capture to seal.
 # Crashes come from the loop's exit log (139 = SIGSEGV), refusals and rewinds
 # from the service's own status as the head unit read it last, good tags from
 # what each sender was told. Each send waits until the service is back before
@@ -26,13 +39,19 @@
 # build/run_campaign.sh parses.
 DIR=$1
 N=$2
+SEED=
 cd "$DIR" || exit 1
 . ./runtime_types.sh
 if [ "$REPRIEVE_TYPED" = 1 ]; then
   echo 'campaign trials run on the plain image only' >&2
   exit 2
 fi
-case "$N" in ''|*[!0-9]*|0) echo 'usage: sh campaign_trials.sh <dir> <n>, n >= 1' >&2; exit 2 ;; esac
+case "$N" in ''|*[!0-9]*|0) echo 'usage: sh campaign_trials.sh <dir> <n> [armed <spool>], n >= 1' >&2; exit 2 ;; esac
+if [ $# -gt 2 ]; then
+  [ $# = 4 ] && [ "$3" = armed ] && [ -d "$4" ] ||
+    { echo 'usage: sh campaign_trials.sh <dir> <n> [armed <spool>], n >= 1' >&2; exit 2; }
+  SEED=$4
+fi
 SPOOL=$DIR/reprieve-campaign
 LOG=$SPOOL/reprieved.log
 DUMPS=/data/var/dumper
@@ -41,6 +60,7 @@ DISK_MAX_KB=1024
 # RAM, outside the /data count. The count still includes the loop's exit log,
 # one line per service run, which grows with n in the restart arm.
 HOLDLOG=/dev/shmem/campaign-holder.log
+SENDS=/dev/shmem/campaign-sends.txt
 fails=0
 # The stock dumper's command line, to start it again after the suite.
 DUMPER_CMD=$(pidin -p dumper arg | grep '^ *[0-9]' | head -1 | sed 's/^ *[0-9]* *//')
@@ -70,7 +90,7 @@ restore() {
       while kill -0 "$LOOP" 2>/dev/null && [ $k -lt 50 ]; do sleep 0.04; k=$((k+1)); done
     fi
     wait 2>/dev/null
-    rm -rf "$SPOOL" stop exits.log radio_rm.out reprieved.out "$HOLDLOG"
+    rm -rf "$SPOOL" stop exits.log radio_rm.out reprieved.out "$HOLDLOG" "$SENDS"
     if [ -n "$DUMPER_CMD" ] && [ "$(running dumper)" = 0 ]; then
       $DUMPER_CMD > /dev/null 2>&1 < /dev/null &
     fi
@@ -102,10 +122,14 @@ stop_sup() {
 send() { # $1 tag
   out=$($R_SEND ./radio_rm_write $1 -1 2>&1)
   case "$out" in
-    *"Bad message"*) echo refused ;;
-    *"wrote"*) echo ok ;;
-    *) echo lost ;;
+    *"Bad message"*) r=refused ;;
+    *"wrote"*) r=ok ;;
+    *) r=lost ;;
   esac
+  if [ -n "$SEED" ]; then
+    echo "send $1: $r: $(echo "$out" | tr -c ' -~\n' '?' | tr '\n' ' ' | sed 's/ *$//')" >> "$SENDS"
+  fi
+  echo $r
 }
 
 runs() { if [ -f exits.log ]; then wc -l < exits.log | tr -d ' '; else echo 0; fi; }
@@ -118,6 +142,8 @@ relaunched() { # $1 runs before the send
 
 field() { echo "$1" | sed -n "s/.* $2=\([^ ]*\).*/\1/p"; }
 cases() { c=$(grep -c "^case" "$LOG" 2>/dev/null); echo ${c:-0}; }
+deaths() { grep -c '^  service: pid [0-9]* died; slot freed; [0-9]* of [0-9]* slots used$' "$LOG"; }
+doorsubs() { grep -c '^  door: pid [0-9]* subscribed' "$LOG"; }
 outcomes() { cat "$SPOOL"/case-*.meta 2>/dev/null | grep -c "^outcome: $1$"; }
 
 arm() { # $1 name, $2 sup/nosup, rest: radio_rm arguments
@@ -125,17 +151,51 @@ arm() { # $1 name, $2 sup/nosup, rest: radio_rm arguments
   echo "== arm $name: $N poisons, each between two good tags; radio_rm $*"
   for p in headunit radio_rm_write radio_rm reprieved dumper; do slay -f $p 2>/dev/null; done
   k=0; while { [ -e /dev/radio ] || [ -e /dev/reprieve/import ]; } && [ $k -lt 100 ]; do sleep 0.05; k=$((k+1)); done
-  rm -rf "$SPOOL" stop exits.log radio_rm.out "$HOLDLOG" reprieved.out
+  rm -rf "$SPOOL" stop exits.log radio_rm.out "$HOLDLOG" "$SENDS" reprieved.out campaign-sends.txt campaign-reprieved.log
+  extra=
+  if [ $name = armed ]; then
+    cp -R "$SEED" "$SPOOL" || exit 1
+    deaths0=$(deaths)
+    # what the supervisor's load_one re-arms: each armed record's request, and
+    # its minimised form when the record binds one
+    armed_cases=0; want_rearmed=0
+    for m in "$SPOOL"/case-*.meta; do
+      [ -e "$m" ] && grep -qx 'armed: yes' "$m" || continue
+      armed_cases=$((armed_cases+1)); want_rearmed=$((want_rearmed+1))
+      grep -q '^minimised-sha256: ' "$m" && want_rearmed=$((want_rearmed+1))
+    done
+  fi
   cores0=$(ls $DUMPS | wc -l | tr -d ' ')
   free0=$(free_kb)
   [ $sup = sup ] && start_sup
   check "$name: reprieved running" $([ $sup = sup ] && echo 1 || echo 0) $(running reprieved)
   check "$name: no dumper running" 0 $(running dumper)
-  check "$name: no case at the start" 0 $(cases)
+  cases0=$(cases)
+  if [ $name = armed ]; then
+    rearmed=$(grep 'spool:' "$LOG" | tail -1 | sed 's/.*spool: \([0-9]*\) case.*/\1/')
+    check "$name: the spool holds one armed case" 1 $armed_cases
+    check "$name: the supervisor re-armed exactly its door entries" $want_rearmed "${rearmed:-none}"
+    extra=" armed_cases=$armed_cases rearmed=${rearmed:-none}"
+  else
+    check "$name: no case at the start" 0 $cases0
+  fi
 
+  if [ $name = armed ]; then
+    # The poison is refused only once this service's own subscription reaches
+    # the door: /dev/radio appears first, so wait for that line before the
+    # first send, as the trial's start_svc does, not a fixed sleep.
+    door0=$(doorsubs)
+  fi
   ( while [ ! -e stop ]; do $R_RADIO ./radio_rm "$@"; echo $? >> exits.log; done ) > radio_rm.out 2>&1 &
   LOOP=$!
   k=0; while [ ! -e /dev/radio ] && [ $k -lt 100 ]; do sleep 0.05; k=$((k+1)); done
+  if [ $name = armed ]; then
+    k=0
+    while [ "$(doorsubs)" -le "$door0" ] && [ $k -lt 250 ]; do sleep 0.04; k=$((k+1)); done
+    [ "$(doorsubs)" -gt "$door0" ] ||
+      echo 'armed: the service never logged its subscription before the first send; it fails closed' >&2
+    check "$name: the service subscribed to the door before the first send" 1 "$([ "$(doorsubs)" -gt "$door0" ] && echo 1 || echo 0)"
+  fi
   first=$(pidin -p radio_rm -f a | grep '[0-9]' | tr -d ' ')
   $R_HEAD ./headunit 50 > "$HOLDLOG" 2>&1 & HU=$!
   sleep 0.3
@@ -165,9 +225,22 @@ arm() { # $1 name, $2 sup/nosup, rest: radio_rm arguments
   k=0; while kill -0 $LOOP 2>/dev/null && [ $k -lt 50 ]; do sleep 0.04; k=$((k+1)); done
   slay -f radio_rm 2>/dev/null
   wait $LOOP
+  if [ $name = armed ]; then
+    # the supervisor logs the service's death; let it finish that line before
+    # it is stopped, so the log kept for the seal ends on a whole line
+    k=0
+    while [ "$(deaths)" -le "$deaths0" ] && [ $k -lt 100 ]; do
+      sleep 0.05; k=$((k+1))
+    done
+    [ "$(deaths)" -gt "$deaths0" ] ||
+      echo 'armed: the service death was not logged within 5s; the seal will likely fail closed' >&2
+  fi
   [ $sup = sup ] && stop_sup
   free1=$(free_kb)
   cores1=$(ls $DUMPS | wc -l | tr -d ' ')
+  if [ $name = armed ]; then
+    cp "$SENDS" campaign-sends.txt && cp "$LOG" campaign-reprieved.log || exit 1
+  fi
 
   crashes=$(grep -c '^139$' exits.log)
   refused=$(field "$HOLD" refused)
@@ -175,7 +248,7 @@ arm() { # $1 name, $2 sup/nosup, rest: radio_rm arguments
   ncases=$(cases)
   used=$((free0 - free1))
   same=$([ -n "$first" ] && [ "$first" = "$last" ] && [ "$first" = "$(field "$HOLD" pid)" ] && echo yes || echo no)
-  echo "CAMPAIGN arm=$name n=$N crashes=$crashes refused=$refused rewound=$rewound good_answered=$good_ok good_sent=$good_sent poison_lost=$p_lost poison_ebadmsg=$p_refused poison_admitted=$p_ok cases=$ncases service_runs=$(runs) same_pid=$same holder_restarts=$(field "$HOLD" restarts) free_before_kb=$free0 free_after_kb=$free1 used_kb=$used core_files_new=$((cores1 - cores0))"
+  echo "CAMPAIGN arm=$name n=$N crashes=$crashes refused=$refused rewound=$rewound good_answered=$good_ok good_sent=$good_sent poison_lost=$p_lost poison_ebadmsg=$p_refused poison_admitted=$p_ok cases=$ncases service_runs=$(runs) same_pid=$same holder_restarts=$(field "$HOLD" restarts) free_before_kb=$free0 free_after_kb=$free1 used_kb=$used core_files_new=$((cores1 - cores0)) cases_before=$cases0$extra"
 
   check "$name: every good tag answered" $good_sent $good_ok
   check "$name: no poison admitted" 0 $p_ok
@@ -214,6 +287,15 @@ arm() { # $1 name, $2 sup/nosup, rest: radio_rm arguments
     check "$name: one run, a clean exit when idle" 0 "$(cat exits.log)"
     check "$name:   and it says why" 1 $(grep -c "clean restart (idle) after 1 rewind" radio_rm.out)
     ;;
+  armed)
+    check "$name: crashes" 0 $crashes
+    check "$name: refusals (every poison)" $N $refused
+    check "$name: rewound" 0 $rewound
+    check "$name: no new case" $cases0 $ncases
+    check "$name: the same process answered throughout" yes $same
+    check "$name: head unit restarts" 0 "$(field "$HOLD" restarts)"
+    check "$name: one run, ended by the final stop" 1 $(runs)
+    ;;
   esac
 }
 
@@ -223,9 +305,13 @@ check "guest dir is on /data (the disk check measures it)" "$(mnt /data)" "$(mnt
 # guards the setup (an existing dumper directory, no dumper), not an observation.
 check "dumper directory exists" yes $([ -d $DUMPS ] && echo yes || echo no)
 
-arm restart nosup ledger
-arm door sup ledger
-arm rewind sup ledger rewind
+if [ -n "$SEED" ]; then
+  arm armed sup ledger
+else
+  arm restart nosup ledger
+  arm door sup ledger
+  arm rewind sup ledger rewind
+fi
 
 echo "== campaign n=$N: $fails failed"
 [ "$fails" -eq 0 ]

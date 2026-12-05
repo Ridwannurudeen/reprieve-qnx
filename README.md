@@ -126,6 +126,47 @@ line per run). The suite stops the guest's dumper and starts it again when it
 exits. Run one campaign on a guest at a time; after an interrupted round, wait
 for it to unwind or reboot the guest before the next run.
 
+## Evidence
+
+`build/run_fleet_capture.sh` records units one at a time, never together: each
+is a fresh plain QEMU image, booted alone, run, sealed and stopped before the
+next is built. unit-a dies once under the poison, its supervisor records the
+case, and the operator signs it as an antidote. unit-b and unit-c each take the
+antidote from a file, re-prove it on their own copy (`FATAL ALONE`, 3 of 3) and
+arm it; unit-b also declines an operator-signed harmless case (`NOT
+REPRODUCED`, 0 of 3). Then every unit faces the campaign's `armed` arm on its
+own case, under a supervisor restarted on a copy of its spool that re-arms the
+door from the unit's own record: 100 poisons, each between two good tags,
+every one refused, no crash. Only the antidote, the operator's public key and
+the signed harmless case travel between units.
+
+Each unit seals its own pack. `evidence/verify.py --fleet` checks the set with
+Python and `cryptography` only, no QNX SDK: one pack per unit, each signed with
+that unit's own key; the same operator-signed antidote, carrying unit-a's case,
+in every pack; each receiver pinning exactly that operator; each unit's
+verdicts, and its supervisor log agreeing with them; each campaign recounted
+from its every send and its supervisor's log; and every count, down to "N
+units, M exposures to the poison, one crash", against pins the capture run
+writes outside the packs (`evidence/fleet-pins.json`: the units' keys, the
+operator key's digest, the code commit and the counts). The verifier prints the
+pins' SHA-256 and takes `--pins-sha256 <hex>` to fail unless it matches the
+digest published with the run of record, in the submission text and in a signed
+tag the maintainer makes on the commit that holds the pins. CI also checks, for
+the run of record, that the code is unchanged since the commit the pins name
+(see evidence/README.md). An exposure is one send of the
+poison to a unit's live service; a crash is that service dying (each re-proof's
+three crashing clean copies are its own runs and are not counted).
+`.github/workflows/verify.yml` runs the verifier and its tests over the
+committed packs in `evidence/packs/` on every push.
+[evidence/README.md](evidence/README.md) lists every check, and what the packs
+do not prove: among them, that the units ran one at a time, which the runner
+does but the packs carry no clock to show.
+
+Whether the packs now in `evidence/packs/` are the run of record is not said
+here. Each pack and the pins say it in signed or pinned fields, the verifier's
+last line says it, and [evidence/README.md](evidence/README.md) states which
+they are and what that means for any number quoted from them.
+
 ## Build and run
 
 See [docs/BUILD.md](docs/BUILD.md): the QNX SDP and QEMU setup, the one-time
@@ -144,7 +185,7 @@ To put a server of your own behind Reprieve, see
 | `victim/` | the demonstration stack built on libid3tag 0.15.1b (CVE-2017-11550) | GPL-2.0-or-later |
 | `examples/` | `pool_rm.c`, a thread-pool resource manager: the worked example for protecting your own server | MIT |
 | `tools/` | test-fixture generators, `rm_send` (one request, one answer), `case_to_test.py` (a case into a regression test) and `evidence_sign` | MIT |
-| `evidence/` | the evidence-pack verifier, which needs no QNX SDK, and its tests | MIT |
+| `evidence/` | the evidence-pack verifier, which needs no QNX SDK, its tests, and the committed fleet packs (`evidence/packs/`) | MIT |
 | `build/` | WSL cross-build and guest drivers (QNX SDP + QEMU) | MIT |
 | `docs/` | build notes (private engineering notes are gitignored) | |
 

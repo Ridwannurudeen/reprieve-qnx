@@ -1,0 +1,44 @@
+# Verify the committed evidence packs on every push, with no QNX SDK: the
+# verifier's own tests, then the fleet in evidence/packs/ (evidence/README.md).
+name: verify
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+      - name: Install the verifier's dependencies (hashed)
+        run: python -m pip install --disable-pip-version-check --require-hashes -r evidence/requirements.txt
+      - name: The verifier's tests
+        # One named module, run from evidence/: test discovery would import a
+        # package planted under evidence/packs (which a later evidence-only
+        # commit may change) and run its code.
+        working-directory: evidence
+        run: python -B -m unittest test_verify
+      - name: The committed fleet
+        # The digest is read from evidence/fleet-pins.sha256, which lives with the
+        # pins: the value and the pins are in the same tree, so this is a
+        # consistency check, not the trust anchor (evidence/README.md).
+        run: >-
+          python -B evidence/verify.py --fleet evidence/packs
+          --roster evidence/packs/roster --operators evidence/packs/operators
+          --pins evidence/fleet-pins.json --units 3 --n 100
+          --pins-sha256 "$(cat evidence/fleet-pins.sha256)"
+      - name: The run of record is of this code
+        # Only when the pins say "record": true: the pinned commit is in this
+        # history and the code is unchanged since it (evidence/README.md).
+        run: bash evidence/ci_commit_check.sh

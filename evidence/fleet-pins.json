@@ -1,0 +1,11 @@
+{
+  "reprieve-fleet-pins": 1,
+  "run": "fix2",
+  "record": false,
+  "commit": "08b8b037ebacbc18311a960a4e352a33137b17cf",
+  "units": {"unit-a": "fea0f0c20e381d0a64ccf40ca4297afc1a8b1c1c7151090801e41833dc9c5b80", "unit-b": "d0f47ba3e91f0fc104a2ff9f642af69e96fa11f158aaba89629f70793ec3e868", "unit-c": "93467d26c75bef025b9191f9486b474f5df6c1b35afad16bf85720d5a3ff1a4e"},
+  "operators-sha256": "3de88fcba896388825ca7e9b0e5ae318b76e10d7822625c98d7e71875067e25e",
+  "n": 100,
+  "exposures": 305,
+  "crashes": 1
+}

@@ -46,6 +46,15 @@ case "\$cmd" in
     *twoboot_trials.sh*) exec outcome "twoboot-\${cmd##* }" ;;
     *campaign_trials.sh*) outcome campaign-round > /dev/null || exit 1; cat "$T/campaign-round.out" 2>/dev/null ;;
     *'pidin -p dumper arg'*) outcome dumper-check > /dev/null || exit 1; cat "$T/dumper-check.out" 2>/dev/null ;;
+    *'fleet_capture_guest.sh'*' origin') exec outcome fleet-origin ;;
+    *'fleet_capture_guest.sh'*' receive harmless') exec outcome fleet-receive-harmless ;;
+    *'fleet_capture_guest.sh'*' receive ') exec outcome fleet-receive ;;
+    *'fleet_capture_guest.sh'*' seal '*)
+        echo "\$cmd" >> "$T/seals"
+        outcome fleet-seal > /dev/null || exit 1
+        u=\$(echo "\$cmd" | sed 's/.* seal \([a-z-]*\) .*/\1/')
+        [ -e "$T/nokey" ] || echo "UNIT-KEY \$u \$(printf %s "\$u" | sha256sum | cut -c1-64)" ;;
+    *'fleet-pack/MANIFEST'*) printf 'unit.meta\nunit.txt\n' ;;
     *) exec outcome "ssh-\${cmd%% *}" ;;
 esac
 STUB
@@ -59,7 +68,8 @@ outcome scp > /dev/null || exit 1
 for a in "\${args[@]:0:\${#args[@]}-1}"; do
     case "\$dest" in
         *:*) echo "scp-to-guest \$a" >> "$T/calls" ;;
-        *) if [ -d "\$dest" ]; then echo x > "\$dest/\${a##*/}"; else echo x > "\$dest"; fi ;;
+        *) c=x; [ "\${a##*/}" = operator.pub ] && c=\$(printf '%064d' 0)
+           if [ -d "\$dest" ]; then echo "\$c" > "\$dest/\${a##*/}"; else echo "\$c" > "\$dest"; fi ;;
     esac
 done
 STUB
@@ -330,6 +340,247 @@ while [ ! -e "$MARKER" ] && [ $k -lt 200 ]; do /bin/sleep 0.05; k=$((k+1)); done
 check "the interrupted suite restarts the dumper (EXIT trap ran restore)" yes "$([ -e "$MARKER" ] && echo yes || echo no)"
 check "  and the suite did not run to its end" 0 "$(grep -c '^== campaign n=' "$D/out")"
 rm -rf "$D"
+
+# The fleet capture's scratch tree: a home with an empty SDK environment, a stub
+# qcc, the work directory and a stub verifier that records its arguments.
+ftree() {
+    tree run_fleet_capture.sh
+    mkdir -p "$T/home/qnx800" "$T/work" "$T/src/tools" "$T/src/evidence"
+    : > "$T/home/qnx800/qnxsdp-env.sh"
+    : > "$T/src/tools/evidence_sign.c"
+    printf '%040d\n' 0 > "$T/src/build/COMMIT"
+    echo '== campaign n=5: 0 failed' > "$T/campaign-round.out"
+    printf '#!/bin/bash\nexec outcome qcc\n' > "$T/bin/qcc"
+    chmod +x "$T/bin/qcc"
+    cat > "$T/src/evidence/verify.py" <<STUB
+import sys
+open("$T/calls", "a").write("verify\n")
+open("$T/verify-args", "w").write(" ".join(sys.argv[1:]))
+sys.exit(1 if "verify" in open("$T/fail").read().split() else 0)
+STUB
+}
+
+frunner() { # rest: run_fleet_capture.sh's arguments; sets OUT and RC
+    OUT=$(cd "$T" && PATH="$T/bin:$PATH" HOME="$T/home" REPRIEVE_WORK="$T/work" REPRIEVE_GUEST_PORT=2237 \
+        bash "$T/src/build/run_fleet_capture.sh" "$@" 2>&1)
+    RC=$?
+}
+
+# build, boot and stop of each unit's image, in order, one word each
+images() { sed -n 's/^build_secpol_image-//p' "$T/calls" | tr '\n' ' ' | sed 's/ $//'; }
+# the carried files sent to the guest, in order
+carried() { sed -n 's/^scp-to-guest .*\.carry\.[^/]*\///p' "$T/calls" | tr '\n' ' ' | sed 's/ $//'; }
+pin() { python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))[sys.argv[2]])' \
+    "$T/src/evidence/runs/fleet/fleet-pins.json" "$1" 2>/dev/null; }
+
+echo "== run_fleet_capture.sh: one unit at a time, only the carried files, pins from the run"
+ftree
+frunner 3 5
+check "3 units, every step passes: exit status" 0 "$RC"
+check "  each image is built, booted and stopped before the next is built" \
+    "build boot stop build boot stop build boot stop stop" "$(images)"
+check "  the origin runs once, each receiver once, unit-b with the harmless case" "1 1 1" \
+    "$(called fleet-origin) $(called fleet-receive-harmless) $(called fleet-receive)"
+check "  only the antidote and operator key reach a receiver; the harmless case unit-b only" \
+    "antidote.ad operator.pub harmless.ad antidote.ad operator.pub" "$(carried)"
+check "  every unit is sealed, marked not the run of record" "3 3" \
+    "$(wc -l < "$T/seals") $(grep -c ' no$' "$T/seals")"
+check "  the roster pins each unit's printed key" 3 \
+    "$(grep -c '^unit-[abc] [0-9a-f]\{64\} active$' "$T/src/evidence/runs/fleet/packs/roster")"
+check "  the pins: 3 units, n, exposures (2 + 2 + 1 + 3n), 1 crash, not the run of record" \
+    "3 5 20 1 False" "$(pin units | grep -o 'unit-' | wc -l) $(pin n) $(pin exposures) $(pin crashes) $(pin record)"
+check "  the pins hold the operator key file's digest" \
+    "$(sha256sum "$T/src/evidence/runs/fleet/packs/operators" | cut -c1-64)" "$(pin operators-sha256)"
+check "  the pins hold the commit the export was archived from" \
+    "0000000000000000000000000000000000000000" "$(pin commit)"
+check "  the verifier is given the pins, the units and n" 1 \
+    "$(grep -c -- "--pins $T/src/evidence/runs/fleet/fleet-pins.json --units 3 --n 5$" "$T/verify-args")"
+rm -rf "$T"
+
+ZERO=0000000000000000000000000000000000000000
+ftree
+frunner 2 4 fleet record $ZERO
+check "the run of record, 2 units: passes" 0 "$RC"
+check "  every unit is sealed as the run of record; the pins say so, exposures 2 + 2 + 2n" "2 True 12" \
+    "$(grep -c ' yes$' "$T/seals") $(pin record) $(pin exposures)"
+check "  the pins hold the expected commit" "$ZERO" "$(pin commit)"
+rm -rf "$T"
+
+ftree
+frunner 3 5 fleet maybe
+check "a fourth argument other than 'record' refuses the run" 1 "$([ "$RC" -ne 0 ] && echo 1 || echo 0)"
+check "  before any image is built" 0 "$(called build_secpol_image-build)"
+rm -rf "$T"
+
+echo "== run_fleet_capture.sh: build/COMMIT is the expected commit before the first unit boots"
+ftree
+frunner 3 5 fleet record
+check "the run of record without its expected commit is refused" 2 "$RC"
+check "  before any image is built" 0 "$(called build_secpol_image-build)"
+check "  and it names the commit argument" 1 "$(said 'usage: run_fleet_capture.sh')"
+rm -rf "$T"
+
+ftree
+frunner 3 5 fleet record 1111111111111111111111111111111111111111
+check "an expected commit that build/COMMIT does not hold is refused" 1 "$([ "$RC" -ne 0 ] && echo 1 || echo 0)"
+check "  before any image is built" 0 "$(called build_secpol_image-build)"
+check "  and it says which commits differ" 1 "$(said 'build/COMMIT is not the expected commit')"
+rm -rf "$T"
+
+ftree
+frunner 3 5 fleet "" 1111111111111111111111111111111111111111
+check "a non-record run is held to a given expected commit too" 1 "$([ "$RC" -ne 0 ] && echo 1 || echo 0)"
+check "  before any image is built" 0 "$(called build_secpol_image-build)"
+rm -rf "$T"
+
+for bad in 000000 ABCDEFABCDEFABCDEFABCDEFABCDEFABCDEFABCD "$ZERO "; do
+    ftree
+    frunner 3 5 fleet record "$bad"
+    check "a malformed expected commit '$bad' is refused" 2 "$RC"
+    check "  before any image is built" 0 "$(called build_secpol_image-build)"
+    rm -rf "$T"
+done
+
+ftree
+frunner 3 5 fleet record $ZERO extra
+check "a sixth argument is refused" 2 "$RC"
+check "  before any image is built" 0 "$(called build_secpol_image-build)"
+rm -rf "$T"
+
+ftree
+printf '$Format:%%H$\n' > "$T/src/build/COMMIT"
+frunner 3 5
+check "an export whose build/COMMIT is the unsubstituted format is refused" 1 "$([ "$RC" -ne 0 ] && echo 1 || echo 0)"
+check "  before any image is built" 0 "$(called build_secpol_image-build)"
+check "  and it says build/COMMIT is not a commit id" 1 "$(said 'build/COMMIT is not a commit id')"
+rm -rf "$T"
+
+ftree
+printf '$Format:%%H$\n' > "$T/src/build/COMMIT"
+frunner 3 5 fleet record $ZERO
+check "the same export is refused for the run of record" 1 "$([ "$RC" -ne 0 ] && echo 1 || echo 0)"
+check "  before any image is built" 0 "$(called build_secpol_image-build)"
+rm -rf "$T"
+
+echo "== ci_commit_check.sh: the pinned commit is checked only for the run of record"
+cigit() { git -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false "$@"; }
+cipins() { # $1 record (true|false), $2 commit; writes the pins the check reads
+    printf '{"record": %s, "commit": "%s"}\n' "$1" "$2" > evidence/fleet-pins.json
+}
+cirun() { # sets RC; the check runs in the scratch repository
+    CIOUT=$(bash "$SRC/evidence/ci_commit_check.sh" 2>&1); RC=$?
+}
+G=$(mktemp -d)
+HERE=$PWD
+(
+    cd "$G" && cigit init -q -b master . &&
+    mkdir -p evidence/packs src .github/workflows &&
+    echo one > src/code.c && echo p > evidence/packs/roster && echo w > .github/workflows/verify.yml &&
+    echo d1 > evidence/fleet-pins.sha256 && echo doc > README.md && echo edoc > evidence/README.md && cipins false 0000000000000000000000000000000000000000 &&
+    cigit add -A && cigit commit -q -m code
+) > /dev/null 2>&1
+F=$(cd "$G" && git rev-parse HEAD)
+cd "$G"
+cirun
+check "not the run of record: passes, the commit is not looked up" 0 "$RC"
+cipins false 1111111111111111111111111111111111111111
+cirun
+check "  even for a commit this history does not hold" 0 "$RC"
+cipins true "$F"
+echo evidence > evidence/packs/roster; echo d2 > evidence/fleet-pins.sha256; echo eprose > evidence/README.md
+cigit add -A; cigit commit -q -m evidence
+cirun
+check "the run of record: an evidence-only child of the commit passes" 0 "$RC"
+check "  only the packs, the pins, their digest and evidence/README.md differ" 0 "$(git diff --name-only "$F" HEAD | grep -vcE "^evidence/(packs/roster|fleet-pins\.(json|sha256)|README\.md)$")"
+echo changed > .github/workflows/verify.yml; cigit add -A; cigit commit -q -m "change the workflow"
+cirun
+check "the run of record: a later change to the workflow fails" 1 "$RC"
+check "  and says the code differs" 1 "$(echo "$CIOUT" | grep -c 'the code differs from')"
+cigit revert --no-edit HEAD > /dev/null
+echo prose > README.md; cigit add -A; cigit commit -q -m "prose outside evidence"
+cirun
+check "the run of record: a later change outside evidence/ fails, prose included" 1 "$RC"
+cigit revert --no-edit HEAD > /dev/null
+cipins true 1111111111111111111111111111111111111111
+cirun
+check "the run of record: a commit this history does not hold fails" 1 "$([ "$RC" -ne 0 ] && echo 1 || echo 0)"
+cipins true "$F"
+echo two > src/code.c
+cigit add -A; cigit commit -q -m "later code"
+cirun
+check "the run of record: a later code change fails" 1 "$RC"
+check "  and says the code differs" 1 "$(echo "$CIOUT" | grep -c 'the code differs from')"
+cigit checkout -q -b side "$F"
+echo side > src/side.c; cigit add -A; cigit commit -q -m side
+cipins true "$(cigit rev-parse master)"
+cirun
+check "the run of record: a commit that is not an ancestor fails" 1 "$([ "$RC" -ne 0 ] && echo 1 || echo 0)"
+cipins maybe "$F"
+cirun
+check "a pins file with no record mark fails" 1 "$RC"
+printf '{"record": "false", "commit": "%s"}\n' "$F" > evidence/fleet-pins.json
+cirun
+check "a pins file whose record is the string false fails" 1 "$RC"
+cd "$HERE"
+rm -rf "$G"
+
+echo "== the text outside evidence/ states no pack status; CI's tests run one named module"
+check "no prose outside evidence/ calls the packs a placeholder or says they are not the run of record" 0 \
+    "$(grep -iEc 'placeholder|development run|not the run of record' "$SRC/README.md" "$SRC/docs/BUILD.md" "$SRC/docs/PROTECT-YOURS.md" "$SRC/docs/item3-plan.md" | grep -vc ':0$')"
+S=$(mktemp -d)
+cp -r "$SRC/evidence" "$S/evidence"
+mkdir -p "$S/evidence/packs" "$S/.github/workflows"
+cp "$SRC/.github/workflows/verify.yml" "$S/.github/workflows/"
+printf 'open(%s, "w").write("ran")\n' "'$S/marker'" > "$S/evidence/packs/test_planted.py"
+: > "$S/evidence/packs/__init__.py"
+# the verifier's tests step of the workflow: its working directory and its command
+TESTSTEP=$(python3 - "$S/.github/workflows/verify.yml" <<'PY'
+import re, sys
+m = re.search(r"- name: The verifier's tests\n((?:[ ]{8}.*\n)+)", open(sys.argv[1]).read())
+step = {}
+for line in m.group(1).splitlines():
+    if not line.strip().startswith("#"):
+        key, _, value = line.strip().partition(": ")
+        step[key] = value
+print(step.get("working-directory", "."))
+print(step["run"])
+PY
+)
+WD=$(echo "$TESTSTEP" | sed -n 1p)
+CMD=$(echo "$TESTSTEP" | sed -n 2p | sed 's/^python /python3 /')
+( cd "$S/$WD" && eval "$CMD" ) > "$S/tests.out" 2>&1; RC=$?
+check "CI's test step, with a package planted in evidence/packs: the tests pass" 0 "$RC"
+check "  and the planted package is never imported" no "$([ -e "$S/marker" ] && echo yes || echo no)"
+check "  the step is one named module, not test discovery" 0 "$(echo "$CMD" | grep -c discover)"
+( cd "$S" && python3 -B -m unittest discover -s evidence -p 'test_*.py' ) > /dev/null 2>&1
+check "  control: test discovery does import the planted package" yes "$([ -e "$S/marker" ] && echo yes || echo no)"
+rm -rf "$S"
+
+for step in fleet-origin:1 fleet-receive-harmless:2 fleet-receive:3 campaign-round:1 fleet-seal:1 verify:3; do
+    ftree
+    echo "${step%:*}" > "$T/fail"
+    frunner 3 5
+    check "a failing ${step%:*}: the run fails" 1 "$([ "$RC" -ne 0 ] && echo 1 || echo 0)"
+    check "  no further unit's image is built" "${step#*:}" "$(called build_secpol_image-build)"
+    check "  and the guest is stopped last" stop "$(images | sed 's/.* //')"
+    rm -rf "$T"
+done
+
+ftree
+touch "$T/nokey"
+frunner 3 5
+check "a seal that prints no unit key fails the run" 1 "$([ "$RC" -ne 0 ] && echo 1 || echo 0)"
+check "  it says so" 1 "$(said 'unit-a: the seal printed no public key')"
+check "  and builds no further unit" 1 "$(called build_secpol_image-build)"
+rm -rf "$T"
+
+ftree
+mkdir -p "$T/src/evidence/runs/fleet"
+frunner 3 5
+check "an existing evidence/runs/<name> refuses the run" 1 "$([ "$RC" -ne 0 ] && echo 1 || echo 0)"
+check "  before any image is built" 0 "$(called build_secpol_image-build)"
+check "  and says why" 1 "$(said 'fleet already exists$')"
+rm -rf "$T"
 
 echo "== host tests: $passes passed, $fails failed"
 [ "$fails" -eq 0 ]

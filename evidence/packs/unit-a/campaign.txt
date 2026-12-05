@@ -1,0 +1,302 @@
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send poison.id3: refused: radio_rm_write: write failed: Bad message
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send poison.id3: refused: radio_rm_write: write failed: Bad message
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send poison.id3: refused: radio_rm_write: write failed: Bad message
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send poison.id3: refused: radio_rm_write: write failed: Bad message
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send poison.id3: refused: radio_rm_write: write failed: Bad message
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send poison.id3: refused: radio_rm_write: write failed: Bad message
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send poison.id3: refused: radio_rm_write: write failed: Bad message
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send poison.id3: refused: radio_rm_write: write failed: Bad message
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send poison.id3: refused: radio_rm_write: write failed: Bad message
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send poison.id3: refused: radio_rm_write: write failed: Bad message
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send poison.id3: refused: radio_rm_write: write failed: Bad message
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send poison.id3: refused: radio_rm_write: write failed: Bad message
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send poison.id3: refused: radio_rm_write: write failed: Bad message
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send poison.id3: refused: radio_rm_write: write failed: Bad message
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send poison.id3: refused: radio_rm_write: write failed: Bad message
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send poison.id3: refused: radio_rm_write: write failed: Bad message
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send poison.id3: refused: radio_rm_write: write failed: Bad message
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send poison.id3: refused: radio_rm_write: write failed: Bad message
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send poison.id3: refused: radio_rm_write: write failed: Bad message
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send poison.id3: refused: radio_rm_write: write failed: Bad message
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send poison.id3: refused: radio_rm_write: write failed: Bad message
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send poison.id3: refused: radio_rm_write: write failed: Bad message
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send poison.id3: refused: radio_rm_write: write failed: Bad message
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send poison.id3: refused: radio_rm_write: write failed: Bad message
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send poison.id3: refused: radio_rm_write: write failed: Bad message
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send poison.id3: refused: radio_rm_write: write failed: Bad message
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send poison.id3: refused: radio_rm_write: write failed: Bad message
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send poison.id3: refused: radio_rm_write: write failed: Bad message
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send poison.id3: refused: radio_rm_write: write failed: Bad message
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send poison.id3: refused: radio_rm_write: write failed: Bad message
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send poison.id3: refused: radio_rm_write: write failed: Bad message
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send poison.id3: refused: radio_rm_write: write failed: Bad message
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send poison.id3: refused: radio_rm_write: write failed: Bad message
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send poison.id3: refused: radio_rm_write: write failed: Bad message
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send poison.id3: refused: radio_rm_write: write failed: Bad message
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send poison.id3: refused: radio_rm_write: write failed: Bad message
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send poison.id3: refused: radio_rm_write: write failed: Bad message
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send poison.id3: refused: radio_rm_write: write failed: Bad message
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send poison.id3: refused: radio_rm_write: write failed: Bad message
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send poison.id3: refused: radio_rm_write: write failed: Bad message
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send poison.id3: refused: radio_rm_write: write failed: Bad message
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send poison.id3: refused: radio_rm_write: write failed: Bad message
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send poison.id3: refused: radio_rm_write: write failed: Bad message
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send poison.id3: refused: radio_rm_write: write failed: Bad message
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send poison.id3: refused: radio_rm_write: write failed: Bad message
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send poison.id3: refused: radio_rm_write: write failed: Bad message
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send poison.id3: refused: radio_rm_write: write failed: Bad message
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send poison.id3: refused: radio_rm_write: write failed: Bad message
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send poison.id3: refused: radio_rm_write: write failed: Bad message
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send poison.id3: refused: radio_rm_write: write failed: Bad message
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send poison.id3: refused: radio_rm_write: write failed: Bad message
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send poison.id3: refused: radio_rm_write: write failed: Bad message
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send poison.id3: refused: radio_rm_write: write failed: Bad message
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send poison.id3: refused: radio_rm_write: write failed: Bad message
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send poison.id3: refused: radio_rm_write: write failed: Bad message
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send poison.id3: refused: radio_rm_write: write failed: Bad message
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send poison.id3: refused: radio_rm_write: write failed: Bad message
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send poison.id3: refused: radio_rm_write: write failed: Bad message
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send poison.id3: refused: radio_rm_write: write failed: Bad message
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send poison.id3: refused: radio_rm_write: write failed: Bad message
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send poison.id3: refused: radio_rm_write: write failed: Bad message
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send poison.id3: refused: radio_rm_write: write failed: Bad message
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send poison.id3: refused: radio_rm_write: write failed: Bad message
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send poison.id3: refused: radio_rm_write: write failed: Bad message
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send poison.id3: refused: radio_rm_write: write failed: Bad message
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send poison.id3: refused: radio_rm_write: write failed: Bad message
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send poison.id3: refused: radio_rm_write: write failed: Bad message
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send poison.id3: refused: radio_rm_write: write failed: Bad message
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send poison.id3: refused: radio_rm_write: write failed: Bad message
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send poison.id3: refused: radio_rm_write: write failed: Bad message
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send poison.id3: refused: radio_rm_write: write failed: Bad message
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send poison.id3: refused: radio_rm_write: write failed: Bad message
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send poison.id3: refused: radio_rm_write: write failed: Bad message
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send poison.id3: refused: radio_rm_write: write failed: Bad message
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send poison.id3: refused: radio_rm_write: write failed: Bad message
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send poison.id3: refused: radio_rm_write: write failed: Bad message
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send poison.id3: refused: radio_rm_write: write failed: Bad message
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send poison.id3: refused: radio_rm_write: write failed: Bad message
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send poison.id3: refused: radio_rm_write: write failed: Bad message
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send poison.id3: refused: radio_rm_write: write failed: Bad message
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send poison.id3: refused: radio_rm_write: write failed: Bad message
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send poison.id3: refused: radio_rm_write: write failed: Bad message
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send poison.id3: refused: radio_rm_write: write failed: Bad message
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send poison.id3: refused: radio_rm_write: write failed: Bad message
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send poison.id3: refused: radio_rm_write: write failed: Bad message
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send poison.id3: refused: radio_rm_write: write failed: Bad message
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send poison.id3: refused: radio_rm_write: write failed: Bad message
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send poison.id3: refused: radio_rm_write: write failed: Bad message
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send poison.id3: refused: radio_rm_write: write failed: Bad message
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send poison.id3: refused: radio_rm_write: write failed: Bad message
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send poison.id3: refused: radio_rm_write: write failed: Bad message
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send poison.id3: refused: radio_rm_write: write failed: Bad message
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send poison.id3: refused: radio_rm_write: write failed: Bad message
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send poison.id3: refused: radio_rm_write: write failed: Bad message
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send poison.id3: refused: radio_rm_write: write failed: Bad message
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send poison.id3: refused: radio_rm_write: write failed: Bad message
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send poison.id3: refused: radio_rm_write: write failed: Bad message
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send poison.id3: refused: radio_rm_write: write failed: Bad message
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send poison.id3: refused: radio_rm_write: write failed: Bad message
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+send poison.id3: refused: radio_rm_write: write failed: Bad message
+send good.id3: ok: radio_rm_write: wrote 47 bytes
+CAMPAIGN arm=armed n=100 crashes=0 refused=100 rewound=0 good_answered=200 good_sent=200 poison_lost=0 poison_ebadmsg=100 poison_admitted=0 cases=1 service_runs=1 same_pid=yes holder_restarts=0 core_files_new=0 cases_before=1 armed_cases=1 rearmed=1
+== campaign n=100: 0 failed
