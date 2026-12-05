@@ -37,16 +37,20 @@ stop_sup() {
   wait "$SUP" 2>/dev/null
 }
 
-trial() { # $1 label, $2 mode(""/ledger), $3 tag stem, $4 delay_us, $5 ""/devctl, $6 count
+trial() { # $1 label, $2 mode(""/ledger/"ledger ackfirst"), $3 tag stem, $4 delay_us, $5 ""/devctl, $6 count
   start_sup
   crashed=0
   refused=0
+  : > senders.pid
   i=0
   while [ $i -lt $6 ]; do
     tagfile=$3-$(printf '%02d' $i).id3
     $R_RADIO ./radio_rm $2 2>/dev/null & v=$!
     k=0; while [ ! -e /dev/radio ] && [ $k -lt 50 ]; do sleep 0.02; k=$((k+1)); done
-    $R_SEND ./radio_rm_write $tagfile $4 $5 2>&1 | grep -q "Bad message" && refused=$((refused+1))
+    $R_SEND ./radio_rm_write $tagfile $4 $5 > send.out 2>&1 & s=$!
+    echo "$s" >> senders.pid
+    wait $s 2>/dev/null
+    grep -q "Bad message" send.out && refused=$((refused+1))
     k=0; while kill -0 $v 2>/dev/null && [ $k -lt 50 ]; do sleep 0.04; k=$((k+1)); done
     if kill -0 $v 2>/dev/null; then
       kill $v 2>/dev/null; wait $v 2>/dev/null
@@ -77,13 +81,30 @@ trial() { # $1 label, $2 mode(""/ledger), $3 tag stem, $4 delay_us, $5 ""/devctl
     [ -f "$m" ] || continue
     rt=$(sed -n 's/^route: //p' "$m")
     su=$(sed -n 's/^sender-uid: //p' "$m")
+    sp=$(sed -n 's/^sender-pid: //p' "$m")
     route_matches_sender "$rt" "$su" || badclass=$((badclass+1))
+    # A client-route case read its request from the trial's own sender, so its
+    # sender-pid must name that process (a uid check is weak on the plain image,
+    # where every sender is root).
+    if [ "$rt" = client ]; then
+      idx=$(echo "$m" | sed 's/.*case-\([0-9]*\)\.meta/\1/')
+      ep=$(sed -n "$((idx + 1))p" senders.pid 2>/dev/null)
+      [ "$sp" = "$ep" ] || badclass=$((badclass+1))
+    fi
   done
   printf '%s | trials %2s | SIGSEGV %2s | cases %2s | client %2s | ledger %2s | lost %2s | byte-identical %2s | refused %2s\n' \
     "$1" "$6" "$crashed" "${cases:-0}" "${cl:-0}" "${lg:-0}" "${lost:-0}" "$same" "$refused"
   check "  independent SIGSEGV count" "$6" "$crashed"
   check "  one case per crash" "$6" "$cases"
-  if [ "$2" = ledger ]; then
+  case "$2" in
+  "ledger ackfirst")
+    # ackfirst answers the poison before the parse, so no client is
+    # REPLY-blocked when the service faults: every request must be read back
+    # from the ledger slot, and none through a still-readable client.
+    check "  recovered via ledger" "$6" "$lg"
+    check "  no client-route recovery" 0 "$cl"
+    ;;
+  ledger)
     # A hit-and-run sender exits 100us after it sends; on the TCG guest it is
     # usually gone when the supervisor walks the clients, but sometimes it is
     # still REPLY-blocked and readable. Then client is the honest route and the
@@ -91,10 +112,13 @@ trial() { # $1 label, $2 mode(""/ledger), $3 tag stem, $4 delay_us, $5 ""/devctl
     # assert client + ledger and internal consistency, not one specific route.
     check "  every request recovered (client or ledger)" "$6" "$((cl + lg))"
     check "  route matches the sender that was readable" 0 "$badclass"
-  else
+    ;;
+  *)
     check "  recovered via client" "$6" "$cl"
     check "  no ledger-route recovery" 0 "$lg"
-  fi
+    check "  every client case names the trial sender" 0 "$badclass"
+    ;;
+  esac
   check "  no lost requests" 0 "$lost"
   check "  recovered bytes match sent tags" "$6" "$same"
   check "  no previously unseen poison refused" 0 "$refused"
@@ -126,6 +150,8 @@ trial "hit-and-run 100us, small poison, ledger   " ledger poison     100  ""    
 trial "6KB normal write, plain, client route     " ""     big_poison -1   ""     10
 trial "6KB hit-and-run 100us, ledger             " ledger big_poison 100  ""     20
 trial "6KB hit-and-run 1000us, ledger            " ledger big_poison 1000 ""     20
+trial "ackfirst write, small poison, ledger     " "ledger ackfirst" poison     -1 "" 20
+trial "6KB ackfirst write, ledger               " "ledger ackfirst" big_poison -1 "" 20
 
 echo "== regression: $fails failed"
 [ "$fails" -eq 0 ]
