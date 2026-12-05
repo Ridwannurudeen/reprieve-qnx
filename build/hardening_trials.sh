@@ -329,12 +329,14 @@ send good.id3 -1 > /dev/null
 stop_sup
 start_sup
 sleep 0.5
-# ackfirst answers the poison before the parse, so its sender is gone before
-# the service faults: the restarted supervisor must read the ledger slot.
+# ackfirst answers the poison before the parse, so no client is REPLY-blocked
+# on the service when it faults: the supervisor must read the ledger slot.
 check "a poison after the restart, answered then fatal" ok "$(send poison-14.id3 -1)"
 died
 check "  the new supervisor has the ledger registration" 2 "$(grep -c "service: pid $svc registered" $LOG)"
 check "  recovered via the ledger, so it can read the slots" ledger "$(key 0 route)"
+check "  byte-identical" same "$(same 0 poison-14.id3)"
+check "  names no sender" unknown "$(key 0 sender-uid)"
 stop_svc
 
 echo "== service slots are freed on every death"
@@ -361,11 +363,13 @@ check "70 kill-and-restart cycles: the table stays small" 0 \
 check "  every one of the 71 deaths freed a slot" 71 "$(grep -c 'died; slot freed' $LOG)"
 start_svc radio_rm ledger ackfirst
 check "a service still registers" yes "$(alive $SVC)"
-# ackfirst answers the poison before the parse, so its sender is gone before
-# the service faults: the crash still recovers through the ledger slot.
+# ackfirst answers the poison before the parse, so no client is REPLY-blocked
+# on the service when it faults: the crash still recovers through the ledger slot.
 check "a crash after them still recovers via the ledger" ok "$(send poison-17.id3 -1)"
 died
 check "  its case says ledger" ledger "$(key 0 route)"
+check "  byte-identical" same "$(same 0 poison-17.id3)"
+check "  names no sender" unknown "$(key 0 sender-uid)"
 check "  and is armed" yes "$(key 0 armed)"
 stop_svc
 
