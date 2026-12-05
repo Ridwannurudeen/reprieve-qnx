@@ -241,6 +241,8 @@ echo "== route classification: a client route names the sender it read; a ledger
 rcons() { route_matches_sender "$1" "$2" && echo 0 || echo 1; }
 check "client route names the sender it read" 0 "$(rcons client 0)"
 check "client route names a typed sender" 0 "$(rcons client 1009)"
+check "client route never names an empty sender" 1 "$(rcons client '')"
+check "client route never names a non-numeric sender" 1 "$(rcons client abc)"
 check "client route never names an unknown sender" 1 "$(rcons client unknown)"
 check "ledger route names no sender" 0 "$(rcons ledger unknown)"
 check "ledger route never names a sender" 1 "$(rcons ledger 0)"
