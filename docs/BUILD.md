@@ -664,9 +664,11 @@ so all three commands take the roster and a private key.
   the crash shares that case: `share` skips a case whose record says
   `origin: import`.
 - **How arming works, and does not.** An imported case arms only after a re-proof
-  on the importing vehicle (item 3), which is not built, so an import refuses
-  nothing today. The demo shows exactly that: the imported case does not stop the
-  poison, and the vehicle then makes its own case.
+  on the importing vehicle (item 3): `reprieved` runs the exact request against
+  clean copies of the executable and arms it only on a FATAL ALONE verdict, on
+  the full request and its minimised form. The demo shows the honest negative —
+  when the imported case does not stop the poison, the vehicle then makes its
+  own case.
 - **The roster and the keys are local files** owned by root (`/tmp/fleet/herd/` in
   the demo); a key never leaves its vehicle, only public keys are pinned. There is
   no clock and no third-party attestation: pinning and status are whatever the
@@ -770,9 +772,9 @@ reprieve-antidote receive -o <operators> -s <state> --from <path>
   <n> target <16 hex>, IMPORTED, UNPROVEN, not armed`, or `held back: <why>`. On
   SIGTERM the receiver prints `  ANTIDOTE received= stored= dropped= held=`. With
   `--from` the exit status is 0 stored, 1 dropped or held back, 2 usage or I/O.
-- **Unarmed, like every import.** An imported case arms only after a re-proof on
-  the unit (item 3), which is not built. Until then an antidote does not stop the
-  poison: the unit dies once and its own case refuses it from then on.
+- **Unarmed, like every import, until re-proved.** An imported case arms only
+  after a re-proof on the unit (item 3) verdicts it FATAL ALONE: the unit runs
+  the exact request against clean copies of the executable before arming.
 - **On an enforcing image** the receiver runs as uid 1019 in
   `reprieve_antidote_t`: it may use files on `/data` its uid can open, the network
   stack (`io_sock_t`, the whole stack, not one group: the program joins only its

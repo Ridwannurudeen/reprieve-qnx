@@ -196,9 +196,12 @@ ledger over the client route, reply only after the parse.
 the door is exact match. A different request that reaches the same bug is
 admitted, and it gives a case of its own when it kills the server.
 
-**Recorded is not proven.** Every case is `UNPROVEN`: one unit saw this request
-in flight when the server died. Re-running a case before arming it is designed
-but not built. `tools/case_to_test.py` gives you the test to run it yourself.
+**Recorded is not proven.** Every local case is `UNPROVEN`: one unit saw this
+request in flight when the server died. An imported case is re-proved on this
+machine before arming (`reprieve-repro` runs the exact request against clean
+copies of the executable and arms only on a FATAL ALONE verdict). A local case
+still arms on the request as it was in flight. `tools/case_to_test.py` gives
+you the test to run it yourself.
 
 **Requests lost with the server stay lost.** Reprieve takes only the request
 that killed the server. The other clients in flight get an error, as they would
