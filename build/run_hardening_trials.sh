@@ -1,7 +1,7 @@
 #!/bin/bash
 #
 # Build Reprieve and run the supervisor and door hardening trials on the QEMU
-# guest. Run inside WSL as arsandbox:
+# guest. Run inside WSL:
 #   bash build/run_hardening_trials.sh
 # Uses the same REPRIEVE_WORK, REPRIEVE_GUEST_DIR and REPRIEVE_GUEST_PORT
 # overrides as build/build.sh. The suite exits non-zero when a check fails.

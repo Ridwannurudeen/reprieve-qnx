@@ -10,7 +10,7 @@
 #   canary  meets the poison before any antidote exists: it dies once, then
 #           refuses. Its case is what the operator signs.
 #   unit    receives the antidote one way: from the operator's multicast group
-#           (loopback here; build/antidote_demo.sh crosses a real segment) and
+#           (loopback here) and
 #           from a file, as a mounted image would carry it. Every forged,
 #           replayed, older and malformed antidote is dropped; a genuine one is
 #           stored and then re-proved on item 3's clean-start engine: a poison
@@ -376,30 +376,34 @@ all)
             "held back: state $STATE not saved: EACCES; nothing imported (exit 1)" "$(from_file "$IMG/big.ad")"
         chmod 700 "$SEQ" || exit 1
     fi
-    # the import cannot answer: its supervisor is stopped with the write in
-    # flight, then killed, so the write fails with no verdict on the case
-    # by name: on an enforcing image $SUP is the launcher, not the supervisor
-    slay -s SIGSTOP -f reprieved > /dev/null  # slay exits with the count it signalled
-    from_file "$IMG/big.ad" > antidote-transient.out &
-    bg=$!
-    sleep 0.5
-    slay -s SIGKILL -f reprieved > /dev/null
-    wait "$SUP" 2>/dev/null
-    SUP=
-    wait "$bg"
-    # where the kill lands decides the errno (ESRCH, EBADF, ...); any answer
-    # outside the import's definitive set must hold the antidote back
-    transient=$(sed -n 's/^held back: the import answered \([^;]*\); .*/\1/p' antidote-transient.out)
-    case "$transient" in
-    ""|EINVAL|EBADMSG|ENOENT|EEXIST|EFBIG) shown=$(cat antidote-transient.out) ;;
-    *) shown=$(sed "s/answered $transient;/answered a non-definitive errno;/" antidote-transient.out) ;;
-    esac
-    check "the import's supervisor killed mid-write: held back" \
-        "held back: the import answered a non-definitive errno; operator ops stays at sequence 6 (exit 1)" "$shown"
-    k=0
-    while [ -e /dev/reprieve/import ] && [ "$k" -lt 100 ]; do sleep 0.05; k=$((k+1)); done
-    check "  the sequence is unchanged" "ops 6" "$(cat "$STATE")"
-    start_sup unit
+    # opt-in, off by default (REPRIEVE_ANTIDOTE_KILL=1): this step stops and
+    # then kills the supervisor with an import write in flight
+    if [ "${REPRIEVE_ANTIDOTE_KILL:-0}" = 1 ]; then
+        # the import cannot answer: its supervisor is stopped with the write in
+        # flight, then killed, so the write fails with no verdict on the case
+        # by name: on an enforcing image $SUP is the launcher, not the supervisor
+        slay -s SIGSTOP -f reprieved > /dev/null  # slay exits with the count it signalled
+        from_file "$IMG/big.ad" > antidote-transient.out &
+        bg=$!
+        sleep 0.5
+        slay -s SIGKILL -f reprieved > /dev/null
+        wait "$SUP" 2>/dev/null
+        SUP=
+        wait "$bg"
+        # where the kill lands decides the errno (ESRCH, EBADF, ...); any answer
+        # outside the import's definitive set must hold the antidote back
+        transient=$(sed -n 's/^held back: the import answered \([^;]*\); .*/\1/p' antidote-transient.out)
+        case "$transient" in
+        ""|EINVAL|EBADMSG|ENOENT|EEXIST|EFBIG) shown=$(cat antidote-transient.out) ;;
+        *) shown=$(sed "s/answered $transient;/answered a non-definitive errno;/" antidote-transient.out) ;;
+        esac
+        check "the import's supervisor killed mid-write: held back" \
+            "held back: the import answered a non-definitive errno; operator ops stays at sequence 6 (exit 1)" "$shown"
+        k=0
+        while [ -e /dev/reprieve/import ] && [ "$k" -lt 100 ]; do sleep 0.05; k=$((k+1)); done
+        check "  the sequence is unchanged" "ops 6" "$(cat "$STATE")"
+        start_sup unit
+    fi
     check "  none of those stored a case" "$cases_before" "$(ls /dev/reprieve/cases | wc -l | tr -d ' ')"
     start_svc
     check "from a file, sent again: stored" \

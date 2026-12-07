@@ -5,10 +5,9 @@
  * nothing; and the slot of a process that is gone is freed, not handed on.
  *
  * A literal pid reuse needs the kernel to hand a dead pid out again, which takes
- * a full generation of the pid counter (one per process started) - measured on
- * the guest as 2^19 of them. This probe therefore drives the same key with the
- * kernel's own start times and real processes, which is exactly what a reused
- * pid would present to the table.
+ * a full generation of the pid counter. This probe therefore drives the same key
+ * with the kernel's own start times and real processes, which is exactly what a
+ * reused pid would present to the table.
  *
  * Not part of the demonstration: the hardening trial runs it.
  * Usage: slot_probe   (prints "SLOT <label> | PASS|FAIL"; exit status is the count)

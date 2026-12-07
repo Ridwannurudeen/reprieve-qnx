@@ -1,9 +1,9 @@
 #!/bin/bash
-# Build and boot only this lane's images from WSL as arsandbox.
+# Build and boot the policy and baseline images from WSL.
 # Usage: bash build/build_secpol_image.sh build|boot|stop secure|test-secure|develop|baseline
 # Policy images share ~/vm-secpol (:2223); baseline uses its own image (:2227).
 # REPRIEVE_SECPOL_VM, REPRIEVE_SECPOL_PORT and REPRIEVE_SECPOL_MEM move the image,
-# its ssh port and the guest memory for a lane that runs these on its own guest.
+# its ssh port and the guest memory for a run that uses its own guest.
 set -euo pipefail
 
 ACTION=${1:-}
@@ -34,7 +34,7 @@ process_running() {
     fi
 }
 
-# A stale or reused pid must never authorize stopping another lane's QEMU.
+# A stale or reused pid must never authorize stopping someone else's QEMU.
 PID=
 if [ -f "$PIDFILE" ]; then
     read -r PID < "$PIDFILE"
@@ -88,7 +88,7 @@ fi
 if [ "$ACTION" = build ]; then
     # The SDP environment does not promise compatibility with nounset.
     set +u
-    source "$HOME/qnx800/qnxsdp-env.sh" >/dev/null
+    source "${QNX_SDP:-$HOME/qnx800}/qnxsdp-env.sh" >/dev/null
     set -u
     for tool in mkqnximage mkqnx6fsimg secpolcompile; do command -v "$tool" >/dev/null; done
     for input in platform.policy reprieve.policy spool.build; do

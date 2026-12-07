@@ -5,7 +5,7 @@
 # already deployed to the guest.
 set -e
 SRC="$(cd "$(dirname "$0")/.." && pwd)"
-WORK=${REPRIEVE_WORK:-/home/arsandbox/work/reprieve-build}
+WORK=${REPRIEVE_WORK:-$HOME/work/reprieve-build}
 GDIR=${REPRIEVE_GUEST_DIR:-/tmp}
 PORT=${REPRIEVE_GUEST_PORT:-2222}
 GUEST=root@127.0.0.1

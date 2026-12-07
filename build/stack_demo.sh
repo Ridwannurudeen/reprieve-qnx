@@ -1,7 +1,7 @@
 #!/bin/bash
 #
 # Build the demonstration stack and run it end to end on the QEMU guest. Run
-# inside WSL as arsandbox:
+# inside WSL:
 #   bash build/stack_demo.sh
 # Uses the same REPRIEVE_WORK, REPRIEVE_GUEST_DIR and REPRIEVE_GUEST_PORT
 # overrides as build/build.sh. The demo itself is build/stack_guest.sh.

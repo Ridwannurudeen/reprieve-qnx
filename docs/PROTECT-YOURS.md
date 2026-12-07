@@ -201,9 +201,10 @@ request in flight when the server died. An imported case is re-proved on this
 machine before arming (`reprieve-repro` runs the exact request against clean
 copies of the executable and arms only on a FATAL ALONE verdict). A clean start
 that cannot run leaves an import `UNPROVEN` honestly — it is never reported
-`NOT REPRODUCED` and never armed. On the enforcing image an imported case stays
-unproven; re-proof arming is shown on the plain image. A local case still arms on
-the request as it was in flight. `tools/case_to_test.py` gives you the test to run it yourself.
+`NOT REPRODUCED` and never armed. The enforcing images arm an imported case the
+same way, with the re-proof engine and its copies under their own uids. A local
+case still arms on the request as it was in flight. `tools/case_to_test.py` gives
+you the test to run it yourself.
 
 **Requests lost with the server stay lost.** Reprieve takes only the request
 that killed the server. The other clients in flight get an error, as they would

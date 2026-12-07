@@ -1,15 +1,22 @@
 # Reprieve
 
-*Working title: a name check is pending before this repository is made public.*
-
-Reprieve stops a QNX service from dying twice on the same request. When a service
-crashes, Reprieve recovers the exact request that was in flight, writes it to a case
-file before the dead process is torn down, and refuses that request at the door from
+Reprieve stops a QNX service from dying twice on the same request: it recovers the
+exact request that was in flight when a service crashed, writes it to a case file
+before the dead process is torn down, and refuses that request at the door from
 then on. Case files are exported and imported between machines, so one crash can
 protect a whole fleet.
 
+**The number.** Sent the same poison tag 1,000 times, a service under our own
+relaunch loop crashed 1,000 times; behind Reprieve's door it crashed once and
+refused the other 999 (`REPRIEVE_GUEST_PORT=<port> bash build/run_campaign.sh 1000 1`).
+Across a fleet of three units: M exposures to the poison, one crash of the
+running service (the exact M ships with the run of record; see the Evidence
+section).
+
 Built for QNX 8.0 (SDP 8.0.6, with the 8.0.5 Introspection API). Runs entirely in
 QEMU; no hardware is needed.
+
+**Film.** *[YouTube link added at publication.]*
 
 ## How it works
 
@@ -76,7 +83,7 @@ request into a ledger slot the supervisor reads instead.
 
 ## Status
 
-| Must-ship | State |
+| Component | State |
 |---|---|
 | 1. `reprieved` holds the dumper slot; the case is on disk before termination continues | done |
 | 2. `libreprieve` ledger: each request received into memory the supervisor can read | done |
@@ -87,12 +94,15 @@ request into a ledger slot the supervisor reads instead.
 
 Stretch goals now built:
 
-- **Two-vehicle fleet in QEMU.** One vehicle's case reaches the other over signed
-  messages from a pinned roster. The receiver stores it `IMPORTED, UNPROVEN`,
-  then re-proves the case on its own copy and arms it only on a FATAL ALONE
-  verdict; a clean start that cannot run leaves it `UNPROVEN` honestly. On the
-  enforcing image an imported case stays unproven; re-proof arming is shown on the
-  plain image.
+- **Fleet in QEMU, one unit at a time.** unit-a's case, signed by a pinned
+  operator, reaches unit-b and unit-c as a file (`build/run_fleet_capture.sh`).
+  Each receiver stores it `IMPORTED, UNPROVEN`, then re-proves the case on its
+  own copy and arms it only on a FATAL ALONE verdict; a clean start that cannot
+  run leaves it `UNPROVEN` honestly. Separately, two supervisors on one guest
+  transfer a case over an authenticated, encrypted Herd connection
+  (`build/run_evidence.sh`). The units are never run together. The enforcing
+  images arm an imported case the same way, with the re-proof engine and its
+  copies under their own uids.
 - **In-place rewind, opt-in.** The service survives the fatal request in the same
   process, with every client still connected, and that one request gets `EBADMSG`.
   When it cannot rewind safely, it says so and restarts once.
@@ -169,6 +179,44 @@ Whether the packs now in `evidence/packs/` are the run of record is not said
 here. Each pack and the pins say it in signed or pinned fields, the verifier's
 last line says it, and [evidence/README.md](evidence/README.md) states which
 they are and what that means for any number quoted from them.
+
+## For judges
+
+Everything Reprieve claims is in [docs/CLAIMS.md](docs/CLAIMS.md), each with the
+trial or file that shows it; [docs/HAZARDS.md](docs/HAZARDS.md) lists what is not
+claimed. The headline claims, and how to check each one:
+
+| Claim | Where it is shown | How to check it |
+|---|---|---|
+| The supervisor writes the case to disk before the dead process is torn down | `src/reprieved.c`; `build/run_trials.sh` | `REPRIEVE_GUEST_PORT=<port> bash build/run_trials.sh`; it ends `0 failed` |
+| The door refuses the exact request bytes with `EBADMSG`; a rebuilt or fixed executable is never bound | `build/door_trials.sh` | `REPRIEVE_GUEST_PORT=<port> bash build/run_door_trials.sh door` |
+| 1,000 sends: 1,000 crashes alone vs 1 crash + 999 refused behind the door | `build/run_campaign.sh` | `REPRIEVE_GUEST_PORT=<port> bash build/run_campaign.sh 1000 1` |
+| An imported case arms only after a FATAL ALONE re-proof on the same machine | `build/run_antidote_trials.sh` | `bash build/run_antidote_trials.sh plain 3` |
+| A recovered case becomes a passing or failing regression test | `tools/case_to_test.py` | `REPRIEVE_GUEST_PORT=<port> bash build/run_case_test_trials.sh` |
+| The committed evidence packs verify with Python and no QNX SDK | `evidence/verify.py` | the command below |
+
+### Verify the committed packs (no QNX SDK)
+
+```sh
+python3 -m venv .venv && . .venv/bin/activate
+python -m pip install --require-hashes -r evidence/requirements.txt
+python evidence/verify.py --fleet evidence/packs \
+  --roster evidence/packs/roster --operators evidence/packs/operators \
+  --pins evidence/fleet-pins.json --units 3 --n 100 \
+  --pins-sha256 "$(cat evidence/fleet-pins.sha256)"
+```
+
+This is the same check CI runs on every push, and it is the only check here that
+needs no QNX SDP and no QEMU guest. It ends with `FLEET VERIFIED` and the packs'
+counts. Whether the packs now committed are the run of record is not said here:
+the verifier's last line and [evidence/README.md](evidence/README.md) state it,
+and that file lists every check and what the packs do not prove.
+
+### Quickstart
+
+[docs/QUICKSTART.md](docs/QUICKSTART.md) takes one worked example —
+`examples/pool_rm.c`, a thread-pool resource manager with a planted bug — from a
+bare process to a door check and a ledger slot, and prints the pass/fail lines.
 
 ## Build and run
 

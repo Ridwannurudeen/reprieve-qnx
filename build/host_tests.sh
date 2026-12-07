@@ -527,7 +527,7 @@ rm -rf "$G"
 
 echo "== the text outside evidence/ states no pack status; CI's tests run one named module"
 check "no prose outside evidence/ calls the packs a placeholder or says they are not the run of record" 0 \
-    "$(grep -iEc 'placeholder|development run|not the run of record' "$SRC/README.md" "$SRC/docs/BUILD.md" "$SRC/docs/PROTECT-YOURS.md" "$SRC/docs/item3-plan.md" | grep -vc ':0$')"
+    "$(grep -iEc 'placeholder|development run|not the run of record' "$SRC/README.md" "$SRC/docs/BUILD.md" "$SRC/docs/PROTECT-YOURS.md" | grep -vc ':0$')"
 S=$(mktemp -d)
 cp -r "$SRC/evidence" "$S/evidence"
 mkdir -p "$S/evidence/packs" "$S/.github/workflows"

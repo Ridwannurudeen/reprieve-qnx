@@ -1,15 +1,15 @@
 #!/bin/bash
 #
 # Cross-build the antidote receiver and its trial tools on top of the stack, and
-# copy them to the guest. Run inside WSL as arsandbox:
+# copy them to the guest. Run inside WSL:
 #   bash build/build_antidote.sh
 # It honours REPRIEVE_WORK (default ~/work/reprieve-antidote-build),
 # REPRIEVE_GUEST_DIR (default /tmp/antidote) and REPRIEVE_GUEST_PORT (default 2229,
-# lane B's guest; never the shared 2222).
+# a guest of its own, never the one on 2222).
 set -e
 
 SRC="$(cd "$(dirname "$0")/.." && pwd)"
-export REPRIEVE_WORK=${REPRIEVE_WORK:-/home/arsandbox/work/reprieve-antidote-build}
+export REPRIEVE_WORK=${REPRIEVE_WORK:-$HOME/work/reprieve-antidote-build}
 export REPRIEVE_GUEST_DIR=${REPRIEVE_GUEST_DIR:-/tmp/antidote}
 export REPRIEVE_GUEST_PORT=${REPRIEVE_GUEST_PORT:-2229}
 GDIR=$REPRIEVE_GUEST_DIR
@@ -18,7 +18,7 @@ SSHOPT="-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=
 
 bash "$SRC/build/build_stack.sh"
 
-source /home/arsandbox/qnx800/qnxsdp-env.sh >/dev/null
+source "${QNX_SDP:-$HOME/qnx800}/qnxsdp-env.sh" >/dev/null
 CC="qcc -Vgcc_ntox86_64 -Wall -O0 -g"
 cd "$REPRIEVE_WORK"
 

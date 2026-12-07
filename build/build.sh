@@ -1,7 +1,7 @@
 #!/bin/bash
 #
 # Cross-build Reprieve from the product tree for a QNX 8.0 x86_64 target and copy
-# the binaries to the QEMU guest. Run inside WSL as arsandbox:
+# the binaries to the QEMU guest. Run inside WSL:
 #   bash build/build.sh
 #
 # Sources come from this repository (src/, include/, victim/, tools/). libid3tag
@@ -10,10 +10,10 @@
 set -e
 
 SRC="$(cd "$(dirname "$0")/.." && pwd)"
-WORK=${REPRIEVE_WORK:-/home/arsandbox/work/reprieve-build}
+WORK=${REPRIEVE_WORK:-$HOME/work/reprieve-build}
 GDIR=${REPRIEVE_GUEST_DIR:-/tmp}
-ID3DIR=/home/arsandbox/work/id3/vuln
-ID3FIXED=/home/arsandbox/work/id3/patched
+ID3DIR=${REPRIEVE_ID3_DIR:-$HOME/work/id3}/vuln
+ID3FIXED=${REPRIEVE_ID3_DIR:-$HOME/work/id3}/patched
 GUEST=root@127.0.0.1
 PORT=${REPRIEVE_GUEST_PORT:-2222}
 SSHOPT="-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR"
@@ -27,7 +27,7 @@ for lib in "$ID3DIR" "$ID3FIXED"; do
     fi
 done
 
-source /home/arsandbox/qnx800/qnxsdp-env.sh >/dev/null
+source "${QNX_SDP:-$HOME/qnx800}/qnxsdp-env.sh" >/dev/null
 CC="qcc -Vgcc_ntox86_64 -Wall -O0 -g"
 
 rm -rf "$WORK"

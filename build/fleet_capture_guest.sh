@@ -1,5 +1,5 @@
 #!/bin/sh
-# The sequential fleet capture (R3), one unit's steps, run inside the QNX guest
+# The sequential fleet capture, one unit's steps, run inside the QNX guest
 # from the directory build/run_fleet_capture.sh deployed to. Counts only. Each
 # check prints "label | expected | got" and PASS or FAIL; a step exits non-zero
 # on a failure. Every unit is its own fresh boot of the plain image; only the

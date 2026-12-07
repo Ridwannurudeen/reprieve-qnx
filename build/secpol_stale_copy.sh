@@ -1,6 +1,6 @@
 #!/bin/sh
 # The stale-copy check, three parts.
-#   1. Attacking variant: does a same-uid SIGSEGV from the copy type land? That
+#   1. Attacking variant: is a same-uid SIGSEGV from the copy type permitted? That
 #      is the forged-arming premise, stated in include/reprieve.h and in
 #      build/secpol_denials.sh, and probed here rather than assumed.
 #   2. Refusal: a clean-start copy left alive at uid 1020 must hold the next
@@ -8,7 +8,7 @@
 #      a re-proof uid, so an imported case stays UNPROVEN and unarmed, with a
 #      logged reason, and no engine starts.
 #   3. Release: once the stale copy is removed, the held case proceeds on a
-#      non-engine death pulse to its real verdict, unarmed.
+#      death pulse or the 1 s hold timer to its real verdict, unarmed.
 # Usage: sh secpol_stale_copy.sh <dir> <harmless-case-file>
 DIR=$1
 CASE=$2

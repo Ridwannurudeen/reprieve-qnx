@@ -1,5 +1,5 @@
 #!/bin/bash
-# The sequential fleet capture (R3): units recorded one at a time, never
+# The sequential fleet capture: units recorded one at a time, never
 # together. Plain image only. Run inside WSL from a clean export:
 #   REPRIEVE_GUEST_PORT=<port> bash build/run_fleet_capture.sh [units] [n] [name] [record] [commit]
 #                                                  (default 3 100 fleet)
@@ -47,7 +47,7 @@ USAGE='usage: run_fleet_capture.sh [units 2-9] [n] [name] [record [commit]]; the
     { echo "$USAGE" >&2; exit 2; }
 [ -n "${REPRIEVE_GUEST_PORT:-}" ] || { echo 'set REPRIEVE_GUEST_PORT to the guest ssh port' >&2; exit 2; }
 # The run of record is an explicit argument: a stray value in the caller's
-# environment must never mark a gate run as the run of record.
+# environment must never mark a development run as the run of record.
 case "${4:-}" in
     "") RECORD=no ;;
     record) RECORD=yes ;;
@@ -123,7 +123,7 @@ unit() { # $1 order
         run_log build bash "$SRC/build/build_antidote.sh"
         (
             set +u
-            source "$HOME/qnx800/qnxsdp-env.sh" >/dev/null
+            source "${QNX_SDP:-$HOME/qnx800}/qnxsdp-env.sh" >/dev/null
             set -u
             cd "$REPRIEVE_WORK"
             cp "$SRC/tools/evidence_sign.c" .

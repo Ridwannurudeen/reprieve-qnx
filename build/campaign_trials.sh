@@ -1,5 +1,5 @@
 #!/bin/sh
-# Reprieve campaign trials (R2), run inside the QNX guest. Counts only.
+# Reprieve campaign trials, run inside the QNX guest. Counts only.
 # Usage: sh campaign_trials.sh <dir> <n>
 #        sh campaign_trials.sh <dir> <n> armed <spool>
 #

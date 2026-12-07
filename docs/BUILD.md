@@ -6,34 +6,51 @@ and runs in a QEMU guest. All build and trial logic lives in `build/`.
 ## Prerequisites
 
 - **QNX SDP 8.0** (with the 8.0.5/8.0.6 patchsets and `libintrospection`),
-  installed so that `source $HOME/qnx800/qnxsdp-env.sh` puts `qcc` on `PATH`.
-- **A QEMU guest** reachable over SSH at `root@127.0.0.1:2222`, built with
-  `mkqnximage --secure-procfs=no`. Binaries are copied to the guest `/tmp`.
+  installed so that `source ${QNX_SDP:-$HOME/qnx800}/qnxsdp-env.sh` puts `qcc`
+  on `PATH`.
+- **A QEMU guest** reachable over SSH at `root@127.0.0.1:<port>`, the port you pass
+  as `REPRIEVE_GUEST_PORT` (default 2222, a guest made with
+  `mkqnximage --secure-procfs=no`). The repository builds and boots a baseline
+  guest on port 2227: `bash build/build_secpol_image.sh build baseline`, then
+  `bash build/build_secpol_image.sh boot baseline`. Binaries are copied to the
+  guest `/tmp`.
 - **libid3tag 0.15.1b, cross-built for the target** (the demonstration victim's
   ID3 parser; it is never linked into `libreprieve` or `reprieved`). The build
-  expects the vulnerable build at `/home/arsandbox/work/id3/vuln/.libs/libid3tag.a`
-  and the patched build at `/home/arsandbox/work/id3/patched/.libs/libid3tag.a`,
-  each with its headers in the same directory.
+  expects the vulnerable build at
+  `${REPRIEVE_ID3_DIR:-$HOME/work/id3}/vuln/.libs/libid3tag.a` and the patched
+  build at `${REPRIEVE_ID3_DIR:-$HOME/work/id3}/patched/.libs/libid3tag.a`, each
+  with its headers in the same directory.
 
 ### One-time libid3tag cross-build
 
-libid3tag is pulled from the Debian pool (`libid3tag_0.15.1b.orig.tar.gz`) and is
-not vendored in this repository. Build two copies — the stock (vulnerable) build
-that reproduces CVE-2017-11550, and a patched build that survives the same input:
+libid3tag is not vendored in this repository. With the SDK environment available
+(`${QNX_SDP:-$HOME/qnx800}`), two commands produce both builds:
 
 ```sh
-# vulnerable build
-tar xf libid3tag_0.15.1b.orig.tar.gz
-cd libid3tag-0.15.1b
-./configure --host=x86_64-pc-nto-qnx8.0.0 CC=ntox86_64-gcc
-make
-# -> .libs/libid3tag.a  (install at /home/arsandbox/work/id3/vuln/)
-
-# patched build: the CVE-2017-11550 fix (Debian 11_unknown_encoding) adds a NULL
-# check after id3_parse_string() in compat.c, so id3_ucs4_length() is never
-# handed a NULL pointer. Apply it, then rebuild into /home/arsandbox/work/id3/patched/.
+bash build/fetch_libid3tag.sh
+bash build/build_libid3tag.sh
 ```
 
+`build/fetch_libid3tag.sh` downloads two files from the Debian pool, each by a
+pinned URL and a pinned SHA-256, refusing on a mismatch: the libid3tag 0.15.1b
+source, and Debian's packaging tarball (`libid3tag_0.15.1b-14.debian.tar.xz`),
+which carries the CVE-2017-11550 fix. It unpacks them under
+`${REPRIEVE_ID3_DIR:-$HOME/work/id3}`.
+
+`build/build_libid3tag.sh` then makes two copies of the source and cross-builds
+each with `./configure --host=x86_64-pc-nto-qnx8.0.0 CC=ntox86_64-gcc
+--enable-static --disable-shared` and `make`:
+
+- `vuln/`: the stock build, which reproduces CVE-2017-11550.
+- `patched/`: the same source with Debian's `11_unknown_encoding` patch applied.
+  The patch adds a NULL check after `id3_parse_string()` in `compat.c`, so
+  `id3_ucs4_length()` is never handed a NULL pointer, and makes
+  `id3_parse_string()` return NULL for an unknown encoding. The script applies it
+  to `compat.gperf` and `parse.c` as Debian ships it, and the same compat hunk to
+  the shipped, gperf-generated `compat.c`, so `gperf` is not needed.
+
+Each directory ends with `.libs/libid3tag.a` and the headers (`id3tag.h`) beside
+it, which is what `build/build.sh` reads.
 The vulnerable parser links with `-lz`.
 
 ## Build and copy to the guest
@@ -67,7 +84,7 @@ directory, default `/tmp`), `REPRIEVE_GUEST_PORT` (default 2222).
 
 ## Enforcing security policy
 
-Run these commands inside WSL Ubuntu-24.04 as `arsandbox`, from this repository.
+Run these commands inside WSL Ubuntu-24.04, from this repository.
 The image builder owns only `~/vm-secpol` on SSH port 2223 and the optional
 `~/vm-secpol-baseline` on port 2227. It checks a running QEMU's disk ownership
 before stopping it. Building recreates that image's disk, including its data
@@ -373,7 +390,7 @@ exits non-zero when a check fails:
   no supervisor that request is admitted; when the supervisor starts, the
   service's next dispatch still subscribes, which is what a lost flag would make
   impossible.
-- **A refresh costs nothing.** Ten seconds of steady traffic through a service
+- **A refresh adds no mapping.** Ten seconds of steady traffic through a service
   that already refuses the poison: exactly one subscription, exactly one ledger
   registration and the same mapping count as before the traffic (read from
   `/proc/<pid>/pmap`), and the poison is still refused at the end. A refresh that
@@ -395,8 +412,8 @@ exits non-zero when a check fails:
   the guest: the same pid with another start time is a different service and
   inherits nothing, and a dead process's slot is freed. A literal pid collision
   needs the kernel to hand a dead pid out again, one full generation of the pid
-  counter (measured on the guest: 2^19 process starts); the probe drives the same
-  key with the kernel's own start times instead.
+  counter; the probe drives the same key with the kernel's own start times
+  instead.
 - **The request bound.** A 65,535-byte request (`max_poison.id3`) kills the
   service, is recorded whole (`request-bytes: 65535`, `truncated: no`) and
   byte-identical, and is refused by `write()` and `devctl()` afterwards. One byte
@@ -542,81 +559,6 @@ inherits credentials regardless of the daemon's UID. The selected credentials
 must have read access to the spool and append access to its log; the deployment
 policy must authorize that credential change.
 
-## Run the fleet demo: two vehicles, one tower
-
-The fleet is two QEMU guests on this host, each built with `mkqnximage` and each
-with two NICs: `vtnet0` for QEMU user networking (SSH forwarded from the host) and
-`vtnet1` for the fleet segment. The segment is a virtual Ethernet cable between
-the guests: a QEMU `dgram` netdev per guest, so a frame one sends is a frame the
-other receives, with no echo back to the sender. `vehicle-a` is
-`root@127.0.0.1:2224` at `10.77.0.1`, `vehicle-b` `root@127.0.0.1:2225` at
-`10.77.0.2`. Nothing on the segment is routed to the host or beyond it.
-
-```sh
-bash build/fleet_vm.sh create a     # once per vehicle, ~/vm-fleet-a, ~/vm-fleet-b
-bash build/fleet_vm.sh create b
-bash build/fleet_vm.sh boot a       # also sets the segment address
-bash build/fleet_vm.sh boot b
-bash build/fleet_demo.sh            # builds once, copies to both, runs both scenes
-bash build/fleet_vm.sh stop a
-bash build/fleet_vm.sh stop b
-```
-
-`build/build_fleet.sh` builds the whole stack once and copies the same bytes to
-both guests (`/tmp/fleet` by default): `reprieved`, `reprieve-cases`,
-`reprieve-herd`, `herd_forge`, `herd_proxy`, the victim stack and its fixtures,
-and the guest script. A vehicle imports a case only for an executable it has seen
-run, by SHA-256, so the two must run byte-identical binaries; the demo compares
-six of them on both before it starts. A binary that is still running cannot be
-overwritten on QNX, so before it copies, the demo stops whatever an earlier run
-left behind with the `reset` step already on the guests.
-
-`build/fleet_demo.sh` runs two scenes and prints counts per vehicle:
-
-- **Scene 2, two vehicles, one broadcast.** `vehicle-a` runs `/dev/radio` under a
-  plain relaunch loop with no Reprieve (the stock dumper holds the dumper slot);
-  `vehicle-b` runs the same service under `reprieved`, in ledger mode. The tower
-  on `vehicle-a`'s segment address multicasts to both tuners. Each SIGUSR1 sends
-  the poison and then a burst of good tags. `vehicle-a`'s service dies on every
-  poison; `vehicle-b`'s dies once, refuses the same bytes at the door from then
-  on, and keeps its service, its clients and its tag stream.
-- **Scene 3, the Herd.** `vehicle-b` shares its case over the segment;
-  `vehicle-a`, which then starts Reprieve on an empty spool, imports it. The
-  import is stored `IMPORTED, UNPROVEN`, not armed. Then, in order:
-  - every wire fault is fired at `vehicle-b` (`herd_forge`), and every one gets
-    the same answer on the wire; what each one was refused for is read back from
-    `vehicle-b`'s own log and compared with the design, line by line;
-  - a forged good tag that is well formed is stored, still not armed;
-  - both vehicles' rosters are rewritten: `vehicle-b`'s old key marked `revoked`
-    and its replacement pinned `active`; `vehicle-a`, still running, refuses the
-    old key at once, refuses `vehicle-b` while it still authenticates with it,
-    and then accepts the new key after `vehicle-b` is restarted on it;
-  - a proxy copies the whole transfer: the case arrives, and the copy holds no
-    case plaintext; a proxy that changes one ciphertext byte gets it refused; a
-    roster member that greets as `vehicle-b` gets nothing after its hello;
-  - three stalled connections do not stop an honest transfer; after the deadline
-    they are dropped; eight stalled connections fill the cap and a ninth is
-    refused at it, and the fleet recovers once they are gone;
-  - then the poison comes again: the unarmed import refuses nothing, so
-    `vehicle-a`'s service dies once and its own case (armed) refuses it from then
-    on; that case goes back to `vehicle-b`, which already has it.
-
-Both guests keep the same `/tmp` across a reboot on this image, so `reset` (the
-demo's first step) empties the spool, the logs and the dumper's core directory
-before each scene, and gives the stock dumper back on a vehicle that is not
-running Reprieve.
-
-The earlier suites run against either guest with the port (and directory)
-overrides; `fleet_vm.sh stop a` then `boot a` is a real reboot of that vehicle:
-
-```sh
-REPRIEVE_GUEST_PORT=2224 bash build/run_trials.sh
-REPRIEVE_GUEST_PORT=2224 bash build/stack_demo.sh
-REPRIEVE_GUEST_DIR=/tmp/door REPRIEVE_GUEST_PORT=2224 bash build/run_door_trials.sh door
-bash build/fleet_vm.sh stop a && bash build/fleet_vm.sh boot a
-REPRIEVE_GUEST_DIR=/tmp/door REPRIEVE_GUEST_PORT=2224 bash build/run_door_trials.sh import
-```
-
 ## The Herd: a case file from another vehicle
 
 `reprieve-herd` (`src/reprieve_herd.c`, protocol in `src/herd.h`) shares cases
@@ -689,7 +631,7 @@ so all three commands take the roster and a private key.
   the crash shares that case: `share` skips a case whose record says
   `origin: import`.
 - **How arming works, and does not.** An imported case arms only after a re-proof
-  on the importing vehicle (item 3): `reprieved` runs the exact request against
+  on the importing vehicle: `reprieved` runs the exact request against
   clean copies of the executable and arms it only on a FATAL ALONE verdict, on
   the full request and its minimised form. The demo shows the honest negative —
   when the imported case does not stop the poison, the vehicle then makes its
@@ -766,7 +708,7 @@ reprieve-antidote receive -o <operators> -s <state> --from <path>
   renamed into place and its directory fsynced. If it cannot be saved, nothing is
   imported. The sequence stays used when the import stores the case or refuses it
   for what it is (`EINVAL`, `EBADMSG`, `ENOENT`, `EEXIST`, `EFBIG`); any other
-  answer puts the old sequence back and the antidote is held back, as it is when
+  answer (shown with `REPRIEVE_ANTIDOTE_KILL=1`) puts the old sequence back and the antidote is held back, as it is when
   the import node is not there, the operators file cannot be read, or the state
   cannot be locked or saved. A held-back antidote whose sequence was put back
   (or never moved) counts when it is sent again. A body that does not end in its
@@ -798,7 +740,7 @@ reprieve-antidote receive -o <operators> -s <state> --from <path>
   SIGTERM the receiver prints `  ANTIDOTE received= stored= dropped= held=`. With
   `--from` the exit status is 0 stored, 1 dropped or held back, 2 usage or I/O.
 - **Unarmed, like every import, until re-proved.** An imported case arms only
-  after a re-proof on the unit (item 3) verdicts it FATAL ALONE: the unit runs
+  after a re-proof on the unit verdicts it FATAL ALONE: the unit runs
   the exact request against clean copies of the executable before arming.
 - **On an enforcing image** the receiver runs as uid 1019 in
   `reprieve_antidote_t`: it may use files on `/data` its uid can open, the network
@@ -835,27 +777,12 @@ bash build/run_antidote_trials.sh secure 3
 bash build/run_antidote_trials.sh test-secure 3
 ```
 
-The demo puts four units on one segment: a QEMU socket multicast network that
-every guest joins (`10.78.0.N`, SSH on `2239+N`), each guest a qcow2 overlay on
-one base image. Unit 1 is the station's tower and the operator; units 2 and 3 are
-on the air for the first poison and each dies once; unit 4 comes on later and
-takes the antidote the operator signed from unit 2's case. Then the forged copy,
-the replay and an antidote at the datagram limit cross the segment, and the
-poison comes again:
+`REPRIEVE_ANTIDOTE_KILL=1` adds the step that stops and then kills the import's
+supervisor with a write in flight; it is off by default.
 
-```sh
-for n in 1 2 3 4; do bash build/antidote_vm.sh create $n; bash build/antidote_vm.sh boot $n segment; done
-bash build/antidote_demo.sh
-for n in 1 2 3 4; do bash build/antidote_vm.sh stop $n; done
-```
+## The re-proof: sandbox re-run, verdicts and delta-debug
 
-`build/antidote_vm.sh boot <n> cable` instead gives units 1 and 2 the fleet
-demo's two-guest cable, so `REPRIEVE_FLEET_PORT_A=2240 REPRIEVE_FLEET_PORT_B=2241
-bash build/fleet_demo.sh` runs on them.
-
-## The re-proof: sandbox re-run, verdicts and delta-debug (item 3)
-
-`reprieve-repro` is the item 3 re-proof engine. It re-runs the exact recovered
+`reprieve-repro` is the re-proof engine. It re-runs the exact recovered
 request against clean starts of the binary that crashed and classifies it:
 
 ```sh
@@ -929,7 +856,7 @@ and the parse.
   digest of the executable that died. A rebuilt or fixed executable digests
   differently and is not bound by old cases, so a fixed build retires them without
   anyone acting. Saying a refusal was retired *because a fixed build survives the
-  request* needs item 3's re-proof, which is wired (see the re-proof section).
+  request* needs the re-proof, which is wired (see the re-proof section).
 - **What the executable digest is.** `reprieved` reads the ELF header at the
   process's load base (`debug_process_t.base_address`) and each read-only,
   executable `PT_LOAD` segment from the process's own address space with the
@@ -997,7 +924,7 @@ and the parse.
   case is marked `LOCAL, UNPROVEN`: this machine saw the crash, and nothing has
   re-proved it. A request that was in flight when the service died for some other
   reason is refused too, until the executable changes. Telling those apart is
-  item 3's job.
+  the re-proof's job.
 - **The request bound.** A ledger slot is `REPRIEVE_REQUEST_MAX` bytes, and so is
   `reprieved`'s recovery buffer and the victim's resmgr receive buffer
   (`resmgr_attr_t.msg_max_size`, the largest message the resource manager takes
@@ -1034,7 +961,7 @@ stored and the rejection is logged, but the writer is not told.
 
 An accepted import is stored `IMPORTED, UNPROVEN`, `armed: no`, whatever the file
 claims; its status, verdict and counts are display text. It is then re-proved on
-this machine (item 3): a FATAL ALONE verdict arms it (`IMPORTED, PROVEN`) on the
+this machine: a FATAL ALONE verdict arms it (`IMPORTED, PROVEN`) on the
 full request and the minimised bytes; NOT REPRODUCED or STATE-DEPENDENT leaves
 it unarmed, with the verdict recorded. Until the re-proof reports, it refuses
 nothing.

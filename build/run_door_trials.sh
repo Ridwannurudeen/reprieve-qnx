@@ -1,7 +1,7 @@
 #!/bin/bash
 #
 # Build Reprieve and run the door and case-file trials (items 4 and 5) on the QEMU
-# guest. Run inside WSL as arsandbox:
+# guest. Run inside WSL:
 #   bash build/run_door_trials.sh door     # door end to end, export, forged and
 #                                          # malformed imports (one boot)
 #   bash build/run_door_trials.sh import   # after rebooting the guest: import the
@@ -11,7 +11,7 @@
 set -e
 
 SRC="$(cd "$(dirname "$0")/.." && pwd)"
-WORK=${REPRIEVE_WORK:-/home/arsandbox/work/reprieve-build}
+WORK=${REPRIEVE_WORK:-$HOME/work/reprieve-build}
 GDIR=${REPRIEVE_GUEST_DIR:-/tmp}
 PORT=${REPRIEVE_GUEST_PORT:-2222}
 EXPORT=$WORK.export-0.case

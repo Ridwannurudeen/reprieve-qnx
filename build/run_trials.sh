@@ -1,7 +1,7 @@
 #!/bin/bash
 #
 # Build Reprieve and run the end-to-end recovery trials on the QEMU guest, in the
-# guest directory the build copied to. Run inside WSL as arsandbox:
+# guest directory the build copied to. Run inside WSL:
 #   bash build/run_trials.sh
 set -e
 

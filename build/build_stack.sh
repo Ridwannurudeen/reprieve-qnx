@@ -1,7 +1,7 @@
 #!/bin/bash
 #
 # Cross-build the demonstration stack and copy it to the QEMU guest. Run inside
-# WSL as arsandbox:
+# WSL:
 #   bash build/build_stack.sh
 #
 # build/build.sh builds reprieved, radio_rm and the tag fixtures and copies them;
@@ -11,7 +11,7 @@
 set -e
 
 SRC="$(cd "$(dirname "$0")/.." && pwd)"
-WORK=${REPRIEVE_WORK:-/home/arsandbox/work/reprieve-build}
+WORK=${REPRIEVE_WORK:-$HOME/work/reprieve-build}
 GDIR=${REPRIEVE_GUEST_DIR:-/tmp}
 GUEST=root@127.0.0.1
 PORT=${REPRIEVE_GUEST_PORT:-2222}
@@ -19,7 +19,7 @@ SSHOPT="-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=
 
 bash "$SRC/build/build.sh"
 
-source /home/arsandbox/qnx800/qnxsdp-env.sh >/dev/null
+source "${QNX_SDP:-$HOME/qnx800}/qnxsdp-env.sh" >/dev/null
 CC="qcc -Vgcc_ntox86_64 -Wall -O0 -g"
 
 # build.sh has already copied victim/*.c and radio.h into $WORK.

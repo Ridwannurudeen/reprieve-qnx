@@ -1,9 +1,8 @@
 #!/bin/bash
 #
-# Build Reprieve and the head unit and run the campaign trials (R2) on the QEMU
+# Build Reprieve and the head unit and run the campaign trials on the QEMU
 # guest: n poisons among good tags against three arms (restart only, door, door
-# with rewind), for a number of rounds. Plain image only. Run inside WSL as
-# arsandbox:
+# with rewind), for a number of rounds. Plain image only. Run inside WSL:
 #   bash build/run_campaign.sh [n] [rounds]       (default 100 1)
 #   bash build/run_campaign.sh summary [-n n] <log>...   (parse guest logs only)
 # REPRIEVE_GUEST_PORT must be set: the runner never falls back to a default
@@ -119,7 +118,7 @@ ROUNDS=${2:-1}
     { echo "usage: run_campaign.sh [n] [rounds] | summary [-n n] <log>..." >&2; exit 2; }
 [ -n "${REPRIEVE_GUEST_PORT:-}" ] || { echo 'set REPRIEVE_GUEST_PORT to the guest ssh port' >&2; exit 2; }
 SRC=$(cd "$(dirname "$0")/.." && pwd)
-WORK=${REPRIEVE_WORK:-/home/arsandbox/work/reprieve-build}
+WORK=${REPRIEVE_WORK:-$HOME/work/reprieve-build}
 GDIR=${REPRIEVE_GUEST_DIR:-/tmp}
 PORT=$REPRIEVE_GUEST_PORT
 LOGDIR=$WORK.campaign-runs

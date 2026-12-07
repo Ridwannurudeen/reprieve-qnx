@@ -1,8 +1,7 @@
 #!/bin/bash
 #
 # Cross-build the thread-pool resource manager (examples/pool_rm.c) four ways,
-# and the one-request client, and copy them to the QEMU guest. Run inside WSL
-# as arsandbox:
+# and the one-request client, and copy them to the QEMU guest. Run inside WSL:
 #   REPRIEVE_GUEST_PORT=<port> bash build/build_pool.sh
 #
 # build/build.sh builds libreprieve.a and reprieved first. The variants:
@@ -15,7 +14,7 @@
 set -e
 
 SRC="$(cd "$(dirname "$0")/.." && pwd)"
-WORK=${REPRIEVE_WORK:-/home/arsandbox/work/reprieve-build}
+WORK=${REPRIEVE_WORK:-$HOME/work/reprieve-build}
 GDIR=${REPRIEVE_GUEST_DIR:-/tmp}
 GUEST=root@127.0.0.1
 PORT=${REPRIEVE_GUEST_PORT:?set REPRIEVE_GUEST_PORT to the ssh port of your own guest}
@@ -24,7 +23,7 @@ SSHOPT="-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=
 
 bash "$SRC/build/build.sh"
 
-source /home/arsandbox/qnx800/qnxsdp-env.sh >/dev/null
+source "${QNX_SDP:-$HOME/qnx800}/qnxsdp-env.sh" >/dev/null
 CC="qcc -Vgcc_ntox86_64 -Wall -O0 -g"
 cd "$WORK"
 cp "$SRC"/examples/pool_rm.c "$SRC"/tools/rm_send.c .

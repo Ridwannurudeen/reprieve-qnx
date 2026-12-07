@@ -2,7 +2,7 @@
 #
 # Build Reprieve and the head unit and run the rewind trials on the QEMU guest,
 # once with each way out of the fault handler (siglongjmp, then a rewritten
-# ucontext). Run inside WSL as arsandbox:
+# ucontext). Run inside WSL:
 #   bash build/run_rewind_trials.sh [rounds]   (default 1)
 # Uses the same REPRIEVE_WORK, REPRIEVE_GUEST_DIR and REPRIEVE_GUEST_PORT
 # overrides as build/build.sh.

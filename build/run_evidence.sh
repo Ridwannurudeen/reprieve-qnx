@@ -2,7 +2,7 @@
 #
 # Build, run one demonstration on the QEMU guest as an evidence pack, bring the
 # pack back to evidence/runs/<name>/ (gitignored: it holds results of a QNX run)
-# and verify it on this host with no QNX SDK. Run inside WSL as arsandbox:
+# and verify it on this host with no QNX SDK. Run inside WSL:
 #   REPRIEVE_GUEST_PORT=<port> bash build/run_evidence.sh [name]   (default demo)
 # REPRIEVE_GUEST_PORT, your own guest's ssh port, is required; REPRIEVE_WORK and
 # REPRIEVE_GUEST_DIR are the same overrides as build/build.sh. Exits non-zero when a check fails.

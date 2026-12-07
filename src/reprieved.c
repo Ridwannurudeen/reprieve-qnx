@@ -1405,8 +1405,8 @@ static void record_case(int c, struct case_record *rec, const char *route, long 
         rec->armed = true;
         rec->arming = strcmp(rec->outcome, "rewound") == 0
                           ? "this machine saw this exact request fault this executable, rewound in place; "
-                            "not re-proved (item 3)"
-                          : "this machine saw this exact request kill this executable; not re-proved (item 3)";
+                            "not re-proved"
+                          : "this machine saw this exact request kill this executable; not re-proved";
     }
     if (write_meta(c, rec) == -1) {
         dprintf(fd, "  case record not written: %s; not armed\n", strerror(errno));
