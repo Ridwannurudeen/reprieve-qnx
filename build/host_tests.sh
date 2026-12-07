@@ -246,7 +246,9 @@ while ! grep -q '^== a service that starts before the supervisor' "$D/out" 2>/de
     /bin/sleep 0.1; k=$((k+1))
 done
 pkill -KILL -s "$(ps -o sid= -p "$(pgrep -f "hardening_trials.sh $D" | head -1)" | tr -d ' ')" 2>/dev/null
-while kill -0 "$bg" 2>/dev/null; do /bin/sleep 0.1; done
+k=0
+while kill -0 "$bg" 2>/dev/null && [ "$k" -lt 200 ]; do /bin/sleep 0.1; k=$((k+1)); done
+check "the stopped hardening test process exits within 200 polls" no "$(kill -0 "$bg" 2>/dev/null && echo yes || echo no)"
 section=$(sed -n '/^== the executable digest/,/^== a service that starts/p' "$D/out")
 row() { echo "$section" | grep -F "$1" | grep -oE '(PASS|FAIL)$'; }
 check "the section ran to its end" 1 "$(echo "$section" | grep -c '^== a service that starts')"
@@ -582,6 +584,209 @@ check "an existing evidence/runs/<name> refuses the run" 1 "$([ "$RC" -ne 0 ] &&
 check "  before any image is built" 0 "$(called build_secpol_image-build)"
 check "  and says why" 1 "$(said 'fleet already exists$')"
 rm -rf "$T"
+
+echo "== offline replay: local assets and the verifier's script report"
+OUT=$(PYTHONPATH="$SRC/evidence" python3 -B - "$SRC" 2>&1 <<'PY'
+import contextlib
+import io
+import json
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+from test_verify import Fleet
+import verify
+
+source = Path(sys.argv[1])
+page = (source / "evidence/replay.html").read_text()
+assert "http://" not in page and "https://" not in page, "replay references a network asset"
+assert './packs/fleet-report.js' in page, "replay does not load the local script report"
+with tempfile.TemporaryDirectory() as root:
+    fleet = Fleet(root, policy="secure").write()
+    script = Path(root) / "fleet-report.js"
+    report = Path(root) / "fleet-report.json"
+    sys.argv = [
+        "verify.py", "--fleet", str(fleet.dir), "--roster", str(fleet.roster),
+        "--operators", str(fleet.operators), "--pins", str(fleet.pins_path),
+        "--json", str(report), "--report-js", str(script),
+    ]
+    with contextlib.redirect_stdout(io.StringIO()):
+        assert verify.main() == 0, "synthetic fleet verification failed"
+    text = script.read_text()
+    prefix = "window.REPRIEVE_REPORT = "
+    assert text.startswith(prefix) and text.endswith(";\n"), "report script is not the expected assignment"
+    parsed = json.loads(text[len(prefix):-2])
+    assert parsed == json.loads(report.read_text()), "JSON and script reports differ"
+    assert parsed["schema"] == "reprieve-report-v1" and parsed["verified"] is True
+    assert parsed["units"] == 3 and parsed["denials"]["passed"] == 20
+    subprocess.run(["node", "-e", r'''
+const assert = require("node:assert/strict");
+const vm = require("node:vm");
+const input = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
+const scripts = [...input.page.matchAll(/<script([^>]*)>([\s\S]*?)<\/script>/g)];
+assert.equal(scripts.length, 2);
+assert.match(scripts[0][1], /src="\.\/packs\/fleet-report\.js"/);
+const code = scripts[1][2];
+class Element {
+    constructor(tag) {
+        this.tagName = tag;
+        this.children = [];
+        this.listeners = {};
+        this.hidden = false;
+        this.value = "";
+        this.classes = new Set();
+        this.classList = {add: value => this.classes.add(value), remove: value => this.classes.delete(value)};
+    }
+    set textContent(value) { this.value = String(value); this.children = []; }
+    get textContent() { return this.value + this.children.map(child => child.textContent).join(""); }
+    set innerHTML(value) { throw new Error("Markup assignment is forbidden"); }
+    append(...nodes) { nodes.forEach(node => assert.ok(node instanceof Element)); this.children.push(...nodes); }
+    replaceChildren(...nodes) { this.value = ""; this.children = []; this.append(...nodes); }
+    addEventListener(type, callback) { (this.listeners[type] ||= []).push(callback); }
+    dispatch(type, event = {}) { for (const callback of this.listeners[type] || []) callback(event); }
+    contains(node) { return node === this || this.children.some(child => child.contains(node)); }
+}
+function open(reportScript) {
+    const nodes = {};
+    for (const match of input.page.matchAll(/<(\w+)[^>]*\bid="([^"]+)"[^>]*>([^<]*)/g)) {
+        nodes[match[2]] = new Element(match[1]);
+        nodes[match[2]].textContent = match[3];
+    }
+    const document = new Element("document");
+    document.getElementById = id => { assert.ok(nodes[id], id); return nodes[id]; };
+    document.createElement = tag => new Element(tag);
+    const readers = [];
+    class Reader extends Element {
+        constructor() { super("reader"); readers.push(this); }
+        readAsText(file) { this.file = file; }
+    }
+    const context = {document, window: {}, FileReader: Reader};
+    if (reportScript !== undefined) vm.runInNewContext(reportScript, context, {timeout: 1000});
+    vm.runInNewContext(code, context, {timeout: 1000});
+    return {nodes, document, readers};
+}
+const assignment = report => "window.REPRIEVE_REPORT = " + JSON.stringify(report) + ";";
+const copy = value => JSON.parse(JSON.stringify(value));
+const original = input.report;
+const markup = '<img src=x onerror="throw 1">&<script>throw 2</script>';
+const failed = {schema: "reprieve-report-v1", verified: false, record: false, failures: [markup], manifest: {verified: false}};
+function banners(page, record, verification) {
+    assert.equal(page.nodes["record-banner"].hidden, record);
+    assert.equal(page.nodes["verification-banner"].hidden, verification);
+    assert.equal(page.nodes["record-banner"].textContent, "NOT THE RUN OF RECORD");
+}
+function rendered(page, report = original) {
+    banners(page, report.record, true);
+    const output = page.nodes.report;
+    assert.equal(output.children.length, 3);
+    const counters = output.children[0].children.find(node => node.className === "counters");
+    assert.deepEqual(counters.children.map(node => node.children.map(part => part.textContent)), [
+        ["Units", String(report.units)], ["Poison exposures", String(report.exposures)], ["Service crashes", String(report.crashes)],
+        ...(report.denials ? [["Enforcing denials passed", "20"]] : [])
+    ]);
+    const units = output.children[1].children[1].children;
+    assert.equal(units.length, report.units);
+    report.unit_reports.forEach((unit, index) => {
+        assert.match(units[index].textContent, new RegExp(unit.unit));
+        assert.ok(units[index].textContent.includes(unit.exposures + " poison exposures"));
+    });
+    assert.match(units[0].textContent, /Captured the request/);
+    assert.match(units[1].textContent, /FATAL ALONE 3\/3/);
+    assert.match(units[1].textContent, /NOT REPRODUCED 0\/3/);
+    for (const key of ["commit", "pins", "roster", "operators"]) assert.ok(output.children[2].textContent.includes(report[key]));
+}
+function rejected(report) {
+    const page = open(assignment(report));
+    banners(page, false, false);
+    assert.equal(page.nodes["verification-banner"].textContent, "REPORT NOT ACCEPTED");
+    assert.equal(page.nodes.report.children.length, 0);
+}
+function choose(page, text, name = "fleet-report.json", size = text.length) {
+    page.nodes["report-file"].files = [{name, size}];
+    page.nodes["report-file"].dispatch("change");
+    const reader = page.readers[page.readers.length - 1];
+    return () => { reader.result = text; reader.dispatch("load"); };
+}
+const empty = open();
+banners(empty, false, false);
+assert.equal(empty.nodes["verification-banner"].textContent, "NO VERIFIED REPORT LOADED");
+assert.match(empty.nodes.status.textContent, /No local fleet report found/);
+rendered(open(input.script));
+const record = {...original, record: true};
+rendered(open(assignment(record)), record);
+const minimum = copy(original);
+minimum.unit_reports.forEach(unit => { unit.exposures = 1 + (unit.role === "origin" || unit.harmless_decline !== null ? 2 : 1); });
+minimum.exposures = minimum.unit_reports.reduce((sum, unit) => sum + unit.exposures, 0);
+rendered(open(assignment(minimum)), minimum);
+const baseline = copy(original);
+baseline.policy = "baseline";
+delete baseline.denials;
+rendered(open(assignment(baseline)), baseline);
+const failure = open(assignment(failed));
+banners(failure, false, false);
+assert.equal(failure.nodes["verification-banner"].textContent, "VERIFICATION FAILED");
+assert.equal(failure.nodes.report.children[0].children[1].children[0].textContent, markup);
+assert.equal(failure.nodes.report.children[0].children[1].children[0].children.length, 0);
+for (const bad of [null, [], {}, {...original, schema: "other"}, {...original, record: "true"}, {...original, units: 4}, {...failed, units: 3}, {...failed, record: true}, {...original, denials: {unit: "unit-a", passed: 19, failed: 0}}]) rejected(bad);
+for (const alter of [
+    report => { report.unit_reports.forEach(unit => { unit.exposures = 1; }); },
+    report => { report.unit_reports.forEach(unit => { unit.exposures = unit.role === "origin" || unit.harmless_decline !== null ? 2 : 1; }); },
+    report => { report.unit_reports[2].exposures += 1; }
+]) {
+    const bad = copy(original);
+    alter(bad);
+    bad.exposures = bad.unit_reports.reduce((sum, unit) => sum + unit.exposures, 0);
+    rejected(bad);
+}
+const picked = open(input.script);
+const finish = choose(picked, JSON.stringify(record), markup);
+banners(picked, false, false);
+assert.equal(picked.nodes.report.children.length, 0);
+finish();
+rendered(picked, record);
+assert.equal(picked.nodes.status.textContent, "Loaded " + markup + ".");
+const stale = choose(picked, JSON.stringify(failed));
+const oldReader = picked.readers[picked.readers.length - 1];
+choose(picked, JSON.stringify(record))();
+rendered(picked, record);
+stale();
+oldReader.dispatch("error");
+rendered(picked, record);
+const cancelled = choose(picked, JSON.stringify(record));
+picked.document.dispatch("drop", {preventDefault() {}, dataTransfer: {files: []}});
+cancelled();
+banners(picked, false, false);
+assert.equal(picked.nodes.report.children.length, 0);
+assert.match(picked.nodes.status.textContent, /Drop exactly one/);
+choose(picked, "{")();
+banners(picked, false, false);
+assert.equal(picked.nodes["verification-banner"].textContent, "REPORT NOT ACCEPTED");
+const unreadable = choose(picked, JSON.stringify(record));
+picked.readers[picked.readers.length - 1].dispatch("error");
+assert.match(picked.nodes.status.textContent, /could not be read/);
+const before = picked.readers.length;
+choose(picked, "{}", "large.json", (1 << 20) + 1);
+assert.equal(picked.readers.length, before);
+unreadable();
+banners(picked, false, false);
+assert.equal(picked.nodes.report.children.length, 0);
+const dropped = open();
+let prevented = 0;
+const preventDefault = () => { prevented += 1; };
+dropped.nodes["drop-zone"].dispatch("dragenter", {preventDefault});
+assert.ok(dropped.nodes["drop-zone"].classes.has("dragging"));
+dropped.document.dispatch("drop", {preventDefault, dataTransfer: {files: [{name: "dropped.json", size: input.script.length}]}});
+assert.equal(prevented, 2);
+assert.ok(!dropped.nodes["drop-zone"].classes.has("dragging"));
+dropped.readers[0].result = JSON.stringify(original);
+dropped.readers[0].dispatch("load");
+rendered(dropped);
+'''], input=json.dumps({"page": page, "script": text, "report": parsed}), text=True, check=True, timeout=15)
+PY
+); rc=$?
+[ "$rc" -eq 0 ] || printf '%s\n' "$OUT"
+check "offline replay rendering, validation and file selection" 0 "$rc"
 
 echo "== host tests: $passes passed, $fails failed"
 [ "$fails" -eq 0 ]

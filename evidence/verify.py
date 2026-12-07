@@ -21,8 +21,11 @@ the campaign size the fleet must have.
 import argparse
 import hashlib
 import json
+import os
 import re
+import stat
 import sys
+import tempfile
 from pathlib import Path
 
 from cryptography.exceptions import InvalidSignature
@@ -396,7 +399,7 @@ def check_proven(received, meta, request, minimised, say):
             received.get(k) == meta.get(k),
             f"received.meta: {k} differs from the exported case",
         )
-    # item 3 arms the door on the minimised bytes, not on the full request, so
+    # The re-proof's minimiser arms the door on the minimised bytes, so
     # the signed record must bind the minimised artifact's length and digest,
     # and the signed pack carries those bytes. The minimiser only removes bytes,
     # so the form is the request or the request with bytes removed (its bounded
@@ -471,6 +474,7 @@ def verify(pack, roster, say=print):
         f"PASS  herd handshake {sender} -> {receiver}: both signatures verify under active pinned keys; "
         f"the encrypted body is export.case's length"
     )
+    return {"kind": "pack", "manifest": {"verified": True, "units": [signer]}}
 
 
 ORIGIN_FILES = (
@@ -567,8 +571,13 @@ def parse_unit(data, what):
     require(lines[0] == b"reprieve-fleet-unit: 1", f"{what}: not a fleet unit record")
     unit = records(lines[1:], what)
     require(
-        sorted(unit) == ["harmless", "order", "record", "role", "unit"],
+        sorted(k for k in unit if k != "policy")
+        == ["harmless", "order", "record", "role", "unit"],
         f"{what}: not its five keys",
+    )
+    require(
+        "policy" not in unit or unit["policy"] in ("secure", "baseline"),
+        f"{what}: policy is not secure or baseline",
     )
     require(
         re.fullmatch(r"[1-9][0-9]?", unit["order"]) is not None, f"{what}: no order"
@@ -887,11 +896,16 @@ def read_pins(path):
 
     try:
         pins = json.loads(data, object_pairs_hook=strict)
-    except ValueError:
+    except (ValueError, RecursionError):
         raise Refused(f"{what}: not JSON") from None
     require(
-        isinstance(pins, dict) and sorted(pins) == sorted(PIN_KEYS),
+        isinstance(pins, dict)
+        and sorted(k for k in pins if k != "policy") == sorted(PIN_KEYS),
         f"{what}: not exactly its keys {', '.join(PIN_KEYS)}",
+    )
+    require(
+        "policy" not in pins or pins["policy"] in ("secure", "baseline"),
+        f"{what}: policy is not secure or baseline",
     )
     require(
         type(pins["reprieve-fleet-pins"]) is int and pins["reprieve-fleet-pins"] == 1,
@@ -911,9 +925,9 @@ def read_pins(path):
     units = pins["units"]
     require(
         isinstance(units, dict)
-        and len(units) >= 2
+        and 2 <= len(units) <= 26
         and all(
-            re.fullmatch(r"[a-z0-9-]{1,32}", u) is not None
+            re.fullmatch(r"unit-[a-z]", u) is not None
             and isinstance(k, str)
             and re.fullmatch(r"[0-9a-f]{64}", k) is not None
             for u, k in units.items()
@@ -956,8 +970,7 @@ def verify_fleet(fleet, roster, operators, pins, say=print, units=None, n=None, 
     pinned = [key for entries in keys.values() for key, _ in entries]
     require(len(pinned) == len(set(pinned)), "the roster pins one key for two units")
     require(
-        keys
-        == {u: [(bytes.fromhex(k), True)] for u, k in pinned_run["units"].items()},
+        keys == {u: [(bytes.fromhex(k), True)] for u, k in pinned_run["units"].items()},
         f"roster: not exactly the units and keys the pins hold ({pins.name})",
     )
     require(
@@ -978,7 +991,13 @@ def verify_fleet(fleet, roster, operators, pins, say=print, units=None, n=None, 
     packs = sorted(p.name for p in fleet.iterdir() if p.is_dir())
     for p in fleet.iterdir():
         require(
-            p.is_dir() or p.resolve() in (roster.resolve(), operators.resolve()),
+            p.is_dir()
+            or p.resolve() in (roster.resolve(), operators.resolve())
+            or (
+                p.name in ("fleet-report.json", "fleet-report.js")
+                and p.is_file()
+                and not p.is_symlink()
+            ),
             f"{p.name}: a file at the fleet's root that is neither its roster nor its operators",
         )
     for u in names:
@@ -999,13 +1018,24 @@ def verify_fleet(fleet, roster, operators, pins, say=print, units=None, n=None, 
         unit = parse_unit(
             signed_file(fleet / u, "unit.meta", digests, where), f"{where}unit.meta"
         )
+        require(
+            unit.get("policy") == pinned_run.get("policy"),
+            f"{where}unit.meta: policy differs from the pins",
+        )
         if unit["role"] == "origin":
             files = ORIGIN_FILES
         elif unit["harmless"] == "yes":
             files = DECLINER_FILES
         else:
             files = RECEIVER_FILES
+        if pinned_run.get("policy") == "secure" and u == "unit-a":
+            files += ("secpol_denials.log",)
         signer, data = check_signed(fleet / u, keys, files, where)
+        if "secpol_denials.log" in data:
+            require(
+                data["secpol_denials.log"] == b"secpol denials: 20 passed, 0 failed\n",
+                f"{where}secpol_denials.log: not exactly 'secpol denials: 20 passed, 0 failed'",
+            )
         held = sorted(p.name for p in (fleet / u).iterdir())
         require(
             held == sorted(files + ("MANIFEST", "MANIFEST.sig")),
@@ -1015,9 +1045,7 @@ def verify_fleet(fleet, roster, operators, pins, say=print, units=None, n=None, 
         fleet_units[u] = (unit, data)
     say(f"PASS  {len(names)} packs, each sealed by its own unit's active pinned key")
     marks = sorted({fleet_units[u][0]["record"] for u in names})
-    require(
-        len(marks) == 1, "the units disagree on whether this is the run of record"
-    )
+    require(len(marks) == 1, "the units disagree on whether this is the run of record")
     record = marks[0] == "yes"
     require(
         record == pinned_run["record"],
@@ -1087,6 +1115,7 @@ def verify_fleet(fleet, roster, operators, pins, say=print, units=None, n=None, 
     require(hrequest != request, "harmless.ad: its request is the poison's")
 
     exposures = crashes = 0
+    unit_reports = []
     for u in order:
         unit, data = fleet_units[u]
         where = f"{u}/"
@@ -1191,7 +1220,28 @@ def verify_fleet(fleet, roster, operators, pins, say=print, units=None, n=None, 
         )
         exposures += sent + cn
         crashes += lost
-    require(first_n == pinned_run["n"], f"n={first_n}, but the pins hold {pinned_run['n']}")
+        unit_reports.append(
+            {
+                "unit": u,
+                "order": int(unit["order"]),
+                "role": unit["role"],
+                "exposures": sent + cn,
+                "crashes": lost,
+                "verdict": (
+                    {"verdict": "FATAL ALONE", "crashes": "3/3", "armed": True}
+                    if unit["role"] == "receiver"
+                    else None
+                ),
+                "harmless_decline": (
+                    {"verdict": "NOT REPRODUCED", "crashes": "0/3", "armed": False}
+                    if unit["harmless"] == "yes"
+                    else None
+                ),
+            }
+        )
+    require(
+        first_n == pinned_run["n"], f"n={first_n}, but the pins hold {pinned_run['n']}"
+    )
     require(
         exposures == pinned_run["exposures"],
         f"{exposures} exposures, but the pins hold {pinned_run['exposures']}",
@@ -1204,7 +1254,7 @@ def verify_fleet(fleet, roster, operators, pins, say=print, units=None, n=None, 
         f"PASS  fleet: {len(names)} units, {exposures} exposures to the poison, {crashes} crash "
         f"of the running service, as {pins.name} pins"
     )
-    return {
+    result = {
         "units": len(names),
         "exposures": exposures,
         "crashes": crashes,
@@ -1213,12 +1263,168 @@ def verify_fleet(fleet, roster, operators, pins, say=print, units=None, n=None, 
         "pins": pins_sha,
         "roster": hashlib.sha256(roster_data).hexdigest(),
         "operators": hashlib.sha256(operators_data).hexdigest(),
+        "unit_reports": unit_reports,
+        "manifest": {"verified": True, "units": order},
     }
+    if "policy" in pinned_run:
+        result["policy"] = pinned_run["policy"]
+    if pinned_run.get("policy") == "secure":
+        require("unit-a" in names, "secure policy: no unit-a denial evidence")
+        result["denials"] = {"unit": "unit-a", "passed": 20, "failed": 0}
+    return result
+
+
+def write_reports(report, json_path, script_path):
+    pending = []
+    outputs = [p for p in (json_path, script_path) if p is not None]
+    failure, errors = None, []
+    try:
+        encoded = json.dumps(report, indent=2, ensure_ascii=True)
+        for output, data in (
+            (json_path, encoded + "\n"),
+            (script_path, "window.REPRIEVE_REPORT = " + encoded + ";\n"),
+        ):
+            if output is not None:
+                with tempfile.NamedTemporaryFile(dir=output.parent, delete=False) as stream:
+                    pending.append((stream.name, output))
+                    stream.write(data.encode("utf-8"))
+        for temporary, output in pending:
+            os.replace(temporary, output)
+    except BaseException as error:
+        failure = error
+    finally:
+        for temporary, output in pending:
+            try:
+                os.unlink(temporary)
+            except FileNotFoundError:
+                pass
+            except OSError as error:
+                errors.append(f"{temporary}: {error}")
+    if failure is not None or errors:
+        for output in outputs:
+            try:
+                os.unlink(output)
+            except FileNotFoundError:
+                pass
+            except OSError as error:
+                errors.append(f"{output}: {error}")
+        if errors:
+            reason = str(failure) or type(failure).__name__ if failure is not None else "report cleanup failed"
+            raise Refused("; ".join([reason] + errors)) from failure
+        raise failure
 
 
 def main():
+    outputs, inputs, roots = [], [], []
+    words = sys.argv[1:]
+    position = 0
+    while position < len(words):
+        word = words[position]
+        position += 1
+        if word == "--":
+            roots.extend((value, False) for value in words[position:])
+            break
+        option, equals, value = word.partition("=")
+        if option.startswith("--"):
+            if option == "--help":
+                continue
+            if not equals:
+                if position == len(words) or words[position].startswith("--"):
+                    continue
+                value = words[position]
+                position += 1
+            if option in ("--json", "--report-js"):
+                outputs.append(value)
+            elif option in ("--roster", "--operators", "--pins"):
+                inputs.append(value)
+            elif option == "--fleet":
+                roots.append((value, True))
+            elif option not in ("--n", "--units", "--pins-sha256"):
+                roots.append((value, False))
+        elif word != "-h":
+            roots.append((word, False))
+    try:
+        for value in outputs:
+            if not value:
+                raise ValueError("empty report output path")
+        resolved = {}
+        for value in inputs + [value for value, fleet in roots] + outputs:
+            resolved[value] = Path(os.path.realpath(value))
+        protected = {resolved[value] for value in inputs}
+        directories = [
+            (Path(os.path.abspath(value)), resolved[value], fleet)
+            for value, fleet in roots
+        ]
+        for root, fleet in roots if outputs else ():
+            value = root
+            try:
+                entries = os.scandir(root)
+            except (FileNotFoundError, NotADirectoryError):
+                continue
+            with entries:
+                for entry in entries:
+                    directory = entry.is_dir()
+                    if fleet and not directory and entry.name in (
+                        "fleet-report.json", "fleet-report.js"
+                    ):
+                        continue
+                    value = entry.path
+                    protected.add(Path(os.path.realpath(value)))
+                    if fleet and directory:
+                        with os.scandir(entry.path) as files:
+                            for file in files:
+                                value = file.path
+                                protected.add(Path(os.path.realpath(value)))
+        collisions, safe = [], []
+        for output in outputs:
+            value = output
+            destination = resolved[output]
+            absolute = Path(os.path.abspath(output))
+            if any(destination.is_relative_to(path) for path in protected) or any(
+                path.is_relative_to(root)
+                and not (
+                    fleet and path.parent == root
+                    and absolute.name in ("fleet-report.json", "fleet-report.js")
+                )
+                for lexical, real, fleet in directories
+                for path, root in ((absolute, lexical), (destination, real))
+            ):
+                collisions.append(
+                    f"{output}: report output must not overwrite evidence or trust inputs"
+                )
+                continue
+            try:
+                info = os.lstat(output)
+            except FileNotFoundError:
+                safe.append(output)
+                continue
+            if stat.S_ISLNK(info.st_mode) or (
+                stat.S_ISREG(info.st_mode) and info.st_nlink > 1
+            ):
+                collisions.append(
+                    f"{output}: report output must not overwrite evidence or trust inputs"
+                )
+                continue
+            safe.append(output)
+    except (OSError, ValueError, RuntimeError) as error:
+        print(f"FAIL  report path {value}: {error}", file=sys.stderr)
+        raise SystemExit(2) from None
+    errors = collisions
+    for output in safe:
+        try:
+            os.unlink(output)
+        except FileNotFoundError:
+            pass
+        except OSError as error:
+            errors.append(f"{output}: {error}")
+    if errors:
+        print("FAIL  report output: " + "; ".join(errors), file=sys.stderr)
+        raise SystemExit(2)
+
     parser = argparse.ArgumentParser(
-        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+        description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        allow_abbrev=False,
     )
     parser.add_argument("pack", type=Path, nargs="?")
     parser.add_argument(
@@ -1249,20 +1455,60 @@ def main():
     parser.add_argument(
         "--n", type=int, help="the campaign size every unit must have faced"
     )
-    args = parser.parse_args()
-    if args.fleet is None:
-        if (
-            args.pack is None
-            or args.operators
-            or args.pins
-            or args.units
-            or args.n
-            or args.pins_sha256
-        ):
-            parser.error("give one pack, or --fleet with --operators and --pins")
-    elif args.pack is not None or args.operators is None or args.pins is None:
-        parser.error("give one pack, or --fleet with --operators and --pins")
+    parser.add_argument(
+        "--json", type=Path, help="write the verification report as JSON"
+    )
+    parser.add_argument(
+        "--report-js", type=Path, help="write the offline replay report script"
+    )
+    report_paths = (None, None)
+    parsing = True
+    failure_report = {
+        "schema": "reprieve-report-v1",
+        "verified": False,
+        "record": False,
+        "failures": ["verification has not completed"],
+        "manifest": {"verified": False},
+    }
     try:
+        args = parser.parse_args()
+        parsing = False
+        if args.fleet is None:
+            if (
+                args.pack is None
+                or args.operators
+                or args.pins
+                or args.units
+                or args.n
+                or args.pins_sha256
+            ):
+                parser.error("give one pack, or --fleet with --operators and --pins")
+        elif args.pack is not None or args.operators is None or args.pins is None:
+            parser.error("give one pack, or --fleet with --operators and --pins")
+        outputs = [p for p in (args.json, args.report_js) if p is not None]
+        protected = [p.resolve() for p in (args.roster, args.operators, args.pins) if p]
+        for output in outputs:
+            destination = output.resolve()
+            if (
+                destination in protected
+                or output.is_symlink()
+                or (output.is_file() and output.stat().st_nlink > 1)
+                or (args.pack and destination.is_relative_to(args.pack.resolve()))
+                or (
+                    args.fleet
+                    and destination.is_relative_to(args.fleet.resolve())
+                    and not (
+                        destination.parent == args.fleet.resolve()
+                        and output.name in ("fleet-report.json", "fleet-report.js")
+                    )
+                )
+            ):
+                parser.error(
+                    "report output must not overwrite evidence or trust inputs"
+                )
+        if len(outputs) == 2 and outputs[0].resolve() == outputs[1].resolve():
+            parser.error("--json and --report-js need different output paths")
+        report_paths = (args.json, args.report_js)
         if args.fleet is not None:
             counts = verify_fleet(
                 args.fleet,
@@ -1274,57 +1520,80 @@ def main():
                 pins_sha256=args.pins_sha256,
             )
         else:
-            verify(args.pack, args.roster)
-    except (OSError, Refused) as error:
-        print(f"FAIL  {error}")
-        return 1
-    if args.fleet is not None:
-        print(
-            f"FLEET VERIFIED: {counts['units']} units, {counts['exposures']} exposures to the "
-            f"poison, {counts['crashes']} crash of the running service. An exposure is one send"
-        )
-        print(
-            "of the poison to a unit's live service; a crash is that service dying. Each re-proof"
-        )
-        print(
-            "crashes three clean copies by design; those are the re-proof's runs, not counted here."
-        )
-        print(
-            "Not proven by these packs: that the units ran one at a time (the runner boots one"
-        )
-        print(
-            "guest at a time; the packs carry no clock), or anything a unit's sealer could not also"
-        )
-        print(
-            "write. The re-proof verdicts are the units' records; checking them means re-running"
-        )
-        print("the re-proof, which needs the QNX target.")
-        print(
-            f"Pins: {args.pins.name} sha256 {counts['pins']} (roster sha256 {counts['roster']},"
-        )
-        print(
-            f"operators sha256 {counts['operators']}). They anchor the keys, the counts and the"
-        )
-        print(
-            f"code commit the runner recorded ({counts['commit']}) only if that first digest matches the one"
-        )
-        print("published outside this repository.")
-        if counts["record"]:
-            print("Every pack and the pins say: the run of record.")
+            counts = verify(args.pack, args.roster)
+        report = {**failure_report, **counts, "verified": True, "failures": []}
+        if args.fleet is not None:
+            print(
+                f"FLEET VERIFIED: {counts['units']} units, {counts['exposures']} exposures to the "
+                f"poison, {counts['crashes']} crash of the running service. An exposure is one send"
+            )
+            print(
+                "of the poison to a unit's live service; a crash is that service dying. Each re-proof"
+            )
+            print(
+                "crashes three clean copies by design; those are the re-proof's runs, not counted here."
+            )
+            print(
+                "Not proven by these packs: that the units ran one at a time (the runner boots one"
+            )
+            print(
+                "guest at a time; the packs carry no clock), or anything a unit's sealer could not also"
+            )
+            print(
+                "write. The re-proof verdicts are the units' records; checking them means re-running"
+            )
+            print("the re-proof, which needs the QNX target.")
+            print(
+                f"Pins: {args.pins.name} sha256 {counts['pins']} (roster sha256 {counts['roster']},"
+            )
+            print(
+                f"operators sha256 {counts['operators']}). They anchor the keys, the counts and the"
+            )
+            print(
+                f"code commit the runner recorded ({counts['commit']}) only if that first digest matches the one"
+            )
+            print("published outside this repository.")
+            if counts["record"]:
+                print("Every pack and the pins say: the run of record.")
+            else:
+                print(
+                    "NOT THE RUN OF RECORD: every pack and the pins say so. Quote no number from it."
+                )
         else:
-            print("NOT THE RUN OF RECORD: every pack and the pins say so. Quote no number from it.")
+            print(
+                "VERIFIED. Not proven by this pack: that the encrypted body is export.case (the session key never"
+            )
+            print(
+                "leaves the two units), or that the receiving unit's record came from that body. The record"
+            )
+            print(
+                "claims a FATAL ALONE re-proof and arming; checking that claim means re-running the re-proof,"
+            )
+            print("which needs the QNX target.")
+        write_reports(report, *report_paths)
         return 0
-    print(
-        "VERIFIED. Not proven by this pack: that the encrypted body is export.case (the session key never"
-    )
-    print(
-        "leaves the two units), or that the receiving unit's record came from that body. The record"
-    )
-    print(
-        "claims a FATAL ALONE re-proof and arming; checking that claim means re-running the re-proof,"
-    )
-    print("which needs the QNX target.")
-    return 0
+    except BaseException as error:
+        if parsing and isinstance(error, SystemExit) and error.code == 0:
+            raise
+        errors = []
+        try:
+            failure_report["failures"] = [str(error) or type(error).__name__]
+        except BaseException as format_error:
+            failure_report["failures"] = [type(error).__name__]
+            errors.append(
+                f"report output: {type(format_error).__name__} formatting failure"
+            )
+        try:
+            write_reports(failure_report, *report_paths)
+        except BaseException as output_error:
+            errors.append(f"report output: {output_error}")
+        if not isinstance(error, SystemExit):
+            print(f"FAIL  {failure_report['failures'][0]}")
+        for reason in errors:
+            print(f"FAIL  {reason}")
+        if isinstance(error, SystemExit) and error.code != 0:
+            raise
+        return 1
 
 
 if __name__ == "__main__":

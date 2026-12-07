@@ -60,8 +60,10 @@ build of the binaries; nothing else of one unit's state reaches another.
 ### What is in the fleet
 
 `evidence/packs/` holds `roster` (each unit's public key), `operators` (the
-operator's public key) and one directory per unit. Nothing else may be there:
-a file at the root other than those two, or a file in a unit's directory that
+operator's public key) and one directory per unit. The generated replay files
+`fleet-report.json` and `fleet-report.js` may also be there as regular files;
+they are ignored by verification and are not signed evidence. A file at the
+root other than those four, or a file in a unit's directory that
 its manifest does not list, fails. Beside the packs, `evidence/fleet-pins.json`
 holds the pins (see [The pins](#the-pins)).
 
@@ -100,6 +102,67 @@ first failure prints `FAIL` with its reason and exits 1; without `--pins` the
 verifier refuses to run (exit 2). `.github/workflows/verify.yml` runs this and
 the verifier's tests on every push, with the digest it reads from
 `evidence/fleet-pins.sha256`.
+
+### Save a report and replay it offline
+
+Add `--json <path>` to save a `reprieve-report-v1` JSON report, or
+`--report-js <path>` to save the same JSON as
+`window.REPRIEVE_REPORT = <JSON>;` followed by a line end. Both may be given:
+
+```sh
+python evidence/verify.py --fleet evidence/packs --roster evidence/packs/roster \
+    --operators evidence/packs/operators --pins evidence/fleet-pins.json \
+    --json evidence/packs/fleet-report.json \
+    --report-js evidence/packs/fleet-report.js
+```
+
+On success the report holds the checked fleet counts, each unit's role,
+order, exposures, service crashes, recorded re-proof and harmless decline,
+the record mark, the recorded commit, the three pin file digests, and the
+manifest verification result. It includes the policy and denial summary when
+present. These fields are emitted only after the whole fleet passes. On a
+verification failure the report instead holds `verified: false`,
+`record: false`, an unverified manifest result and the first failure reason
+in `failures`; the command still exits 1. Output paths must not overwrite
+evidence or trust inputs. Before arguments are parsed, existing report outputs
+are removed after checking for input collisions; a raw path-check or deletion
+error exits 2. Reports are written only at the end using temporary files in
+the same directory and atomic replacement. Verification errors produce failure
+reports; a publication error attempts to remove both outputs and reports any
+cleanup failures.
+A report file is only meaningful when `verify.py` exits 0 and the report says
+`verified:true`.
+
+Open `evidence/replay.html` directly from disk. It reads
+`./packs/fleet-report.js` if present, or accepts a `fleet-report.json` through
+its file picker or by dropping the file onto the page. The page needs no
+server, network, SDK or target. It validates the report's structure before
+showing fleet counters, an ordered unit timeline and pin digests. A failure
+shows a red banner; anything without `record: true` shows
+`NOT THE RUN OF RECORD`.
+
+The page displays a report; it does not verify signatures itself. A report is
+not signed evidence. Re-run the verifier against the packs and trusted pins
+to check it. The timeline shows signed records of re-proofs, not a rerun of
+them, and its order comes from unit records, not a clock. Service crash
+counts exclude the three clean copies used by each fatal re-proof.
+
+### Optional security policy
+
+The verifier accepts 2 to 26 units named `unit-a` through `unit-z`. Pins may
+include `"policy": "baseline"` or `"policy": "secure"`; each signed
+`unit.meta` must then include the matching `policy: baseline` or
+`policy: secure` line. A missing or different unit policy fails. With no
+policy in the pins, unit records must omit it too, as the committed
+placeholder packs do.
+
+For `secure`, unit-a's signed `MANIFEST` must additionally list
+`secpol_denials.log`, whose entire content is exactly
+`secpol denials: 20 passed, 0 failed` followed by a newline. Its signature and
+file digest are checked before that content is accepted. A missing, changed
+or differently worded log fails. The report includes its 20 passed and zero
+failed denial checks. This verifies the sealed log's statement, not the
+policy's enforcement independently. Baseline packs do not include that log.
 
 ### The pins
 

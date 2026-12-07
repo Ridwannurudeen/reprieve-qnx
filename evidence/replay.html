@@ -1,0 +1,356 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+  <title>Reprieve — offline evidence replay</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --canvas: #101820;
+      --surface: #192630;
+      --text: #f1f5f7;
+      --muted: #b8c9d3;
+      --rule: #65808f;
+      --pass: #91e1ba;
+      --warn: #ffdb91;
+      --warn-surface: #382a13;
+      --error: #ffb9b5;
+      --error-surface: #431d23;
+      --focus: #a9dbff;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; background: var(--canvas); color: var(--text); font: 18px/1.5 "Segoe UI", Helvetica, Arial, sans-serif; }
+    ::selection { background: var(--focus); color: var(--canvas); }
+    :focus-visible { outline: 3px solid var(--focus); outline-offset: 5px; }
+    [hidden] { display: none !important; }
+    main { max-width: 1480px; margin: auto; padding: 40px 56px 64px; }
+    header { display: flex; justify-content: space-between; align-items: baseline; gap: 12px 32px; flex-wrap: wrap; padding-bottom: 24px; }
+    h1 { margin: 0; font-size: clamp(32px, 4vw, 52px); line-height: 1.1; font-weight: 650; letter-spacing: -.025em; }
+    header p { margin: 0; color: var(--muted); font-size: 20px; }
+    h2 { margin: 0 0 18px; font-size: 28px; line-height: 1.2; font-weight: 600; letter-spacing: -.015em; }
+    h3 { margin: 0; font-size: 25px; font-weight: 600; }
+    p { margin: 0; max-width: 76ch; }
+    .banner { padding: 16px 22px; margin-bottom: 12px; font-size: 22px; font-weight: 650; border: 1px solid currentColor; }
+    .warning { color: var(--warn); background: var(--warn-surface); }
+    .error { color: var(--error); background: var(--error-surface); }
+    .loader { display: flex; align-items: center; gap: 12px 24px; flex-wrap: wrap; padding: 24px 0; border-bottom: 1px solid var(--rule); }
+    .loader label { font-weight: 600; }
+    input { max-width: 100%; min-width: 0; font: inherit; color: var(--muted); }
+    input::file-selector-button { min-height: 46px; border: 1px solid var(--rule); padding: 8px 16px; margin-right: 12px; background: var(--surface); color: var(--text); font: inherit; cursor: pointer; transition: background 150ms ease-out; }
+    input::file-selector-button:hover { background: #304653; }
+    .drop-hint { color: var(--muted); }
+    .dragging { outline: 3px dashed var(--focus); outline-offset: -8px; }
+    #status { color: var(--muted); margin: 16px 0 0; overflow-wrap: anywhere; }
+    #report { margin-top: 36px; }
+    .summary-heading { display: flex; align-items: baseline; gap: 12px 28px; flex-wrap: wrap; margin-bottom: 20px; }
+    .summary-heading h2 { margin: 0; }
+    .result { color: var(--pass); font-weight: 600; }
+    .counters { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); margin: 0 0 20px; border-top: 1px solid var(--rule); border-bottom: 1px solid var(--rule); }
+    .counter { display: flex; flex-direction: column-reverse; padding: 18px 24px 20px 0; }
+    .counter dt { color: var(--muted); }
+    .counter dd { margin: 0; font-size: 48px; line-height: 1.2; font-weight: 600; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+    .note { color: var(--muted); }
+    .facts { display: flex; gap: 12px 32px; flex-wrap: wrap; margin: 20px 0 0; }
+    .facts div { display: flex; gap: 2px 10px; flex-wrap: wrap; }
+    .facts dt { color: var(--muted); }
+    .facts dd { margin: 0; }
+    section + section { margin-top: 40px; }
+    .timeline { margin: 0; padding: 0; list-style: none; }
+    .unit { display: grid; grid-template-columns: 190px minmax(0, 1fr); column-gap: 30px; border-top: 1px solid var(--rule); padding: 24px 0; }
+    .unit:last-child { border-bottom: 1px solid var(--rule); }
+    .unit-name { position: relative; padding-left: 30px; }
+    .unit-name::before { content: ""; position: absolute; top: 12px; left: 0; width: 12px; height: 12px; border: 2px solid var(--pass); background: var(--canvas); }
+    .unit:not(:last-child) .unit-name::after { content: ""; position: absolute; top: 29px; bottom: -42px; left: 5px; width: 1px; background: var(--rule); }
+    .unit-name p { color: var(--muted); }
+    .events { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+    .event { margin: 0; }
+    .verdict { font-weight: 650; color: var(--pass); }
+    .decline { color: var(--warn); }
+    .unit-counts { color: var(--muted); font-variant-numeric: tabular-nums; }
+    .digests { margin: 0; }
+    .digests div { display: grid; grid-template-columns: 190px minmax(0, 1fr); gap: 8px 30px; padding: 12px 0; border-top: 1px solid var(--rule); }
+    .digests dt { color: var(--muted); }
+    .digests dd { margin: 0; min-width: 0; }
+    code { font: .92em/1.55 Consolas, "Liberation Mono", monospace; overflow-wrap: anywhere; }
+    .failures { margin: 18px 0 0; padding-left: 24px; color: var(--error); overflow-wrap: anywhere; }
+    footer { margin-top: 36px; padding-top: 24px; border-top: 1px solid var(--rule); color: var(--muted); }
+    footer p + p { margin-top: 12px; }
+    @media (min-width: 1600px) { body { font-size: 20px; } main { padding-top: 48px; } }
+    @media (max-width: 720px) {
+      main { padding: 24px 20px 40px; }
+      header { padding-bottom: 20px; }
+      header p { font-size: 18px; }
+      .banner { padding: 14px; font-size: 19px; }
+      .loader { align-items: flex-start; flex-direction: column; gap: 12px; }
+      .counters { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .counter { padding: 16px 12px 16px 0; }
+      .counter dd { font-size: 40px; }
+      .unit { grid-template-columns: minmax(0, 1fr); gap: 16px; }
+      .unit-name::after { display: none; }
+      .events { padding-left: 30px; }
+      .digests div { grid-template-columns: minmax(0, 1fr); gap: 4px; }
+      h2 { font-size: 25px; }
+      section + section { margin-top: 32px; }
+    }
+    @media (prefers-reduced-motion: reduce) { input::file-selector-button { transition: none; } }
+  </style>
+</head>
+<body>
+  <main id="drop-zone">
+    <header>
+      <h1>Reprieve</h1>
+      <p>Offline evidence replay</p>
+    </header>
+    <div id="record-banner" class="banner warning">NOT THE RUN OF RECORD</div>
+    <div id="verification-banner" class="banner error">NO VERIFIED REPORT LOADED</div>
+    <div class="loader">
+      <label for="report-file">Open fleet-report.json</label>
+      <input id="report-file" type="file" accept=".json,application/json" aria-describedby="status">
+      <span class="drop-hint">or drop the JSON file here</span>
+    </div>
+    <p id="status" role="status" aria-live="polite">Looking for the local fleet report. You can also open a JSON report.</p>
+    <div id="report"></div>
+    <footer>
+      <p>This page displays a verifier report. It does not verify signatures. Run <code>evidence/verify.py</code> against the evidence and trusted pins to check the report's source.</p>
+      <p>The signed verdict records describe re-proof runs. Checking that the request crashes the service again requires re-running the re-proof on the QNX target.</p>
+    </footer>
+  </main>
+  <script src="./packs/fleet-report.js"></script>
+  <script>
+    "use strict";
+    (() => {
+      const maximum = 1 << 20;
+      const output = document.getElementById("report");
+      const status = document.getElementById("status");
+      const recordBanner = document.getElementById("record-banner");
+      const verificationBanner = document.getElementById("verification-banner");
+      const picker = document.getElementById("report-file");
+      const dropZone = document.getElementById("drop-zone");
+      let selection = 0;
+
+      function require(condition, message) {
+        if (!condition) throw new Error(message);
+      }
+
+      function object(value) {
+        return value !== null && typeof value === "object" && !Array.isArray(value);
+      }
+
+      function count(value, minimum = 0) {
+        return Number.isSafeInteger(value) && value >= minimum;
+      }
+
+      function verdict(value, expected, crashes, armed) {
+        return object(value) && value.verdict === expected && value.crashes === crashes && value.armed === armed;
+      }
+
+      function validate(report) {
+        require(object(report) && report.schema === "reprieve-report-v1", "Expected the reprieve-report-v1 schema.");
+        require(typeof report.verified === "boolean" && typeof report.record === "boolean", "Verification and record flags must be booleans.");
+        require(Array.isArray(report.failures) && report.failures.length <= 100 && report.failures.every(reason => typeof reason === "string" && reason.length > 0 && reason.length <= 4096), "Failure reasons must be a list of text messages.");
+        require(object(report.manifest) && report.manifest.verified === report.verified, "The manifest result disagrees with verification.");
+        if (!report.verified) {
+          require(report.record === false && report.failures.length > 0, "A failed report needs failure reasons and no record claim.");
+          require(!["units", "unit_reports", "exposures", "crashes", "commit", "pins", "roster", "operators", "policy", "denials"].some(key => Object.prototype.hasOwnProperty.call(report, key)), "A failed report must not contain fleet claims.");
+          return report;
+        }
+        require(report.kind !== "pack", "This page needs a fleet report. Generate one with --fleet and --json.");
+        require(report.failures.length === 0, "A verified report cannot contain failure reasons.");
+        require(count(report.units, 2) && report.units <= 26, "A fleet report must contain 2 to 26 units.");
+        require(count(report.exposures, 1) && count(report.crashes), "Fleet counters must be non-negative integers, with at least one exposure.");
+        require(typeof report.commit === "string" && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(report.commit), "The report needs a full commit digest.");
+        for (const key of ["pins", "roster", "operators"]) {
+          require(typeof report[key] === "string" && /^[0-9a-f]{64}$/.test(report[key]), "The report needs a SHA-256 digest for " + key + ".");
+        }
+        require(!Object.prototype.hasOwnProperty.call(report, "policy") || ["secure", "baseline"].includes(report.policy), "The policy must be secure or baseline when present.");
+        require(Array.isArray(report.unit_reports) && report.unit_reports.length === report.units, "The unit reports do not match the fleet count.");
+        require(Array.isArray(report.manifest.units) && report.manifest.units.length === report.units, "The manifest needs the same units as the fleet.");
+        const names = new Set();
+        let exposures = 0;
+        let crashes = 0;
+        let declines = 0;
+        let campaign = null;
+        report.unit_reports.forEach((unit, index) => {
+          require(object(unit) && typeof unit.unit === "string" && /^unit-[a-z]$/.test(unit.unit) && !names.has(unit.unit), "Unit names must be unique, from unit-a to unit-z.");
+          require(unit.order === index + 1 && report.manifest.units[index] === unit.unit, "Unit and manifest order must agree, from 1 to the fleet count.");
+          require(unit.role === (index === 0 ? "origin" : "receiver"), "The first unit must be the origin and all others receivers.");
+          require(count(unit.exposures, 1) && unit.crashes === (index === 0 ? 1 : 0), "Unit service counters disagree with its role.");
+          require(index === 0 ? unit.verdict === null : verdict(unit.verdict, "FATAL ALONE", "3/3", true), "Each receiver needs the armed FATAL ALONE 3/3 verdict.");
+          if (unit.harmless_decline !== null) {
+            require(index > 0 && verdict(unit.harmless_decline, "NOT REPRODUCED", "0/3", false), "A harmless decline must be a receiver's unarmed NOT REPRODUCED 0/3 verdict.");
+            declines += 1;
+          }
+          const trials = index === 0 || unit.harmless_decline !== null ? 2 : 1;
+          const size = unit.exposures - trials;
+          require(count(size, 1) && (campaign === null || size === campaign), "Each unit needs the same positive campaign size after its trial exposures.");
+          campaign = size;
+          names.add(unit.unit);
+          exposures += unit.exposures;
+          crashes += unit.crashes;
+        });
+        require(Number.isSafeInteger(exposures) && exposures === report.exposures && crashes === report.crashes && declines === 1, "Fleet totals or the single harmless decline disagree with the unit reports.");
+        if (report.policy === "secure") {
+          require(object(report.denials) && report.denials.unit === "unit-a" && names.has("unit-a") && report.denials.passed === 20 && report.denials.failed === 0, "Secure policy needs unit-a's 20 passed, 0 failed denial checks.");
+        } else {
+          require(!Object.prototype.hasOwnProperty.call(report, "denials"), "Denial checks require a secure policy report.");
+        }
+        return report;
+      }
+
+      function element(tag, text, className) {
+        const node = document.createElement(tag);
+        if (text !== undefined) node.textContent = text;
+        if (className) node.className = className;
+        return node;
+      }
+
+      function reset() {
+        output.replaceChildren();
+        recordBanner.hidden = false;
+        verificationBanner.hidden = false;
+        verificationBanner.textContent = "NO VERIFIED REPORT LOADED";
+      }
+
+      function render(report, source) {
+        reset();
+        recordBanner.hidden = report.record === true;
+        verificationBanner.hidden = report.verified === true;
+        status.textContent = "Loaded " + source + ".";
+        if (!report.verified) {
+          verificationBanner.textContent = "VERIFICATION FAILED";
+          const section = element("section");
+          section.append(element("h2", "The verifier refused this evidence"));
+          const reasons = element("ul", undefined, "failures");
+          for (const reason of report.failures) reasons.append(element("li", reason));
+          section.append(reasons);
+          output.append(section);
+          return;
+        }
+        const summary = element("section");
+        const heading = element("div", undefined, "summary-heading");
+        heading.append(element("h2", "Fleet evidence"), element("p", "Verifier reported VERIFIED", "result"));
+        summary.append(heading);
+        const counters = element("dl", undefined, "counters");
+        const values = [["Units", report.units], ["Poison exposures", report.exposures], ["Service crashes", report.crashes]];
+        if (report.denials) values.push(["Enforcing denials passed", report.denials.passed]);
+        for (const [label, value] of values) {
+          const counter = element("div", undefined, "counter");
+          counter.append(element("dt", label), element("dd", String(value)));
+          counters.append(counter);
+        }
+        summary.append(counters, element("p", "An exposure is one poison send to a live service. Service crashes exclude the re-proof runs.", "note"));
+        const facts = element("dl", undefined, "facts");
+        const rows = [["Manifests", "All " + report.units + " verified"], ["Policy", report.policy || "Not specified"]];
+        if (report.denials) rows.push(["Denial checks", report.denials.unit + ": 20 passed, 0 failed"]);
+        for (const [label, value] of rows) {
+          const row = element("div");
+          row.append(element("dt", label), element("dd", value));
+          facts.append(row);
+        }
+        summary.append(facts);
+        output.append(summary);
+
+        const timeline = element("section");
+        timeline.append(element("h2", "From captured request to fleet response"));
+        const units = element("ol", undefined, "timeline");
+        report.unit_reports.forEach(unit => {
+          const row = element("li", undefined, "unit");
+          const name = element("div", undefined, "unit-name");
+          name.append(element("h3", unit.unit), element("p", unit.order + ". " + (unit.role === "origin" ? "Origin" : "Receiver")));
+          const events = element("div", undefined, "events");
+          if (unit.role === "origin") {
+            events.append(element("p", "Captured the request during the service crash; armed the door against the same bytes.", "event"), element("p", "The fleet holds the same operator-signed antidote carrying this case.", "event"));
+          } else {
+            events.append(element("p", "Antidote re-proof: FATAL ALONE 3/3 — armed", "event verdict"));
+            if (unit.harmless_decline) events.append(element("p", "Signed harmless case: NOT REPRODUCED 0/3 — declined, not armed", "event verdict decline"));
+          }
+          events.append(element("p", unit.exposures + " poison exposures; " + unit.crashes + " service " + (unit.crashes === 1 ? "crash" : "crashes"), "unit-counts"));
+          row.append(name, events);
+          units.append(row);
+        });
+        timeline.append(units);
+        output.append(timeline);
+
+        const trust = element("section");
+        trust.append(element("h2", "Commit and pin digests"));
+        const digests = element("dl", undefined, "digests");
+        for (const [label, value] of [["Commit", report.commit], ["Fleet pins · SHA-256", report.pins], ["Roster · SHA-256", report.roster], ["Operators · SHA-256", report.operators]]) {
+          const row = element("div");
+          const data = element("dd");
+          data.append(element("code", value));
+          row.append(element("dt", label), data);
+          digests.append(row);
+        }
+        trust.append(digests);
+        output.append(trust);
+      }
+
+      function refused(message) {
+        reset();
+        verificationBanner.textContent = "REPORT NOT ACCEPTED";
+        status.textContent = message + " Open a fleet JSON report generated by evidence/verify.py.";
+      }
+
+      function loadFile(file) {
+        const current = ++selection;
+        reset();
+        if (!file || file.size > maximum) {
+          refused("Choose one JSON file no larger than 1 MiB.");
+          return;
+        }
+        status.textContent = "Reading " + file.name + "…";
+        const reader = new FileReader();
+        reader.addEventListener("load", () => {
+          if (current !== selection) return;
+          try {
+            render(validate(JSON.parse(reader.result)), file.name);
+          } catch (error) {
+            refused(error.message);
+          }
+        });
+        reader.addEventListener("error", () => {
+          if (current === selection) refused("The selected file could not be read.");
+        });
+        reader.readAsText(file);
+      }
+
+      picker.addEventListener("change", () => {
+        if (picker.files.length) loadFile(picker.files[0]);
+      });
+      for (const type of ["dragenter", "dragover"]) {
+        dropZone.addEventListener(type, event => {
+          event.preventDefault();
+          dropZone.classList.add("dragging");
+        });
+      }
+      dropZone.addEventListener("dragleave", event => {
+        if (!dropZone.contains(event.relatedTarget)) dropZone.classList.remove("dragging");
+      });
+      document.addEventListener("dragover", event => event.preventDefault());
+      document.addEventListener("drop", event => {
+        event.preventDefault();
+        dropZone.classList.remove("dragging");
+        if (event.dataTransfer.files.length !== 1) {
+          selection += 1;
+          refused("Drop exactly one JSON report.");
+          return;
+        }
+        loadFile(event.dataTransfer.files[0]);
+      });
+
+      if (Object.prototype.hasOwnProperty.call(window, "REPRIEVE_REPORT")) {
+        try {
+          require(JSON.stringify(window.REPRIEVE_REPORT).length <= maximum, "The local report exceeds 1 MiB.");
+          render(validate(window.REPRIEVE_REPORT), "packs/fleet-report.js");
+        } catch (error) {
+          refused(error.message);
+        }
+      } else {
+        status.textContent = "No local fleet report found. Open fleet-report.json or drop it here.";
+      }
+    })();
+  </script>
+</body>
+</html>

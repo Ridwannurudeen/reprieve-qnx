@@ -4,6 +4,7 @@ Run: cd evidence && python3 -m unittest test_verify
 """
 
 import contextlib
+import errno
 import hashlib
 import io
 import json
@@ -12,6 +13,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
@@ -19,7 +21,7 @@ from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 import verify
 
 REQUEST = bytes(range(47))
-# A shorter still-crashing form of the request, as item 3's minimiser would
+# A shorter still-crashing form of the request, as the re-proof's minimiser would
 # produce: fewer bytes, so a legitimately different SHA-256.
 MINIMISED = bytes(range(32))
 
@@ -190,6 +192,60 @@ class VerifyTests(unittest.TestCase):
     def test_valid_pack_verifies(self):
         self.pack.write()
         self.verdict()
+
+    def test_single_pack_json_report(self):
+        self.pack.write()
+        report = Path(self.tmp.name) / "report.json"
+        argv = sys.argv
+        sys.argv = [
+            "verify.py",
+            str(self.pack.dir),
+            "--roster",
+            str(self.pack.roster),
+            "--json",
+            str(report),
+        ]
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(verify.main(), 0)
+        finally:
+            sys.argv = argv
+        result = json.loads(report.read_text())
+        self.assertEqual(result["schema"], "reprieve-report-v1")
+        self.assertIs(result["verified"], True)
+        self.assertEqual(result["kind"], "pack")
+        self.assertIs(result["manifest"]["verified"], True)
+        self.assertNotIn("units", result)
+
+    def test_lexical_pack_containment_survives_nested_symlinks(self):
+        self.pack.write()
+        first = Path(self.tmp.name) / "first"
+        second = Path(self.tmp.name) / "second"
+        first.mkdir()
+        second.mkdir()
+        (self.pack.dir / "escape").symlink_to(first, target_is_directory=True)
+        (first / "nested").symlink_to(second, target_is_directory=True)
+        target = second / "report.json"
+        target.write_bytes(b"preserve this file\n")
+        before = {
+            p: p.read_bytes()
+            for p in Path(self.tmp.name).rglob("*") if p.is_file()
+        }
+        arguments = [
+            "verify.py", str(self.pack.dir), "--roster", str(self.pack.roster),
+            "--json", str(self.pack.dir / "escape" / "nested" / target.name),
+        ]
+        with (
+            patch.object(sys, "argv", arguments),
+            patch.object(os, "unlink") as unlink,
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            with self.assertRaises(SystemExit) as caught:
+                verify.main()
+        self.assertEqual(caught.exception.code, 2)
+        unlink.assert_not_called()
+        for path, data in before.items():
+            self.assertEqual(path.read_bytes(), data)
 
     def test_each_changed_file_is_refused(self):
         for name in verify.FILES:
@@ -629,7 +685,7 @@ class Fleet:
 
     N = 5
 
-    def __init__(self, root):
+    def __init__(self, root, units=3, policy=None):
         self.root = Path(root)
         self.dir = self.root / "fleet"
         self.dir.mkdir()
@@ -637,7 +693,8 @@ class Fleet:
         self.operators = self.root / "operators"
         self.op = Ed25519PrivateKey.generate()
         self.keys = {
-            u: Ed25519PrivateKey.generate() for u in ("unit-a", "unit-b", "unit-c")
+            f"unit-{chr(ord('a') + i)}": Ed25519PrivateKey.generate()
+            for i in range(units)
         }
         self.signers = dict(self.keys)
         local = case_lines("local", "LOCAL, UNPROVEN", "yes", REQUEST, FAULT)
@@ -682,12 +739,13 @@ class Fleet:
                 "harmless.ad": harmless,
             },
         }
-        for unit, offered in (("unit-b", True), ("unit-c", False)):
+        for order, unit in enumerate(list(self.keys)[1:], 2):
+            offered = unit == "unit-b"
             sends = [SENT_GOOD, TAKE_ANTIDOTE, CASE_ARMED, SENT_REFUSED, SENT_GOOD]
             log = receiver_log
             files = {
                 "unit.meta": self.unit_meta(
-                    unit, 2 if offered else 3, "receiver", "yes" if offered else "no"
+                    unit, order, "receiver", "yes" if offered else "no"
                 ),
                 "campaign.txt": campaign_of(self.N),
                 "antidote.ad": antidote,
@@ -725,6 +783,14 @@ class Fleet:
         # changes them; a test of the pins sets them, or changes some values
         self.pins = None
         self.pin_changes = {}
+        if policy is not None:
+            self.pin_changes["policy"] = policy
+            for files in self.packs.values():
+                files["unit.meta"] += f"policy: {policy}\n".encode()
+            if policy == "secure":
+                self.packs["unit-a"]["secpol_denials.log"] = (
+                    b"secpol denials: 20 passed, 0 failed\n"
+                )
 
     def current_pins(self):
         pins = {
@@ -740,7 +806,7 @@ class Fleet:
                 self.operators_text.encode()
             ).hexdigest(),
             "n": self.N,
-            "exposures": 2 + 2 + 1 + 3 * self.N,
+            "exposures": len(self.packs) + 2 + len(self.packs) * self.N,
             "crashes": 1,
         }
         pins.update(self.pin_changes)
@@ -804,6 +870,806 @@ class FleetTests(unittest.TestCase):
         data = self.fleet.packs[unit][name]
         self.assertIn(old, data)
         self.fleet.packs[unit][name] = data.replace(old, new)
+
+    def fleet_of(self, **options):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.fleet = Fleet(tmp.name, **options)
+
+    def main_reports(self, extra=()):
+        report = self.fleet.root / "fleet-report.json"
+        script = self.fleet.root / "fleet-report.js"
+        argv = sys.argv
+        sys.argv = [
+            "verify.py",
+            "--fleet",
+            str(self.fleet.dir),
+            "--roster",
+            str(self.fleet.roster),
+            "--operators",
+            str(self.fleet.operators),
+            "--pins",
+            str(self.fleet.pins_path),
+        ] + list(extra) + [
+            "--json",
+            str(report),
+            "--report-js",
+            str(script),
+        ]
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                status = verify.main()
+        finally:
+            sys.argv = argv
+        if not report.exists():
+            self.assertFalse(script.exists())
+            return status, None
+        raw = report.read_text()
+        self.assertEqual(
+            script.read_text(), "window.REPRIEVE_REPORT = " + raw.rstrip("\n") + ";\n"
+        )
+        return status, json.loads(raw)
+
+    def test_two_twelve_and_twenty_six_unit_fleets_verify(self):
+        for size in (2, 12, 26):
+            with self.subTest(units=size):
+                self.fleet_of(units=size)
+                counts = self.verdict(units=size, n=Fleet.N)
+                self.assertEqual(counts["units"], size)
+                self.assertEqual(counts["exposures"], size + 2 + size * Fleet.N)
+                self.assertEqual(counts["crashes"], 1)
+
+    def test_unit_names_and_counts_outside_the_range_refused(self):
+        for names in (
+            ("unit-a",),
+            ("unit-a", "unit-aa"),
+            tuple(f"unit-{i}" for i in range(27)),
+        ):
+            with self.subTest(names=names):
+                pins = self.fleet.current_pins()
+                pins["units"] = {
+                    name: public_hex(self.fleet.keys["unit-a"]) for name in names
+                }
+                self.fleet.pins = pins
+                self.refused("units are not names and keys")
+
+    def test_secure_policy_verifies_signed_denials(self):
+        self.fleet_of(policy="secure")
+        counts = self.verdict()
+        self.assertEqual(counts["policy"], "secure")
+        self.assertEqual(
+            counts["denials"], {"unit": "unit-a", "passed": 20, "failed": 0}
+        )
+
+    def test_baseline_policy_verifies_without_denials(self):
+        self.fleet_of(policy="baseline")
+        counts = self.verdict()
+        self.assertEqual(counts["policy"], "baseline")
+        self.assertNotIn("denials", counts)
+
+    def test_absent_policy_retains_no_policy_claim(self):
+        counts = self.verdict()
+        self.assertNotIn("policy", counts)
+        self.assertNotIn("denials", counts)
+
+    def test_secure_policy_missing_signed_denials_refused(self):
+        self.fleet_of(policy="secure")
+        del self.fleet.packs["unit-a"]["secpol_denials.log"]
+        self.refused("unit-a/MANIFEST: lists")
+
+    def test_secure_policy_unsigned_denials_refused(self):
+        self.fleet_of(policy="secure")
+        del self.fleet.packs["unit-a"]["secpol_denials.log"]
+        self.fleet.write()
+        (self.fleet.dir / "unit-a" / "secpol_denials.log").write_bytes(
+            b"secpol denials: 20 passed, 0 failed\n"
+        )
+        self.refused_as_written("unit-a/MANIFEST: lists")
+
+    def test_secure_policy_tampered_denials_refused(self):
+        self.fleet_of(policy="secure")
+        self.fleet.write()
+        (self.fleet.dir / "unit-a" / "secpol_denials.log").write_bytes(
+            b"secpol denials: 19 passed, 1 failed\n"
+        )
+        self.refused_as_written(
+            "unit-a/secpol_denials.log: its SHA-256 is not the one signed"
+        )
+
+    def test_secure_policy_missing_denials_file_refused(self):
+        self.fleet_of(policy="secure")
+        self.fleet.write()
+        (self.fleet.dir / "unit-a" / "secpol_denials.log").unlink()
+        self.refused_as_written("secpol_denials.log: missing, or not a regular file")
+
+    def test_secure_policy_signed_wrong_denials_refused(self):
+        for text in (
+            b"secpol denials: 19 passed, 1 failed\n",
+            b"secpol denials: 20 passed, 0 failed\nextra\n",
+            b"secpol denials: 20 passed, 0 failed\n" * 2,
+            b"secpol denials: 20 passed, 0 failed",
+        ):
+            with self.subTest(text=text):
+                self.fleet_of(policy="secure")
+                self.fleet.packs["unit-a"]["secpol_denials.log"] = text
+                self.refused("secpol_denials.log")
+
+    def test_baseline_packs_against_secure_pin_refused(self):
+        self.fleet_of(policy="baseline")
+        self.fleet.pin_changes["policy"] = "secure"
+        self.refused("policy")
+
+    def test_unit_policy_must_match_pins_and_other_units(self):
+        for pinned, unit_policy in (
+            (None, "baseline"),
+            ("baseline", None),
+            ("baseline", "secure"),
+        ):
+            with self.subTest(pinned=pinned, unit_policy=unit_policy):
+                self.fleet_of(policy=pinned)
+                meta = self.fleet.packs["unit-c"]["unit.meta"]
+                if pinned is not None:
+                    meta = meta.replace(f"policy: {pinned}\n".encode(), b"")
+                if unit_policy is not None:
+                    meta += f"policy: {unit_policy}\n".encode()
+                self.fleet.packs["unit-c"]["unit.meta"] = meta
+                self.refused("policy")
+
+    def test_unknown_policy_refused(self):
+        self.fleet.pin_changes["policy"] = "unknown"
+        self.refused("policy")
+        self.fleet.pin_changes.clear()
+        self.fleet.packs["unit-a"]["unit.meta"] += b"policy: unknown\n"
+        self.refused("policy")
+
+    def test_json_and_script_report_round_trip(self):
+        self.fleet_of(policy="secure")
+        self.fleet.write()
+        status, report = self.main_reports()
+        self.assertEqual(status, 0)
+        self.assertEqual(report["schema"], "reprieve-report-v1")
+        self.assertIs(report["verified"], True)
+        self.assertIs(report["record"], False)
+        self.assertEqual(report["failures"], [])
+        self.assertEqual(report["commit"], "0" * 40)
+        self.assertEqual(report["policy"], "secure")
+        self.assertEqual(
+            report["manifest"], {"verified": True, "units": list(self.fleet.packs)}
+        )
+        self.assertEqual(
+            report["denials"], {"unit": "unit-a", "passed": 20, "failed": 0}
+        )
+        self.assertEqual(
+            (report["units"], report["exposures"], report["crashes"]), (3, 20, 1)
+        )
+        for key, path in (
+            ("pins", self.fleet.pins_path),
+            ("roster", self.fleet.roster),
+            ("operators", self.fleet.operators),
+        ):
+            self.assertEqual(report[key], hashlib.sha256(path.read_bytes()).hexdigest())
+        units = report["unit_reports"]
+        self.assertEqual([u["unit"] for u in units], ["unit-a", "unit-b", "unit-c"])
+        self.assertEqual([u["order"] for u in units], [1, 2, 3])
+        self.assertEqual([u["role"] for u in units], ["origin", "receiver", "receiver"])
+        self.assertEqual([u["exposures"] for u in units], [7, 7, 6])
+        self.assertEqual([u["crashes"] for u in units], [1, 0, 0])
+        self.assertIsNone(units[0]["verdict"])
+        self.assertIsNone(units[0]["harmless_decline"])
+        self.assertEqual(
+            units[1]["verdict"],
+            {"verdict": "FATAL ALONE", "crashes": "3/3", "armed": True},
+        )
+        self.assertEqual(units[2]["verdict"], units[1]["verdict"])
+        self.assertEqual(
+            units[1]["harmless_decline"],
+            {"verdict": "NOT REPRODUCED", "crashes": "0/3", "armed": False},
+        )
+        self.assertIsNone(units[2]["harmless_decline"])
+
+    def test_failure_report_claims_no_unverified_values(self):
+        self.fleet.write()
+        (self.fleet.dir / "unit-c" / "unit.txt").write_bytes(b"unverified input\n")
+        status, report = self.main_reports()
+        self.assertEqual(status, 1)
+        self.assertEqual(report["schema"], "reprieve-report-v1")
+        self.assertIs(report["verified"], False)
+        self.assertIs(report["record"], False)
+        self.assertEqual(report["manifest"], {"verified": False})
+        self.assertTrue(any("SHA-256" in reason for reason in report["failures"]))
+        for key in (
+            "commit",
+            "policy",
+            "units",
+            "unit_reports",
+            "exposures",
+            "crashes",
+            "denials",
+            "pins",
+            "roster",
+            "operators",
+        ):
+            self.assertNotIn(key, report)
+
+    def test_reports_inside_fleet_allow_reverification(self):
+        self.fleet.write()
+        argv = sys.argv
+        sys.argv = [
+            "verify.py",
+            "--fleet",
+            str(self.fleet.dir),
+            "--roster",
+            str(self.fleet.roster),
+            "--operators",
+            str(self.fleet.operators),
+            "--pins",
+            str(self.fleet.pins_path),
+            "--json",
+            str(self.fleet.dir / "fleet-report.json"),
+            "--report-js",
+            str(self.fleet.dir / "fleet-report.js"),
+        ]
+        try:
+            for _ in range(2):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(verify.main(), 0)
+        finally:
+            sys.argv = argv
+
+    def successful_record_reports(self):
+        for unit in self.fleet.packs:
+            self.edit(unit, "unit.meta", b"record: no", b"record: yes")
+        self.fleet.pin_changes["record"] = True
+        self.fleet.write()
+        status, report = self.main_reports()
+        self.assertEqual(status, 0)
+        self.assertIs(report["verified"], True)
+        self.assertIs(report["record"], True)
+
+    def assert_failed_report(self, report):
+        self.assertIs(report["verified"], False)
+        self.assertIs(report["record"], False)
+        self.assertEqual(report["manifest"], {"verified": False})
+        self.assertTrue(report["failures"])
+        self.assertEqual(
+            set(report), {"schema", "verified", "record", "failures", "manifest"}
+        )
+
+    def test_nested_pins_are_refused_at_json_boundary(self):
+        self.fleet.write()
+        self.fleet.pins_path.write_bytes(b"[" * 10000 + b"0" + b"]" * 10000)
+        with self.assertRaises(verify.Refused) as caught:
+            verify.read_pins(self.fleet.pins_path)
+        self.assertIn("not JSON", str(caught.exception))
+
+    def test_malformed_pins_replace_successful_record_reports(self):
+        for data in (b"[" * 10000 + b"0" + b"]" * 10000, b"{not json"):
+            with self.subTest(size=len(data)):
+                self.fleet_of(policy="secure")
+                self.successful_record_reports()
+                self.fleet.pins_path.write_bytes(data)
+                status, report = self.main_reports()
+                self.assertEqual(status, 1)
+                self.assert_failed_report(report)
+                self.assertIn("not JSON", report["failures"][0])
+
+    def test_reports_absent_until_verification_finishes(self):
+        self.successful_record_reports()
+
+        def fail(*args, **kwargs):
+            for name in ("fleet-report.json", "fleet-report.js"):
+                self.assertFalse((self.fleet.root / name).exists())
+            raise RuntimeError("verification failed")
+
+        with patch.object(verify, "verify_fleet", side_effect=fail):
+            status, report = self.main_reports()
+        self.assertEqual(status, 1)
+        self.assert_failed_report(report)
+
+    def test_roster_lookup_errors_revoke_reports_before_parsing(self):
+        for code in (errno.ELOOP, errno.EACCES, errno.EIO):
+            for extra in ((), ("--n", "invalid")):
+                for lookup in ("stat", "realpath"):
+                    with self.subTest(code=code, arguments=extra, lookup=lookup):
+                        self.fleet_of(policy="secure")
+                        self.successful_record_reports()
+                        before = self.fleet.roster.read_bytes()
+                        owner = Path if lookup == "stat" else os.path
+                        original = getattr(owner, lookup)
+
+                        def fail(path, *args, **kwargs):
+                            if isinstance(path, Path) and path == self.fleet.roster:
+                                raise OSError(code, "roster lookup failed", str(path))
+                            return original(path, *args, **kwargs)
+
+                        with patch.object(owner, lookup, new=fail):
+                            if extra:
+                                with contextlib.redirect_stderr(io.StringIO()):
+                                    with self.assertRaises(SystemExit) as caught:
+                                        self.main_reports(extra)
+                                self.assertEqual(caught.exception.code, 2)
+                            else:
+                                status, report = self.main_reports()
+                                self.assertEqual(status, 1)
+                                if report is not None:
+                                    self.assert_failed_report(report)
+                        self.assertEqual(self.fleet.roster.read_bytes(), before)
+                        for name in ("fleet-report.json", "fleet-report.js"):
+                            path = self.fleet.root / name
+                            if path.exists():
+                                data = path.read_text()
+                                if path.suffix == ".js":
+                                    data = data[len("window.REPRIEVE_REPORT = ") : -2]
+                                self.assert_failed_report(json.loads(data))
+
+    def test_output_stat_loop_replaces_successful_reports(self):
+        self.successful_record_reports()
+        stat = Path.stat
+
+        def fail(path, *args, **kwargs):
+            if path == self.fleet.root / "fleet-report.js":
+                raise OSError(errno.ELOOP, "output lookup failed", str(path))
+            return stat(path, *args, **kwargs)
+
+        with patch.object(Path, "stat", new=fail):
+            status, report = self.main_reports()
+        self.assertEqual(status, 1)
+        self.assertIsNone(report)
+
+    def test_raw_outputs_revoked_for_invalid_and_duplicate_arguments(self):
+        for extra in (
+            ("--n", "invalid"),
+            ("--n",),
+            ("--unknown",),
+            (str(self.fleet.dir),),
+        ):
+            with self.subTest(arguments=extra):
+                self.fleet_of(policy="secure")
+                self.successful_record_reports()
+                with contextlib.redirect_stderr(io.StringIO()):
+                    with self.assertRaises(SystemExit) as caught:
+                        self.main_reports(extra)
+                self.assertEqual(caught.exception.code, 2)
+                for name in ("fleet-report.json", "fleet-report.js"):
+                    self.assertFalse((self.fleet.root / name).exists())
+        self.fleet_of(policy="secure")
+        self.successful_record_reports()
+        report = self.fleet.root / "fleet-report.json"
+        script = self.fleet.root / "fleet-report.js"
+        for equals in (False, True):
+            report.write_bytes(b'{"verified":true,"record":true}')
+            script.write_bytes(b'window.REPRIEVE_REPORT = {"verified":true};')
+            arguments = (
+                [f"--json={report}", f"--report-js={report}", f"--json={script}"]
+                if equals
+                else [
+                    "--json",
+                    str(report),
+                    "--json",
+                    str(script),
+                    "--report-js",
+                    str(script),
+                ]
+            )
+            with (
+                patch.object(
+                    sys,
+                    "argv",
+                    ["verify.py", "--roster", str(self.fleet.roster)] + arguments,
+                ),
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
+                with self.assertRaises(SystemExit) as caught:
+                    verify.main()
+            self.assertEqual(caught.exception.code, 2)
+            self.assertFalse(report.exists())
+            self.assertFalse(script.exists())
+
+    def test_raw_guard_failure_deletes_nothing(self):
+        for code in (errno.ELOOP, errno.EACCES, errno.EIO):
+            self.fleet_of(policy="secure")
+            self.successful_record_reports()
+            realpath = os.path.realpath
+            before = {
+                p: p.read_bytes()
+                for p in (
+                    self.fleet.roster,
+                    self.fleet.root / "fleet-report.json",
+                    self.fleet.root / "fleet-report.js",
+                )
+            }
+
+            def fail(path, *args, **kwargs):
+                if str(path) == str(self.fleet.roster):
+                    raise OSError(code, "raw lookup failed", str(path))
+                return realpath(path, *args, **kwargs)
+
+            with (
+                patch.object(os.path, "realpath", new=fail),
+                patch.object(os, "unlink") as unlink,
+                contextlib.redirect_stderr(io.StringIO()) as errors,
+            ):
+                with self.assertRaises(SystemExit) as caught:
+                    self.main_reports(("--n", "invalid"))
+            self.assertEqual(caught.exception.code, 2)
+            self.assertIn(str(self.fleet.roster), errors.getvalue())
+            unlink.assert_not_called()
+            for path, data in before.items():
+                self.assertEqual(path.read_bytes(), data)
+
+    def test_unlink_errors_refuse_before_verification(self):
+        for code in (errno.EACCES, errno.EIO, errno.EISDIR):
+            self.fleet_of(policy="secure")
+            self.successful_record_reports()
+            output = self.fleet.root / "fleet-report.json"
+            unlink = os.unlink
+
+            def fail(path, *args, **kwargs):
+                if str(path) == str(output):
+                    raise OSError(code, "unlink failed", str(path))
+                return unlink(path, *args, **kwargs)
+
+            with (
+                patch.object(os, "unlink", new=fail),
+                patch.object(verify, "verify_fleet") as check,
+                contextlib.redirect_stderr(io.StringIO()) as errors,
+            ):
+                with self.assertRaises(SystemExit) as caught:
+                    self.main_reports()
+            self.assertEqual(caught.exception.code, 2)
+            self.assertIn(str(output), errors.getvalue())
+            check.assert_not_called()
+
+    def test_directory_output_is_refused_and_safe_peer_removed(self):
+        for name, peer in (("fleet-report.json", "fleet-report.js"),
+                           ("fleet-report.js", "fleet-report.json")):
+            with self.subTest(directory=name):
+                self.fleet_of(policy="secure")
+                self.successful_record_reports()
+                report = self.fleet.root / name
+                report.unlink()
+                report.mkdir()
+                with contextlib.redirect_stderr(io.StringIO()) as errors:
+                    with self.assertRaises(SystemExit) as caught:
+                        self.main_reports()
+                self.assertEqual(caught.exception.code, 2)
+                self.assertIn(str(report), errors.getvalue())
+                self.assertTrue(report.is_dir())
+                self.assertFalse((self.fleet.root / peer).exists())
+
+    def test_reports_published_atomically_at_end(self):
+        self.successful_record_reports()
+        replace = os.replace
+        seen = []
+
+        def publish(source, target):
+            source, target = Path(source), Path(target)
+            self.assertEqual(source.parent, target.parent)
+            self.assertFalse(target.exists())
+            data = source.read_text()
+            if target.suffix == ".js":
+                data = data[len("window.REPRIEVE_REPORT = ") : -2]
+            self.assertIs(json.loads(data)["verified"], True)
+            seen.append(target)
+            return replace(source, target)
+
+        with patch.object(os, "replace", new=publish):
+            self.assertEqual(self.main_reports()[0], 0)
+        self.assertEqual(
+            seen,
+            [
+                self.fleet.root / "fleet-report.json",
+                self.fleet.root / "fleet-report.js",
+            ],
+        )
+        self.assertEqual(
+            sorted(p.name for p in self.fleet.root.iterdir()),
+            [
+                "fleet",
+                "fleet-pins.json",
+                "fleet-report.js",
+                "fleet-report.json",
+                "operators",
+                "roster",
+            ],
+        )
+
+    def test_publication_failures_clear_both_reports(self):
+        for failure in (
+            OSError("publication failed"),
+            KeyboardInterrupt(),
+            SystemExit(0),
+        ):
+            for failed_encoding in (False, True):
+                with self.subTest(
+                    error=type(failure).__name__, failed_encoding=failed_encoding
+                ):
+                    self.fleet_of(policy="secure")
+                    self.successful_record_reports()
+                    replace, dumps = os.replace, json.dumps
+
+                    def publish(source, target):
+                        if (
+                            Path(target).suffix == ".js"
+                            and b'"verified": true' in Path(source).read_bytes()
+                        ):
+                            raise failure
+                        return replace(source, target)
+
+                    def encode(report, **kwargs):
+                        if failed_encoding and not report["verified"]:
+                            raise ValueError("failure encoding failed")
+                        return dumps(report, **kwargs)
+
+                    with (
+                        patch.object(os, "replace", new=publish),
+                        patch.object(json, "dumps", new=encode),
+                    ):
+                        status, report = self.main_reports()
+                    self.assertEqual(status, 1)
+                    if failed_encoding:
+                        self.assertIsNone(report)
+                    else:
+                        self.assert_failed_report(report)
+                    expected = ["fleet", "fleet-pins.json", "operators", "roster"]
+                    if not failed_encoding:
+                        expected += ["fleet-report.js", "fleet-report.json"]
+                    self.assertEqual(
+                        sorted(p.name for p in self.fleet.root.iterdir()),
+                        sorted(expected),
+                    )
+
+    def test_publication_cleanup_attempts_every_output(self):
+        self.successful_record_reports()
+        report = self.fleet.root / "fleet-report.json"
+        script = self.fleet.root / "fleet-report.js"
+        replace, unlink, dumps = os.replace, os.unlink, json.dumps
+        attempts = []
+
+        def publish(source, target):
+            replace(source, target)
+            if Path(target) == script:
+                raise KeyboardInterrupt()
+
+        def remove(path, *args, **kwargs):
+            attempts.append(Path(path))
+            if Path(path) == report and script in attempts:
+                raise PermissionError("report removal refused")
+            return unlink(path, *args, **kwargs)
+
+        def encode(value, **kwargs):
+            if not value["verified"]:
+                raise ValueError("failure encoding refused")
+            return dumps(value, **kwargs)
+
+        arguments = ["verify.py", "--fleet", str(self.fleet.dir),
+                     "--roster", str(self.fleet.roster),
+                     "--operators", str(self.fleet.operators),
+                     "--pins", str(self.fleet.pins_path),
+                     "--json", str(report), "--report-js", str(script)]
+        with (
+            patch.object(sys, "argv", arguments),
+            patch.object(os, "replace", new=publish),
+            patch.object(os, "unlink", new=remove),
+            patch.object(json, "dumps", new=encode),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            self.assertEqual(verify.main(), 1)
+        self.assertFalse(script.exists())
+        self.assertGreaterEqual(attempts.count(script), 2)
+        self.assertFalse(any(p.name.startswith("tmp") for p in self.fleet.root.iterdir()))
+
+    def test_empty_output_values_are_usage_errors(self):
+        self.fleet.write()
+        for flag in ("--json", "--report-js"):
+            with (
+                patch.object(sys, "argv", ["verify.py", f"{flag}=", "--roster", str(self.fleet.roster), str(self.fleet.dir)]),
+                patch.object(verify, "verify") as check,
+                contextlib.redirect_stderr(io.StringIO()),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                with self.assertRaises(SystemExit) as caught:
+                    verify.main()
+            self.assertEqual(caught.exception.code, 2)
+            check.assert_not_called()
+
+    def test_raw_guards_preserve_inputs_and_revoke_safe_peer(self):
+        self.successful_record_reports()
+        sources = [
+            self.fleet.roster,
+            self.fleet.operators,
+            self.fleet.pins_path,
+            self.fleet.dir / "unit-a" / "unit.meta",
+        ]
+        for flag in ("--json", "--report-js"):
+            for source in sources:
+                for equals in (False, True):
+                    with self.subTest(flag=flag, source=source, equals=equals):
+                        before = source.read_bytes()
+                        arguments = [
+                            "verify.py",
+                            "--fleet",
+                            str(self.fleet.dir),
+                            "--roster",
+                            str(self.fleet.roster),
+                            "--operators",
+                            str(self.fleet.operators),
+                            "--pins",
+                            str(self.fleet.pins_path),
+                            "--n",
+                            "invalid",
+                            "--json",
+                            str(self.fleet.root / "fleet-report.json"),
+                        ]
+                        arguments += (
+                            [f"{flag}={source}"] if equals else [flag, str(source)]
+                        )
+                        with (
+                            patch.object(sys, "argv", arguments),
+                            patch.object(os, "unlink") as unlink,
+                            contextlib.redirect_stderr(io.StringIO()),
+                        ):
+                            with self.assertRaises(SystemExit) as caught:
+                                verify.main()
+                        self.assertEqual(caught.exception.code, 2)
+                        unlink.assert_called_once_with(
+                            str(self.fleet.root / "fleet-report.json")
+                        )
+                        self.assertEqual(source.read_bytes(), before)
+
+    def test_input_collision_revokes_successful_peer_report(self):
+        for flag, peer in (("--json", "fleet-report.js"),
+                           ("--report-js", "fleet-report.json")):
+            for first in (False, True):
+                with self.subTest(flag=flag, collision_first=first):
+                    self.fleet_of(policy="secure")
+                    self.successful_record_reports()
+                    before = self.fleet.roster.read_bytes()
+                    safe_flag = "--report-js" if flag == "--json" else "--json"
+                    collision = [flag, str(self.fleet.roster)]
+                    safe = [safe_flag, str(self.fleet.root / peer)]
+                    arguments = ["verify.py", "--roster", str(self.fleet.roster)]
+                    arguments += collision + safe if first else safe + collision
+                    with (
+                        patch.object(sys, "argv", arguments),
+                        contextlib.redirect_stderr(io.StringIO()),
+                    ):
+                        with self.assertRaises(SystemExit) as caught:
+                            verify.main()
+                    self.assertEqual(caught.exception.code, 2)
+                    self.assertEqual(self.fleet.roster.read_bytes(), before)
+                    self.assertFalse((self.fleet.root / peer).exists())
+
+    def test_symlinked_unit_outputs_preserve_all_evidence(self):
+        for external_output in (False, True):
+            with self.subTest(external_output=external_output):
+                self.fleet_of(policy="secure")
+                self.fleet.write()
+                unit = self.fleet.dir / "unit-a"
+                external = self.fleet.root / "external-pack"
+                unit.rename(external)
+                unit.symlink_to(external, target_is_directory=True)
+                before = {
+                    p: p.read_bytes()
+                    for p in self.fleet.root.rglob("*") if p.is_file()
+                }
+                output = (external if external_output else unit) / "unit.meta"
+                arguments = [
+                    "verify.py", "--fleet", str(self.fleet.dir),
+                    "--roster", str(self.fleet.roster),
+                    "--operators", str(self.fleet.operators),
+                    "--pins", str(self.fleet.pins_path), f"--json={output}",
+                ]
+                with (
+                    patch.object(sys, "argv", arguments),
+                    patch.object(os, "unlink") as unlink,
+                    contextlib.redirect_stdout(io.StringIO()),
+                    contextlib.redirect_stderr(io.StringIO()),
+                ):
+                    with self.assertRaises(SystemExit) as caught:
+                        verify.main()
+                self.assertEqual(caught.exception.code, 2)
+                unlink.assert_not_called()
+                self.assertTrue(unit.is_symlink())
+                for path, data in before.items():
+                    self.assertEqual(path.read_bytes(), data)
+
+    def test_report_output_cannot_overwrite_inputs(self):
+        self.fleet.write()
+        original_argv = sys.argv
+        base = [
+            "verify.py",
+            "--fleet",
+            str(self.fleet.dir),
+            "--roster",
+            str(self.fleet.roster),
+            "--operators",
+            str(self.fleet.operators),
+            "--pins",
+            str(self.fleet.pins_path),
+        ]
+        try:
+            for flag in ("--json", "--report-js"):
+                for path in (
+                    self.fleet.roster,
+                    self.fleet.operators,
+                    self.fleet.pins_path,
+                    self.fleet.dir / "unit-a" / "unit.meta",
+                ):
+                    with self.subTest(flag=flag, path=path):
+                        before = path.read_bytes()
+                        sys.argv = base + [flag, str(path)]
+                        with contextlib.redirect_stderr(io.StringIO()):
+                            with self.assertRaises(SystemExit) as caught:
+                                verify.main()
+                        self.assertEqual(caught.exception.code, 2)
+                        self.assertEqual(path.read_bytes(), before)
+            shared = self.fleet.root / "shared-report"
+            shared.write_bytes(b"keep this\n")
+            sys.argv = base + ["--json", str(shared), "--report-js", str(shared)]
+            with contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit) as caught:
+                    verify.main()
+            self.assertEqual(caught.exception.code, 2)
+            self.assertFalse(shared.exists())
+        finally:
+            sys.argv = original_argv
+
+    def test_report_output_hard_link_cannot_overwrite_roster(self):
+        self.fleet.write()
+        before = self.fleet.roster.read_bytes()
+        report = self.fleet.root / "report.json"
+        os.link(self.fleet.roster, report)
+        original_argv = sys.argv
+        sys.argv = [
+            "verify.py",
+            "--fleet",
+            str(self.fleet.dir),
+            "--roster",
+            str(self.fleet.roster),
+            "--operators",
+            str(self.fleet.operators),
+            "--pins",
+            str(self.fleet.pins_path),
+            "--json",
+            str(report),
+        ]
+        try:
+            with (
+                contextlib.redirect_stdout(io.StringIO()),
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
+                with self.assertRaises(SystemExit) as caught:
+                    verify.main()
+            self.assertEqual(caught.exception.code, 2)
+        finally:
+            sys.argv = original_argv
+            self.assertEqual(self.fleet.roster.read_bytes(), before)
+
+    def test_report_output_write_failure_returns_nonzero(self):
+        self.fleet.write()
+        original_argv = sys.argv
+        try:
+            for flag in ("--json", "--report-js"):
+                with self.subTest(flag=flag):
+                    sys.argv = [
+                        "verify.py",
+                        "--fleet",
+                        str(self.fleet.dir),
+                        "--roster",
+                        str(self.fleet.roster),
+                        "--operators",
+                        str(self.fleet.operators),
+                        "--pins",
+                        str(self.fleet.pins_path),
+                        flag,
+                        str(self.fleet.root / "missing" / "report"),
+                    ]
+                    with contextlib.redirect_stdout(io.StringIO()) as out:
+                        self.assertEqual(verify.main(), 1)
+                    self.assertIn("FAIL  report output:", out.getvalue())
+        finally:
+            sys.argv = original_argv
 
     def test_valid_fleet_verifies_with_its_counts(self):
         n = Fleet.N
@@ -1178,7 +2044,7 @@ class FleetTests(unittest.TestCase):
                 "not its five keys",
             ),
             ("unit-c", b"order: 3", b"order: 03", "no order"),
-            ("unit-c", b"role: receiver", b"role: leader", "no role"),
+            ("unit-c", b"role: receiver", b"role: unknown", "no role"),
             ("unit-c", b"harmless: no", b"harmless: maybe", "no harmless offer"),
             (
                 "unit-a",
@@ -1628,7 +2494,7 @@ class FleetTests(unittest.TestCase):
 
     def test_unit_txt_lines_outside_the_template(self):
         for label, unit, old, new in (
-            ("a send line with leading spaces", "unit-c", SENT_GOOD,
+            ("a send line with initial spaces", "unit-c", SENT_GOOD,
              SENT_GOOD + "\n  " + SENT_GOOD),
             ("a resend line", "unit-b", SENT_GOOD,
              SENT_GOOD + "\nresend poison.id3: ok: radio_rm_write: wrote 47 bytes"),
