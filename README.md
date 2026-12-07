@@ -68,7 +68,8 @@ request into a ledger slot the supervisor reads instead.
   sets out what each level of adoption gives and what it does not.
 - **Imported cases are not trusted.** A case from another machine is checked (format,
   lengths, digest, a known executable hash) and stored `IMPORTED, UNPROVEN`. It is
-  never armed on the strength of what the file claims.
+  never armed on the strength of what the file claims: it arms only on a FATAL
+  ALONE re-proof, and stays `UNPROVEN` when the re-proof cannot run here.
 - **No published performance or QNX binaries.** The QNX SDP licence bars publishing
   functional or performance evaluation results and QNX binaries, so this repository
   carries sources and instructions only.
@@ -87,9 +88,11 @@ request into a ledger slot the supervisor reads instead.
 Stretch goals now built:
 
 - **Two-vehicle fleet in QEMU.** One vehicle's case reaches the other over signed
-  messages from a pinned roster. The receiver stores it `IMPORTED, UNPROVEN`; on
-  the plain image it then re-proves the case on its own copy and arms it only on
-  a FATAL ALONE verdict (on the enforcing image it stays unproven for now).
+  messages from a pinned roster. The receiver stores it `IMPORTED, UNPROVEN`,
+  then re-proves the case on its own copy and arms it only on a FATAL ALONE
+  verdict; a clean start that cannot run leaves it `UNPROVEN` honestly. On the
+  enforcing image an imported case stays unproven; re-proof arming is shown on the
+  plain image.
 - **In-place rewind, opt-in.** The service survives the fatal request in the same
   process, with every client still connected, and that one request gets `EBADMSG`.
   When it cannot rewind safely, it says so and restarts once.

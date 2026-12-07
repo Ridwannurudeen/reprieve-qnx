@@ -1,7 +1,8 @@
 #!/bin/sh
 # One guest, two fleet identities: authenticated export and re-proved import.
-# On the plain image the import re-proves FATAL ALONE and arms (item 3); on an
-# enforcing image the confined re-proof is R1b and the import stays unproven.
+# On every image the import re-proves FATAL ALONE and arms (item 3); on an
+# enforcing image the re-proof and its copies run in their own least-privilege
+# types (R1b) and the same holds.
 # Usage: sh secpol_herd.sh <deployed directory>
 DIR=$1
 cd "$DIR" || exit 1
@@ -143,30 +144,65 @@ check "imported case is readable" 0 "$?"
 check "receiver assigned import origin" 'origin: import' "$(grep '^origin:' herd-import.case)"
 check "receiver supervisor recorded the unproven import" 1 \
     "$(grep -c 'import: stored as case-0, IMPORTED, UNPROVEN, not armed' "$SPOOL/receiver/reprieved.log")"
-if [ "$REPRIEVE_TYPED" = 0 ]; then
-    # Plain image: item 3 re-proves the received case on the receiver's own
-    # copy and arms it on the FATAL ALONE verdict. The minimiser's clean starts
-    # take tens of seconds; the budget mirrors build/door_trials.sh.
-    k=0; while [ -z "$(grep '^verdict: ' "$SPOOL/receiver/case-0.meta" 2>/dev/null)" ] && [ $k -lt 450 ]; do
-        sleep 0.2; k=$((k+1))
-    done
-    cat /dev/reprieve/cases/0 > herd-import.case
-    check "receiver re-proved the poison" 'verdict: FATAL ALONE' "$(grep '^verdict:' herd-import.case)"
-    check "receiver assigned proven status" 'status: IMPORTED, PROVEN' "$(grep '^status:' herd-import.case)"
-    check "import armed the door" 'armed: yes' "$(grep '^armed:' herd-import.case)"
-else
-    # Enforcing image: the confined re-proof is R1b; for now the import stays
-    # unproven and unarmed. Read the record only once the supervisor's log says
-    # how its re-proof ended, or that none was started.
+if [ "$REPRIEVE_TYPED" = 1 ]; then
+    # While the re-proof runs, look at the live processes: the engine and a
+    # clean-start copy must each hold their own uid and type. A copy is a
+    # radio_rm that is not the receiver's own service. pidin prints a type name
+    # in 16 columns; the two prefixes differ.
+    repro_ids=; repro_type=; copy_ids=; copy_type=
     k=0
-    while ! grep -q -e "case-0: .*armed\$" -e "case-0: .*left unproven\$" -e "faulted; case-0 left unproven" \
-        "$SPOOL/receiver/reprieved.log" 2>/dev/null && [ "$k" -lt 450 ]; do
-        sleep 0.2; k=$((k+1))
+    while { [ -z "$repro_type" ] || [ -z "$copy_type" ]; } && [ "$k" -lt 600 ]; do
+        if [ -z "$repro_type" ]; then
+            set -- $(pidin -p reprieve-repro -F '%a %U %V %W %X %Y %Z' | awk '$1 ~ /^[0-9]+$/ && NF == 7 {print; exit}')
+            if [ "$#" = 7 ]; then
+                pid=$1; shift; ids="$*"
+                t=$(pidin -p "$pid" -f a_ | awk -v p="$pid" '$1 == p {print $2}')
+                if [ -n "$t" ]; then repro_ids=$ids; repro_type=$t; fi
+            fi
+        fi
+        if [ -z "$copy_type" ]; then
+            set -- $(pidin -p radio_rm -F '%a %U %V %W %X %Y %Z' |
+                awk -v s="$SVC" '$1 ~ /^[0-9]+$/ && NF == 7 && $1 != s && $2 != 1013 {print; exit}')
+            if [ "$#" = 7 ]; then
+                pid=$1; shift; ids="$*"
+                t=$(pidin -p "$pid" -f a_ | awk -v p="$pid" '$1 == p {print $2}')
+                if [ -n "$t" ]; then copy_ids=$ids; copy_type=$t; fi
+            fi
+        fi
+        [ -n "$(grep '^verdict: ' "$SPOOL/receiver/case-0.meta" 2>/dev/null)" ] && break
+        k=$((k+1))
     done
-    cat /dev/reprieve/cases/0 > herd-import.case
-    check "receiver assigned unproven status" 'status: IMPORTED, UNPROVEN' "$(grep '^status:' herd-import.case)"
-    check "import did not arm the door" 'armed: no' "$(grep '^armed:' herd-import.case)"
+    check "live re-proof engine: uid and gid" "1017 1010 1017 1010 1017 1010" "$repro_ids"
+    check "live re-proof engine: type" "$(echo reprieve_repro_t | cut -c1-16)" "$repro_type"
+    # Each copy's uid is a fresh value from the reserved range, never a fixed
+    # one: its three uid fields (real/effective/saved) are in 1020-1051 and its
+    # three gid fields are 1010.
+    set -- $copy_ids
+    copy_ok=no
+    if [ "$#" = 6 ]; then
+        copy_ok=yes
+        for u in "$1" "$3" "$5"; do
+            case "$u" in ''|*[!0-9]*) copy_ok=no ;;
+                         *) [ "$u" -ge 1020 ] && [ "$u" -le 1051 ] || copy_ok=no ;;
+            esac
+        done
+        for g in "$2" "$4" "$6"; do
+            [ "$g" = 1010 ] || copy_ok=no
+        done
+    fi
+    check "live re-proof copy: its own uid in the reserved range, gid 1010" yes "$copy_ok"
+    check "live re-proof copy: type" "$(echo reprieve_repro_copy_t | cut -c1-16)" "$copy_type"
 fi
+# Both images: item 3 re-proves the received case on the receiver's own copy and
+# arms it on the FATAL ALONE verdict. The minimiser's clean starts take tens of
+# seconds; the budget mirrors build/door_trials.sh.
+k=0; while [ -z "$(grep '^verdict: ' "$SPOOL/receiver/case-0.meta" 2>/dev/null)" ] && [ $k -lt 450 ]; do
+    sleep 0.2; k=$((k+1))
+done
+cat /dev/reprieve/cases/0 > herd-import.case
+check "receiver re-proved the poison" 'verdict: FATAL ALONE' "$(grep '^verdict:' herd-import.case)"
+check "receiver assigned proven status" 'status: IMPORTED, PROVEN' "$(grep '^status:' herd-import.case)"
+check "import armed the door" 'armed: yes' "$(grep '^armed:' herd-import.case)"
 check "import preserved the request digest" "$(grep '^request-sha256:' "$KEYS/export.case")" \
     "$(grep '^request-sha256:' herd-import.case)"
 check "import persisted the exact poison" same "$(cmp -s "$SPOOL/receiver/case-0.bin" poison.id3 && echo same)"

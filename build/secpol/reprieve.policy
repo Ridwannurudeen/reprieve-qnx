@@ -2,6 +2,8 @@
 # Component types have no default abilities, unrestricted access or DAC overrides.
 type reprieved_t;
 type reprieve_cases_t;
+type reprieve_repro_t;
+type reprieve_repro_copy_t;
 type reprieve_herd_t;
 type reprieve_antidote_t;
 type radio_rm_t;
@@ -24,9 +26,13 @@ allow_link user_root_t /...;
 # SSH may enter the administrative login type; components cannot enter it.
 allow sshd_t self:ability { gain_priv:default_priv,channel_connect };
 
-# Executable mappings and anonymous mappings, including rewind's fixed restore.
-allow { reprieved_t reprieve_cases_t reprieve_herd_t radio_rm_t radio_tuner_t
-        tower_t headunit_t } self:ability {
+# Executable mappings and anonymous mappings, including the dynamic loader's
+# fixed library mappings and rewind's fixed restore. map_fixed is required by
+# every dynamically-linked component here (the QNX loader maps libraries at
+# fixed addresses): dropping it from the re-proof types denied the engine and
+# its probes when the loader mapped them.
+allow { reprieved_t reprieve_cases_t reprieve_repro_t reprieve_repro_copy_t reprieve_herd_t
+        radio_rm_t radio_tuner_t tower_t headunit_t } self:ability {
     nonroot prot_exec map_fixed
 };
 
@@ -37,16 +43,27 @@ allow reprieved_t self:ability {
     pathspace       # name_attach above
     public_channel  # receives registrations, reports, imports and pulses
     dumper          # register event and continue held termination
-    spawn           # exactly the case manager; its type is forced below
-    spawn_setuid:1011 # isolate the case parser from daemon-owned evidence
-    settypeid:reprieve_cases_t # authorize the forced child type transition
+    spawn           # the case manager and the re-proof engine, each with its
+                    # own type and uid (the case manager's type is forced below;
+                    # the re-proof's is set explicitly at spawn)
+    spawn_setuid:1011,1017 # isolate the parser and the re-proof engine from
+                           # daemon-owned evidence
+    settypeid:reprieve_cases_t,reprieve_repro_t # authorize those child types
     # handle_case enumerates every process's threads to discover blocked senders,
     # including OS services and the UID 40 audit observer. Metadata only: none
     # of these OS UIDs gains a memory-read grant.
-    xprocess_query:0,15,20-22,24-25,29-30,33-34,37-38,40,43-44,47-48,1009-1015
+    # 1017 is the re-proof engine; 1020-1051 are its clean-start copies, each
+    # with its own uid from this range.
+    xprocess_query:0,15,20-22,24-25,29-30,33-34,37-38,40,43-44,47-48,1009-1015,1017,1020-1051
     # Only the real tuner sender and registered radio victim's memory/code.
     xprocess_mem_read:1009,1013
     channel_connect:reprieved_t,reprieve_spool_t,random_t
+};
+# The re-proof engine's type holds a few abilities the supervisor does not, so
+# the transition into it (authorized by settypeid above) must name exactly what
+# it gains; the supervisor itself still holds none of them.
+allow reprieved_t self:ability {
+    nonroot gain_priv:signal,spawn_setuid,channel_connect,settypeid
 };
 # Untrusted text is parsed by a child with no dumper or peer-memory privileges.
 default_spawn_type reprieved_t reprieve_cases_t;
@@ -54,6 +71,43 @@ allow_attach reprieve_cases_t { /dev/reprieve/cases /dev/reprieve/import };
 allow reprieve_cases_t self:ability {
     nonroot pathspace public_channel # publishes case/export and import nodes
     channel_connect:reprieved_t,reprieve_spool_t # decoded imports; spool/log I/O
+};
+
+# The re-proof engine re-runs an imported request against clean starts of the
+# executable it is bound to, in its own type and uid (set explicitly at spawn),
+# and reports the verdict back by message. It reads the case request from the
+# spool, spawns contained copies, drives them over their private device, and
+# kills a copy that survives its trial. It attaches no path and never parses
+# the untrusted request itself.
+allow reprieve_repro_t self:ability {
+    nonroot        # the grants below apply to its non-root uid (1017)
+    spawn
+    # SIGKILL a copy that survived its trial (the copy runs under another uid).
+    # The signal ability's subrange is the signal number, not the target, so
+    # the policy cannot narrow it to the copy type: this process can send
+    # signal 9 to any process. It is the only signal it is granted.
+    signal:9
+    settypeid:reprieve_repro_copy_t # authorize the copy's own type
+    spawn_setuid:1020-1051 # each copy draws its own uid from this range
+    channel_connect:reprieved_t,reprieve_spool_t,reprieve_repro_copy_t
+};
+# The copy publishes its private device, which the engine does not: the
+# transition into the copy type gains exactly those two abilities.
+allow reprieve_repro_t self:ability {
+    nonroot gain_priv:pathspace,public_channel
+};
+
+# Each clean-start copy parses the untrusted imported request in a throwaway
+# process of its own least-privilege type. It mounts nothing but its own private
+# /dev/repro/... device; it has no dumper grant, no spawn or fork, no memory
+# read of any peer, and crucially no channel_connect to reprieved_t, so a copy
+# can never register a ledger slot or subscribe to the refusal table.
+# Anything the re-proof spawns without an explicit type lands in the copy type:
+# never the re-proof's own grants.
+default_spawn_type reprieve_repro_t reprieve_repro_copy_t;
+allow_attach reprieve_repro_copy_t { /dev/repro/... };
+allow reprieve_repro_copy_t self:ability {
+    nonroot pathspace public_channel # publishes its device and accepts the write
 };
 
 # Herd reads its uid-owned key/roster on /data, gets random bytes for OpenSSL,

@@ -33,7 +33,7 @@ CC="qcc -Vgcc_ntox86_64 -Wall -O0 -g"
 rm -rf "$WORK"
 mkdir -p "$WORK"
 cd "$WORK"
-cp "$SRC"/src/*.c "$SRC"/src/*.h "$SRC"/include/*.h "$SRC"/victim/*.c "$SRC"/victim/*.h "$SRC"/tools/make_tags.py .
+cp "$SRC"/src/*.c "$SRC"/src/*.h "$SRC"/include/*.h "$SRC"/victim/*.c "$SRC"/victim/*.h "$SRC"/tools/make_tags.py "$SRC"/build/repro_stub.c .
 
 # SHA-256, shared by the library, the supervisor and the case manager.
 $CC -I. -c sha256.c -o sha256.o
@@ -45,17 +45,19 @@ $CC -I. -c rewind.c -o rewind.o
 ar rcs libreprieve.a reprieve.o rewind.o sha256.o
 
 # reprieved: the supervisor daemon. Depends on reprieve.h for the shared layout
-# only; it links the introspection library, not libreprieve.
+# only; it links the introspection library, not libreprieve. It also links
+# libsecpol so the re-proof child can be spawned with an explicit type on an
+# enforcing image (a no-op without a policy).
 $CC -I. -c reprieved.c -o reprieved.o
 $CC -I. -c svcslot.c -o svcslot.o
-$CC -o reprieved reprieved.o svcslot.o sha256.o -lintrospection
+$CC -o reprieved reprieved.o svcslot.o sha256.o -lintrospection -lsecpol
 
 # reprieve-cases: the /dev/reprieve case-file resource manager reprieved starts.
 $CC -I. -o reprieve-cases reprieve_cases.c sha256.o
 
 # reprieve-repro: the item 3 re-proof engine. Runs the exact request against
 # clean copies of a crashed binary and classes the verdict, then delta-debugs.
-$CC -I. -o reprieve-repro reprieve_repro.c sha256.o
+$CC -I. -o reprieve-repro reprieve_repro.c sha256.o -lsecpol
 
 # Demonstration victim stack: the resource manager links libreprieve and the
 # vulnerable libid3tag; the client is plain POSIX.
@@ -68,6 +70,13 @@ $CC -I. -o radio_rm_write radio_rm_write.c
 $CC -I. -I"$ID3FIXED" -o radio_rm_fixed radio_rm.c libreprieve.a "$ID3FIXED"/.libs/libid3tag.a -lz -lintrospection
 $CC -O2 -I. -I"$ID3DIR" -o radio_rm_rebuilt radio_rm.c libreprieve.a "$ID3DIR"/.libs/libid3tag.a -lz -lintrospection
 
+# Controllable re-proof copies for the repro trials: one hangs in its parse,
+# one dies by a non-fault signal, and one answers the write with an error and
+# keeps serving. Not part of the product.
+$CC -I. -o repro_hang repro_stub.c
+$CC -I. -DREPRO_KILLED -o repro_killed repro_stub.c
+$CC -I. -DREPRO_ERROR -o repro_error repro_stub.c
+
 # Test fixtures.
 python3 make_tags.py . >/dev/null
 
@@ -76,11 +85,11 @@ ssh $SSHOPT -p "$PORT" "$GUEST" "mkdir -p $GDIR"
 # ended may still be releasing its processes, so stop what an earlier run left
 # before copying over it; every suite starts by starting its own anyway.
 ssh $SSHOPT -p "$PORT" "$GUEST" 'sh -s' <<'EOF'
-slay -f reprieved reprieve-cases reprieve-repro radio_rm radio_rm_write 2>/dev/null
+slay -f reprieved reprieve-cases reprieve-repro radio_rm radio_rm_write repro_hang repro_killed repro_error 2>/dev/null
 k=0
 while [ "$k" -lt 100 ]; do
     busy=0
-    for name in reprieved reprieve-cases reprieve-repro radio_rm radio_rm_write; do
+    for name in reprieved reprieve-cases reprieve-repro radio_rm radio_rm_write repro_hang repro_killed repro_error; do
         pids=$(pidin -p "$name" -f a) || exit 1
         if printf '%s\n' "$pids" | grep -Eq '^[[:space:]]*[0-9]'; then busy=1; fi
     done
@@ -94,14 +103,14 @@ EOF
 # QNX can reject truncation during executable teardown even after its PID is
 # gone. Upload new files and rename them over the old directory entries.
 ssh $SSHOPT -p "$PORT" "$GUEST" "mkdir -p $GDIR/.reprieve-deploy"
-scp $SSHOPT -P "$PORT" reprieved reprieve-cases reprieve-repro radio_rm radio_rm_fixed radio_rm_rebuilt radio_rm_write \
+scp $SSHOPT -P "$PORT" reprieved reprieve-cases reprieve-repro radio_rm radio_rm_fixed radio_rm_rebuilt radio_rm_write repro_hang repro_killed repro_error \
     "$GUEST":"$GDIR"/.reprieve-deploy/ >/dev/null
 ssh $SSHOPT -p "$PORT" "$GUEST" "cd $GDIR && sh -s" <<'EOF'
-for binary in reprieved reprieve-cases reprieve-repro radio_rm radio_rm_fixed radio_rm_rebuilt radio_rm_write; do
+for binary in reprieved reprieve-cases reprieve-repro radio_rm radio_rm_fixed radio_rm_rebuilt radio_rm_write repro_hang repro_killed repro_error; do
     mv -f ".reprieve-deploy/$binary" "$binary" || exit 1
 done
 rmdir .reprieve-deploy || exit 1
 EOF
-scp $SSHOPT -P "$PORT" *.id3 "$GUEST":"$GDIR"/ >/dev/null
-scp $SSHOPT -P "$PORT" "$SRC/build/runtime_types.sh" "$GUEST":"$GDIR"/ >/dev/null
-echo "BUILT and copied to guest $GDIR: reprieved reprieve-cases reprieve-repro radio_rm radio_rm_fixed radio_rm_rebuilt radio_rm_write and the .id3 fixtures"
+scp $SSHOPT -P "$PORT" *.id3 "$GUEST:$GDIR"/ >/dev/null
+scp $SSHOPT -P "$PORT" "$SRC/build/runtime_types.sh" "$GUEST:$GDIR"/ >/dev/null
+echo "BUILT and copied to guest $GDIR: reprieved reprieve-cases reprieve-repro radio_rm radio_rm_fixed radio_rm_rebuilt radio_rm_write repro_hang repro_killed repro_error and the .id3 fixtures"

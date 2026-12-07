@@ -136,6 +136,30 @@ typedef struct {
 #define REPRIEVE_VERDICT_NOT_REPRODUCED 0
 #define REPRIEVE_VERDICT_FATAL_ALONE 1
 #define REPRIEVE_VERDICT_STATE_DEPENDENT 2
+#define REPRIEVE_VERDICT_UNDRIVEN 3 /* at least one clean start could not run:
+                                       the verdict is honest UNPROVEN, never a
+                                       NOT REPRODUCED or FATAL ALONE */
+
+/* Enforcing-image identities for the re-proof engine (reprieve_repro_t) and its
+ * vulnerable clean-start copies (reprieve_repro_copy_t), matched by
+ * build/secpol/reprieve.policy (settypeid, spawn_setuid, xprocess_query) and
+ * checked live by build/secpol_herd.sh. On the plain image there is no
+ * policy, so the child and its copies keep the supervisor's own credentials,
+ * as before. */
+#define REPRIEVE_REPRO_UID 1017
+/* Each clean-start copy gets its own uid from a reserved range, cycling within
+ * one engine. A copy's uid is not fresh across re-proofs: every engine restarts
+ * its sequence at 1020, so a copy left alive by a dead re-proof or a supervisor
+ * restart could share a uid with the next re-proof's copies and kill one by DAC
+ * (a same-uid signal needs no ability). The supervisor therefore refuses to
+ * start a re-proof while any process runs under a re-proof uid (1017 or
+ * 1020-1051): fail-closed, that halts re-proofs until an operator removes the
+ * stale process, drops imports beyond the queue depth while held, and loses
+ * held cases on a supervisor restart. The policy grants the re-proof the whole
+ * range (spawn_setuid below). */
+#define REPRIEVE_REPRO_COPY_UID_BASE 1020
+#define REPRIEVE_REPRO_COPY_UID_COUNT 32 /* 1020 .. 1051 inclusive */
+#define REPRIEVE_REPRO_GID 1010
 
 typedef struct {
     uint16_t type; /* REPRIEVE_MSG_REPROVED */
@@ -144,7 +168,8 @@ typedef struct {
     int32_t  verdict; /* REPRIEVE_VERDICT_* */
     int32_t  crashes;
     int32_t  runs;
-    uint32_t len;     /* minimised request bytes that follow (0 if none) */
+    int32_t  undriven; /* clean starts that could not run (honest UNPROVEN) */
+    uint32_t len;      /* minimised request bytes that follow (0 if none) */
 } reprieve_reproved_msg_t;
 
 static inline uint64_t reprieve_fnv64(const void *p, size_t n) {

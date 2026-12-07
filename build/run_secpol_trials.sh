@@ -75,8 +75,11 @@ verify_image() {
         grep -Eq '^policy id:[0-9a-fA-F]+ \(immutable\)$' <<< "$out" ||
             { echo 'secure trials require an immutable active policy' >&2; return 1; }
     else
+        # reprieved and reprieve-repro link libsecpol on every image.
         out=$(ssh "${SSHOPT[@]}" -p "$PORT" root@127.0.0.1 \
-            "test ! -e /proc/boot/reprieve-policy && test ! -e $GDIR/.reprieve-typed && secpol -Q") || return 1
+            "test ! -e /proc/boot/reprieve-policy && test ! -e $GDIR/.reprieve-typed &&
+             { test -e /proc/boot/libsecpol.so.1 || test -e /lib/libsecpol.so.1 || test -e /usr/lib/libsecpol.so.1; } &&
+             secpol -Q") || return 1
         echo "$out"
         grep -qx 'policy id:0' <<< "$out" ||
             { echo 'baseline trials require no active policy' >&2; return 1; }
@@ -89,7 +92,7 @@ check_audit() {
     sleep 2
     out=$(ssh "${SSHOPT[@]}" -p "$PORT" root@127.0.0.1 'cat /dev/secpolgenerate/errors') || return 1
     echo "$out"
-    if grep -Eq 'type:(reprieved_t|reprieve_cases_t|reprieve_herd_t|reprieve_antidote_t|radio_rm_t|radio_tuner_t|tower_t|headunit_t)\)' <<< "$out"; then
+    if grep -Eq 'type:(reprieved_t|reprieve_cases_t|reprieve_repro_t|reprieve_repro_copy_t|reprieve_herd_t|reprieve_antidote_t|radio_rm_t|radio_tuner_t|tower_t|headunit_t)\)' <<< "$out"; then
         echo 'product suite caused an unexpected component policy denial' >&2
         return 1
     fi
@@ -126,6 +129,8 @@ for ((round=1; round<=ROUNDS; round++)); do
         suite "$r-policy" "$r-boot" verify_image
         UP=$r-policy
         suite "$r-import" "$UP $r-herd-export" bash "$SRC/build/run_door_trials.sh" import
+        suite "$r-stale-copy" "$r-import" bash "$SRC/build/run_stale_copy_trials.sh"
+        suite "$r-queue-liveness" "$r-import" bash "$SRC/build/run_queue_liveness_trials.sh"
         suite "$r-build-denials" "$UP" bash "$SRC/build/build_secpol_tests.sh"
         suite "$r-product-after-reboot-audit" "$UP" check_audit
         suite "$r-denials" "$UP $r-build-denials" guest "sh $GDIR/secpol_denials.sh $GDIR"
@@ -140,6 +145,10 @@ for ((round=1; round<=ROUNDS; round++)); do
     suite "$r-policy" "$r-boot" verify_image
     UP=$r-policy
     suite "$r-import" "$UP $r-door" bash "$SRC/build/run_door_trials.sh" import
+    if [ "$MODE" != baseline ]; then
+        suite "$r-stale-copy" "$r-import" bash "$SRC/build/run_stale_copy_trials.sh"
+        suite "$r-queue-liveness" "$r-import" bash "$SRC/build/run_queue_liveness_trials.sh"
+    fi
     suite "$r-rewind" "$UP" bash "$SRC/build/run_rewind_trials.sh" 1
     suite "$r-hardening" "$UP" bash "$SRC/build/run_hardening_trials.sh"
     suite "$r-stack" "$UP" bash "$SRC/build/stack_demo.sh"

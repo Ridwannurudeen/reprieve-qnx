@@ -17,7 +17,11 @@
  */
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
+#include <secpol/secpol.h>
 #include <signal.h>
+#include <spawn.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -33,6 +37,8 @@
 #include "reprieve.h"
 #include "sha256.h"
 
+extern char **environ;
+
 #define MAX_REQ REPRIEVE_REQUEST_MAX
 #define DEFAULT_RUNS 3
 #define DEFAULT_TIMEOUT_MS 2000
@@ -47,6 +53,8 @@ static long timeout_ms = DEFAULT_TIMEOUT_MS;
  * that is not a crash. */
 #define PRED_TIMEOUT_MS 400
 static long trial_seq;
+/* The next copy uid in the reserved range: each copy gets its own, cycling. */
+static long copy_seq;
 
 static long now_ms(void) {
     struct timespec ts;
@@ -59,22 +67,43 @@ static int usleep_ms(long ms) {
     return nanosleep(&ts, NULL);
 }
 
-/* Is a waitpid status a death by one of the fault signals the rewind and the
- * crash path both treat as a kill? */
-static bool is_fault(pid_t pid) {
-    int st;
-    if (waitpid(pid, &st, WNOHANG) <= 0) {
-        return false;
-    }
+/* Classify one dead copy's waitpid status:
+ *    1  died by a fault signal (SIGSEGV/SIGBUS/SIGILL/SIGFPE): a crash;
+ *   -1  died by any other signal (killed before it parsed): not a crash and
+ *       not a survive — the run was not driven to an outcome;
+ *    0  exited cleanly: a survive. */
+static int classify_death(int st) {
     if (WIFSIGNALED(st)) {
         int sig = WTERMSIG(st);
-        return sig == SIGSEGV || sig == SIGBUS || sig == SIGILL || sig == SIGFPE;
+        if (sig == SIGSEGV || sig == SIGBUS || sig == SIGILL || sig == SIGFPE) {
+            return 1;
+        }
+        return -1;
     }
-    return false;
+    return 0;
+}
+
+/* Is an enforced security policy in effect? On the plain image the answer is
+ * no, and the re-proof and its copies keep the supervisor's credentials exactly
+ * as before; the type/uid transition is an enforcing-image concern only. A
+ * policy id that cannot be read counts as a policy in force: fail closed. */
+static bool policy_active(void) {
+    uint32_t id = 0;
+    return secpol_get_policy_id(&id) != 0 || id != SECPOL_POLICY_ID_NO_POLICY;
 }
 
 /* Spawn one copy of the binary mounting a private device. Returns its pid, or
- * -1 with errno. The copy is a bare vulnerable binary: no ledger, no door. */
+ * -1 with errno. The copy is a bare vulnerable binary: no ledger, no door. It
+ * is contained with posix_spawn (no fork) and RLIMIT_CORE=0 set in this parent
+ * first, so a faulting copy dies by its signal without firing the dumper event
+ * or leaving a core. On an enforcing image each copy gets its own least-
+ * privilege type (reprieve_repro_copy_t) and uid, set at spawn; if either
+ * cannot be set the copy is not spawned at all, so it can never run the
+ * untrusted parse with the re-proof's own grants. On an enforcing image each
+ * copy also draws its own uid from a reserved range, cycling, so within one
+ * engine no copy shares a uid with an earlier copy still alive; the supervisor
+ * (reprieved.c) refuses a re-proof while any re-proof uid lives, which is what
+ * keeps a copy left alive by a dead re-proof from colliding. */
 static pid_t spawn_copy(void) {
     /* execvp searches PATH (e.g. /proc/boot:/system/bin), where the demon
      * binary does not live. Resolve a relative name against the working
@@ -91,35 +120,66 @@ static pid_t spawn_copy(void) {
             snprintf(exe_path, sizeof(exe_path), "%s/%s", cwd, exe);
         }
     }
-    pid_t pid = fork();
-    if (pid < 0) {
+
+    posix_spawn_file_actions_t fa;
+    posix_spawn_file_actions_init(&fa);
+    /* The copy inherits no stream descriptors: a crashing re-run must touch
+     * nothing but its private device path, and needs no /dev/null, no spool
+     * and no supervisor channel. */
+    posix_spawn_file_actions_addclose(&fa, 0);
+    posix_spawn_file_actions_addclose(&fa, 1);
+    posix_spawn_file_actions_addclose(&fa, 2);
+
+    posix_spawnattr_t attr;
+    int serr = posix_spawnattr_init(&attr);
+    if (serr != 0) {
+        posix_spawn_file_actions_destroy(&fa);
+        errno = serr;
         return -1;
     }
-    if (pid == 0) {
-        /* The copy inherits no descriptors and mounts a private device, so a
-         * crashing re-run can touch nothing but that path. It is not dropped
-         * to nobody: mounting a /dev pathname needs a uid resmgr_attach will
-         * serve (a confined security type for this copy is the separate secpol
-         * lane, not this executable). */
-        int devnull = open("/dev/null", O_RDWR);
-        if (devnull >= 0) {
-            dup2(devnull, 0);
-            dup2(devnull, 1);
-            dup2(devnull, 2);
-            if (devnull > 2) {
-                close(devnull);
-            }
+    if (policy_active()) {
+        uid_t copy_uid = REPRIEVE_REPRO_COPY_UID_BASE +
+                         (uid_t)(copy_seq++ % REPRIEVE_REPRO_COPY_UID_COUNT);
+        serr = posix_spawnattr_setcred(&attr, copy_uid, REPRIEVE_REPRO_GID);
+        if (serr == 0 && secpol_posix_spawnattr_settypeid(NULL, &attr, "reprieve_repro_copy_t", SECPOL_TYPE_NAME) == -1) {
+            serr = errno != 0 ? errno : EINVAL;
         }
-        char arg_dev[80];
-        snprintf(arg_dev, sizeof(arg_dev), "dev=%s", devname);
-        char *argv[] = {exe_path, arg_dev, "nodoor", NULL};
-        /* No core dump: a faulting copy must die by its signal, not fire the
-         * system coredump event, which reprieved (the dumper-slot holder) would
-         * otherwise intercept and could mistake for a real service fault. */
-        struct rlimit rl = {0, 0};
-        setrlimit(RLIMIT_CORE, &rl);
-        execv(exe_path, argv);
-        _exit(127);
+        uint32_t xf = 0;
+        if (serr == 0) {
+            serr = posix_spawnattr_getxflags(&attr, &xf);
+        }
+        if (serr == 0) {
+            serr = posix_spawnattr_setxflags(&attr, xf | POSIX_SPAWN_SETCRED);
+        }
+    }
+    if (serr != 0) {
+        fprintf(stderr, "reprieve-repro: copy not spawned: type/uid not set: %s\n", strerror(serr));
+        posix_spawnattr_destroy(&attr);
+        posix_spawn_file_actions_destroy(&fa);
+        errno = serr;
+        return -1;
+    }
+
+    /* No core dump: a faulting copy must die by its signal, not fire the system
+     * coredump event, which reprieved (the dumper-slot holder) would otherwise
+     * intercept and could mistake for a real service fault. Lowering the limit
+     * needs no ability, and this engine never raises it again, so it holds no
+     * rlimit grant; a dead engine is covered by the death pulse, not by a core. */
+    struct rlimit rl = {0, 0};
+    if (setrlimit(RLIMIT_CORE, &rl) == -1) {
+        fprintf(stderr, "reprieve-repro: RLIMIT_CORE=0 not set: %s\n", strerror(errno));
+    }
+
+    char arg_dev[80];
+    snprintf(arg_dev, sizeof(arg_dev), "dev=%s", devname);
+    char *argv[] = {exe_path, arg_dev, "nodoor", NULL};
+    pid_t pid;
+    int err = posix_spawn(&pid, exe_path, &fa, &attr, argv, environ);
+    posix_spawn_file_actions_destroy(&fa);
+    posix_spawnattr_destroy(&attr);
+    if (err != 0) {
+        errno = err;
+        return -1;
     }
     return pid;
 }
@@ -141,18 +201,44 @@ static void kill_copy(pid_t pid) {
     }
 }
 
+/* The copy write is a message send that blocks until the copy's resource
+ * manager replies (which it does only after the parse). It is run on a helper
+ * thread so the trial thread can bound the wait and kill a copy that hangs in
+ * its parse: a resource-manager channel unblocks a blocked sender only on
+ * _NTO_CHF_UNBLOCK, which the server must answer, and a server stuck in its
+ * parse never does, so no alarm on the writer can bound the wait. */
+struct write_task {
+    int fd;
+    const unsigned char *req;
+    size_t len;
+    _Atomic int done;
+    ssize_t n;
+    int err;
+};
+
+static void *write_copy(void *arg) {
+    struct write_task *t = arg;
+    t->n = write(t->fd, t->req, t->len);
+    t->err = errno;
+    t->done = 1;
+    return NULL;
+}
+
 /*
  * One clean-start trial: spawn a copy, wait for its device, write the request,
  * and wait up to timeout for the copy to die. Returns:
  *   1  the copy died by a fault signal (crashed)
  *   0  it survived (alive at timeout, or exited cleanly)
- *  -1  it could not be driven (spawn or device failure): not a crash
+ *  -1  it could not be driven to an outcome (spawn, device or open failure, a
+ *      device name the copy does not serve, a write that timed out because the
+ *      copy hung in its parse, or a copy killed by a non-fault signal): not a
+ *      crash, and never a survive
  */
 static int trial(const unsigned char *req, long len, long timeout) {
     /* a fresh name per run: a copy that crashed leaves its /dev node behind,
      * and re-attaching the same name (or writing a stale node without a live
      * server) can hang the re-proof forever */
-    snprintf(devname, sizeof(devname), "/dev/repro-%ld-%ld", (long)getpid(), trial_seq++);
+    snprintf(devname, sizeof(devname), "/dev/repro/%ld-%ld", (long)getpid(), trial_seq++);
     pid_t pid = spawn_copy();
     if (pid < 0) {
         return -1;
@@ -162,28 +248,88 @@ static int trial(const unsigned char *req, long len, long timeout) {
         return -1;
     }
     int fd = open(devname, O_WRONLY);
-    if (fd >= 0) {
-        /* The write blocks for the copy's reply; a crash returns an error and
-         * kills the copy, which is the outcome we count. Its errno is ignored:
-         * the copy's fate is what matters. */
-        (void)write(fd, req, (size_t)len);
+    if (fd < 0) {
+        /* The request never reached the copy, so its survival proves nothing:
+         * counted undriven (UNPROVEN), never NOT REPRODUCED. */
+        kill_copy(pid);
+        return -1;
+    }
+    /* The name must lead to the copy itself. A node some other server answers
+     * (the process manager's directory over a deeper mount, or a name taken by
+     * another process) would never pass the request to the copy. */
+    struct _server_info si;
+    if (ConnectServerInfo(0, fd, &si) != fd || si.pid != pid) {
         close(fd);
+        kill_copy(pid);
+        return -1;
+    }
+    /* Bound the copy write: it is a message send waiting on the copy's reply,
+     * which arrives only after its parse. A copy that hangs in the parse must
+     * not stall this engine (and so the serialised import queue). The write
+     * runs on a helper thread while this thread enforces the deadline. */
+    struct write_task wt = {fd, req, (size_t)len, 0, -1, 0};
+    pthread_t wthr;
+    if (pthread_create(&wthr, NULL, write_copy, &wt) != 0) {
+        close(fd);
+        kill_copy(pid);
+        return -1;
     }
     long end = now_ms() + timeout;
+    int st;
+    while (!wt.done && now_ms() < end) {
+        pid_t r = waitpid(pid, &st, WNOHANG);
+        if (r == pid) {
+            /* The copy died while the write was in flight; the helper thread's
+             * write unblocks as the channel tears down. */
+            pthread_join(wthr, NULL);
+            close(fd);
+            return classify_death(st);
+        }
+        usleep_ms(5);
+    }
+    if (!wt.done) {
+        /* The deadline passed with no reply: the copy is hung in its parse.
+         * Kill it (which unblocks the helper's write) and count undriven. */
+        kill_copy(pid);
+        pthread_join(wthr, NULL);
+        close(fd);
+        return -1;
+    }
+    pthread_join(wthr, NULL);
+    close(fd);
+    if (wt.n < 0) {
+        /* The write failed. A copy that died mid-parse is reaped (the zombie
+         * may take a moment to appear) and classified by its signal; a copy
+         * that answered with an errno and stayed alive is killed and reaped
+         * here, so no copy outlives its trial and the run is undriven. */
+        pid_t r;
+        int k = 0;
+        while ((r = waitpid(pid, &st, WNOHANG)) == 0 && k < 100) {
+            usleep_ms(5);
+            k++;
+        }
+        if (r == pid) {
+            return classify_death(st);
+        }
+        kill_copy(pid);
+        return -1;
+    }
+    /* The copy replied, so the request parsed without crashing. Give it a
+     * further full window to die a late death, then reap it as a survive. This
+     * is the same post-write window used before the write bound, and it keeps a
+     * surviving copy alive long enough for the trials' live identity check. */
+    end = now_ms() + timeout;
     while (now_ms() < end) {
-        if (is_fault(pid)) {
-            return 1;
+        pid_t r = waitpid(pid, &st, WNOHANG);
+        if (r == pid) {
+            return classify_death(st);
         }
         usleep_ms(10);
     }
-    if (is_fault(pid)) {
-        return 1;
+    if (waitpid(pid, &st, WNOHANG) == pid) {
+        return classify_death(st);
     }
-    if (waitpid(pid, NULL, WNOHANG) == 0) {
-        /* still alive when the budget ran out: it did not crash */
-        kill_copy(pid);
-        return 0;
-    }
+    kill_copy(pid); /* still alive: it survived; reap it */
     return 0;
 }
 
@@ -288,9 +434,21 @@ int main(int argc, char **argv) {
     }
     unsigned char req[MAX_REQ];
     long len = 0;
-    ssize_t n;
+    ssize_t n = 0;
     while (len < (long)sizeof(req) && (n = read(f, req + len, sizeof(req) - (size_t)len)) > 0) {
         len += n;
+    }
+    /* A read error must not silently drive a truncated request, and an empty
+     * request has nothing to re-prove: both are the caller's error, never a
+     * verdict. */
+    if (n < 0 || len == 0) {
+        if (n < 0) {
+            perror(reqfile);
+        } else {
+            fprintf(stderr, "reprieve-repro: %s: empty request\n", reqfile);
+        }
+        close(f);
+        return 1;
     }
     close(f);
 
@@ -311,6 +469,11 @@ int main(int argc, char **argv) {
     if (crashes == runs) {
         verdict = "FATAL ALONE";
         verdict_code = REPRIEVE_VERDICT_FATAL_ALONE;
+    } else if (undriven > 0) {
+        /* At least one clean start could not run, so neither "reproduced" nor
+         * "not reproduced" is honest: the case is left UNPROVEN. */
+        verdict = "UNPROVEN";
+        verdict_code = REPRIEVE_VERDICT_UNDRIVEN;
     } else if (crashes == 0) {
         verdict = "NOT REPRODUCED";
         verdict_code = REPRIEVE_VERDICT_NOT_REPRODUCED;
@@ -365,6 +528,7 @@ int main(int argc, char **argv) {
             .verdict = verdict_code,
             .crashes = crashes,
             .runs = runs,
+            .undriven = undriven,
             .len = (verdict_code == REPRIEVE_VERDICT_FATAL_ALONE && do_min) ? (uint32_t)minlen : 0,
         };
         int coid = name_open(REPRIEVE_SUP_NAME, 0);

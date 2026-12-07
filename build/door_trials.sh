@@ -238,6 +238,8 @@ if [ "$PHASE" = reject ]; then
   check "  not armed while the re-proof runs" no "$(key $n armed)"
   k=0; while [ "$(key $n verdict 2>/dev/null)" = "" ] && [ $k -lt 150 ]; do sleep 0.2; k=$((k+1)); done
   check "  re-proof verdict (a good tag does not crash)" "NOT REPRODUCED" "$(key $n verdict)"
+  check "  re-proof crashes" "0/3" "$(key $n crashes)"
+  check "  no clean start was undriven" "0" "$(key $n undriven)"
   check "  status" "IMPORTED, NOT REPRODUCED" "$(key $n status)"
   check "  not armed" no "$(key $n armed)"
   check "  case file shows it" "armed: no" "$(grep '^armed:' /dev/reprieve/cases/$n)"
@@ -276,7 +278,9 @@ if [ "$PHASE" = import ]; then
   check "  exactly one case in the spool" 1 $(metas)
 
   echo "-- the minimised bytes are refused too"
-  send_n 5 "$SPOOL/case-0.bin.min" -1; check "minimised bytes refused" 5 $refused
+  # The spool is the supervisor's (0640); the sender reads its own copy.
+  cp "$SPOOL/case-0.bin.min" import-min.id3 && chmod 644 import-min.id3
+  send_n 5 import-min.id3 -1; check "minimised bytes refused" 5 $refused
   check "  service survived" yes "$(kill -0 $SVC 2>/dev/null && echo yes)"
 
   echo "-- a good tag is still admitted"
@@ -288,7 +292,8 @@ if [ "$PHASE" = import ]; then
   check "  door entries re-armed" 2 "$(grep 'spool:' $LOG | tail -1 | sed 's/.*spool: \([0-9]*\) case.*/\1/')"
   start_svc radio_rm
   send_n 5 poison.id3 -1; check "  poison refused after restart" 5 $refused
-  send_n 5 "$SPOOL/case-0.bin.min" -1; check "  minimised bytes refused after restart" 5 $refused
+  send_n 5 import-min.id3 -1; check "  minimised bytes refused after restart" 5 $refused
+  rm -f import-min.id3
   stop_svc
   stop_sup
 fi

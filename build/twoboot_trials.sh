@@ -9,8 +9,8 @@
 #       On a fresh boot of the same image: pin the operator from twoboot.pub,
 #       import twoboot.ad with --from, re-prove it FATAL ALONE, arm, and face the
 #       poison without dying.
-# The re-proof runs item 3's clean-start engine (reprieve-repro), so this needs
-# the plain image (R1b confines the re-proof on the enforcing image later).
+# The re-proof runs item 3's clean-start engine (reprieve-repro); this suite
+# runs on the plain image.
 DIR=$1
 STEP=$2
 cd "$DIR" || exit 1

@@ -30,7 +30,7 @@ if grep -qxF "\$1" "$T/fail"; then echo "dummy \$1 | FAIL"; exit 1; fi
 echo "dummy \$1 | PASS"
 STUB
     for s in run_trials stack_demo build_secpol_tests run_door_trials run_rewind_trials run_hardening_trials \
-        build_secpol_image build_antidote build_stack; do
+        run_stale_copy_trials run_queue_liveness_trials build_secpol_image build_antidote build_stack; do
         printf '#!/bin/bash\nexec outcome %s${1:+-$1}\n' "$s" > "$T/src/build/$s.sh"
     done
     cat > "$T/bin/ssh" <<STUB
@@ -166,7 +166,7 @@ cp "$SRC/build/antidote_trials.sh" "$SRC/build/runtime_types.sh" "$D/"
 check "plain image: re-proof arming" "re-proof arming: armed" \
     "$(sh "$D/antidote_trials.sh" "$D" status 2>&1 | grep '^re-proof arming: ')"
 touch "$D/.reprieve-typed"
-check "typed image: re-proof arming" "re-proof arming: unsupported" \
+check "typed image: re-proof arming" "re-proof arming: armed" \
     "$(sh "$D/antidote_trials.sh" "$D" status 2>&1 | grep '^re-proof arming: ')"
 rm -rf "$D"
 
@@ -186,17 +186,18 @@ rm -rf "$T"
 
 tree run_antidote_trials.sh
 echo 'policy id:1a2b (immutable)' > "$T/policy"
-echo 're-proof arming: unsupported' > "$T/antidote-status.out"
+echo 're-proof arming: armed' > "$T/antidote-status.out"
 runner run_antidote_trials.sh secure 1
-check "secure, the guest reports its own state, unsupported: passes" 0 "$RC"
+check "secure, the guest re-proves and arms: passes" 0 "$RC"
 check "  and the trials and denials run" "1 1" "$(called antidote-all) $(called antidote-denials)"
 rm -rf "$T"
 
 tree run_antidote_trials.sh
 echo 'policy id:1a2b (immutable)' > "$T/policy"
-echo 're-proof arming: armed' > "$T/antidote-status.out"
+echo 're-proof arming: unsupported' > "$T/antidote-status.out"
 runner run_antidote_trials.sh test-secure 1
-check "test-secure, the guest claims plain arming: fails" 1 "$([ "$RC" -ne 0 ] && echo 1 || echo 0)"
+check "test-secure, the guest reports no re-proof arming: fails" 1 "$([ "$RC" -ne 0 ] && echo 1 || echo 0)"
+check "  before any trial runs" 0 "$(called antidote-all)"
 rm -rf "$T"
 
 echo "== run_twoboot_trials.sh: one owned evidence directory per round, transfer files removed"

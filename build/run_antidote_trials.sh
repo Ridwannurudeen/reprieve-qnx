@@ -7,17 +7,16 @@
 # baseline image), moved with REPRIEVE_SECPOL_VM, REPRIEVE_SECPOL_PORT and
 # REPRIEVE_SECPOL_MEM; private logs stay on the host in $REPRIEVE_WORK.runs.
 # Each image states what it supports for an imported case, and each mode
-# requires its own: plain re-proves and arms (a poison PROVEN and armed, a
-# harmless case declined); an enforcing image does not support re-proof arming
-# yet (imports stay UNPROVEN and unarmed). A guest that states anything else
-# fails before any trial runs.
+# requires its own: every image re-proves and arms (a poison PROVEN and armed,
+# a harmless case declined; a clean start that cannot run is left UNPROVEN
+# honestly). A guest that states anything else fails before any trial runs.
 set -euo pipefail
 
 MODE=${1:-}
 ROUNDS=${2:-3}
 case "$MODE" in
     plain) IMAGE=baseline; PORT=2227; REPROOF=armed ;;
-    secure|test-secure) IMAGE=$MODE; PORT=2223; REPROOF=unsupported ;;
+    secure|test-secure) IMAGE=$MODE; PORT=2223; REPROOF=armed ;;
     *) echo "usage: $0 plain|secure|test-secure [rounds]" >&2; exit 2 ;;
 esac
 [[ "$ROUNDS" =~ ^[1-9][0-9]*$ ]] || { echo 'rounds must be a positive integer' >&2; exit 2; }
@@ -59,7 +58,7 @@ check_audit() {
     # The monitor flushes asynchronously; every observed component denial fails.
     sleep 2
     guest 'cat /dev/secpolgenerate/errors' | tee "$LOGDIR/$1.log"
-    if grep -Eq 'type:(reprieved_t|reprieve_cases_t|reprieve_herd_t|reprieve_antidote_t|radio_rm_t|radio_tuner_t|tower_t|headunit_t)\)' "$LOGDIR/$1.log"; then
+    if grep -Eq 'type:(reprieved_t|reprieve_cases_t|reprieve_repro_t|reprieve_repro_copy_t|reprieve_herd_t|reprieve_antidote_t|radio_rm_t|radio_tuner_t|tower_t|headunit_t)\)' "$LOGDIR/$1.log"; then
         echo 'antidote trials caused an unexpected component policy denial' >&2
         exit 1
     fi

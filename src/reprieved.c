@@ -43,6 +43,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <secpol/secpol.h>
 #include <signal.h>
 #include <spawn.h>
 #include <stdarg.h>
@@ -70,6 +71,7 @@
 
 #define DUMP_PULSE_CODE _PULSE_CODE_MINAVAIL
 #define DEATH_PULSE_CODE (_PULSE_CODE_MINAVAIL + 1)
+#define HOLD_RETRY_PULSE_CODE (_PULSE_CODE_MINAVAIL + 2)
 #define MAX_PARTS 16
 #define MAX_KNOWN 64
 #define META_MAX 4096
@@ -83,6 +85,12 @@ static char req[REPRIEVE_REQUEST_MAX + 64];
 static unsigned char minbuf[REPRIEVE_REQUEST_MAX]; /* minimised bytes reported by a re-proof */
 static char spool_dir[256];
 static int log_fd = -1;
+/* While a case is held, a 1 s pulse retries start_repro so a queue held only
+ * because the previous engine has not stopped answering introspection yet (or
+ * because death events could not be registered) still proceeds. Set up in
+ * main once a side-channel coid exists. */
+static timer_t hold_timer;
+static bool have_hold_timer = false;
 
 static reprieve_door_table_t *door;
 static int door_fd = -1;
@@ -105,14 +113,26 @@ static gid_t cases_gid;
 
 static reprieve_service_t services[SVC_SLOTS];
 
-/* A re-proof in flight: reprieve-repro spawned for a case, to be reported back. */
+/* Imported cases to re-prove. Re-proofs run one at a time: repro[0] is the one
+ * in flight (pid set) and the rest wait their turn (pid 0), so no other
+ * re-proof's copy is alive during a trial. Each copy gets its own uid from a
+ * reserved range (see reprieve_repro.c), cycling within one engine, so it is
+ * not fresh across re-proofs: a copy left alive by a dead re-proof or a
+ * supervisor restart could still share a uid with the next re-proof's copies.
+ * start_repro therefore refuses to spawn while any process runs under a
+ * re-proof uid (1017, 1020-1051). That fails closed: reprieved cannot signal,
+ * so one stale process halts re-proofs until an operator removes it; imports
+ * that arrive while it is held beyond MAX_REPRO are dropped, and a held case
+ * is lost when the supervisor restarts (the queue is in memory). */
 #define MAX_REPRO 8
+#define REPRO_RUNS 3
 static struct repro_pending {
-    pid_t pid;
+    pid_t pid; /* 0 while waiting its turn */
     int case_no;
     uint8_t binary[32];
     long bytes;
     uint8_t request[32];
+    bool held_logged; /* the hold for this case has been logged */
 } repro[MAX_REPRO];
 static int nrepro;
 
@@ -125,9 +145,10 @@ struct case_record {
     unsigned budget_left;
     bool armed;
     const char *arming; /* why it is or is not armed */
-    const char *verdict; /* import: FATAL ALONE / NOT REPRODUCED / STATE-DEPENDENT */
+    const char *verdict; /* import: FATAL ALONE / NOT REPRODUCED / STATE-DEPENDENT / UNPROVEN */
     int crashes;         /* import: fatal runs out of runs */
     int runs;
+    int undriven;        /* import: clean starts that could not run */
     long min_bytes;      /* import: minimised request length (armed on it) */
     bool min_hashed;
     uint8_t min_sha[32];
@@ -496,7 +517,7 @@ static int write_meta(int c, const struct case_record *r) {
         }
     }
     if (r->verdict != NULL) {
-        n = meta_add(text, n, "verdict: %s\ncrashes: %d/%d\n", r->verdict, r->crashes, r->runs);
+        n = meta_add(text, n, "verdict: %s\ncrashes: %d/%d\nundriven: %d\n", r->verdict, r->crashes, r->runs, r->undriven);
         if (r->min_hashed) {
             char vhex[65];
             sha256_hex(r->min_sha, vhex);
@@ -895,7 +916,7 @@ static int serve_door(rcvid_t rcvid, pid_t pid, uint64_t known_id) {
     return EOK;
 }
 
-static void spawn_repro(int c, const uint8_t bin[32], long bytes, const uint8_t request[32]);
+static void queue_repro(int c, const uint8_t bin[32], long bytes, const uint8_t request[32]);
 
 /* Store a case handed over by reprieve-cases, which has already checked the
  * bundle's format, lengths and digest. Re-check length and digest here, then
@@ -948,95 +969,276 @@ static int import_case(rcvid_t rcvid, const struct _msg_info *info, const reprie
     }
     dprintf(log_fd, "  import: stored as case-%d, IMPORTED, UNPROVEN, not armed\n", c);
     fsync(log_fd);
-    spawn_repro(c, im->binary_sha256, im->len, rec.request);
+    queue_repro(c, im->binary_sha256, im->len, rec.request);
     return EOK;
+}
+
+/* Is an enforced security policy in effect? On the plain image the answer is
+ * no, and re-proof children keep the supervisor's credentials (root, no type)
+ * exactly as before; the type/uid transition is enforcing-image only. A policy
+ * id that cannot be read counts as a policy in force: fail closed. */
+static bool policy_active(void) {
+    uint32_t id = 0;
+    return secpol_get_policy_id(&id) != 0 || id != SECPOL_POLICY_ID_NO_POLICY;
 }
 
 /* Spawn reprieve-repro to re-prove an imported case against clean starts of
  * the executable said to have died. The verdict comes back by message
- * (REPRIEVE_MSG_REPROVED). */
-static void spawn_repro(int c, const uint8_t bin[32], long bytes, const uint8_t request[32]) {
+ * (REPRIEVE_MSG_REPROVED). On an enforcing image the re-proof runs in its own
+ * least-privilege type (reprieve_repro_t) and uid, set explicitly at spawn; if
+ * either cannot be set it is not started. Returns the pid, or -1. */
+static pid_t spawn_repro(int c, const uint8_t bin[32]) {
     char exe[PATH_MAX];
     if (known_path(bin, exe, sizeof(exe)) == -1) {
         dprintf(log_fd, "  import case-%d: no known executable path to re-prove; left unproven\n", c);
+        return -1;
+    }
+    char reqpath[320], casearg[32], runsarg[32];
+    snprintf(reqpath, sizeof(reqpath), "%s/case-%d.bin", spool_dir, c);
+    snprintf(casearg, sizeof(casearg), "-report=%d", c);
+    snprintf(runsarg, sizeof(runsarg), "-runs=%d", REPRO_RUNS);
+    char *argv[] = {repro_path, exe, reqpath, runsarg, "-min", casearg, NULL};
+    /* The re-proof's own output goes to a spool file, not reprieved's stdout.
+     * It is opened here, by the spool owner, and handed down, so the re-proof's
+     * own uid needs no write access to the spool. */
+    char logpath[320];
+    snprintf(logpath, sizeof(logpath), "%s/repro.log", spool_dir);
+    int repro_log = open(logpath, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+    if (repro_log == -1) {
+        dprintf(log_fd, "  import case-%d: re-proof not started: %s: %s; left unproven\n", c, logpath, strerror(errno));
+        return -1;
+    }
+    posix_spawn_file_actions_t fa;
+    posix_spawn_file_actions_init(&fa);
+    posix_spawn_file_actions_adddup2(&fa, repro_log, 1);
+    posix_spawn_file_actions_adddup2(&fa, repro_log, 2);
+    posix_spawnattr_t attr;
+    int err = posix_spawnattr_init(&attr);
+    bool have_attr = err == 0;
+    if (err == 0 && policy_active()) {
+        err = posix_spawnattr_setcred(&attr, REPRIEVE_REPRO_UID, REPRIEVE_REPRO_GID);
+        if (err == 0 && secpol_posix_spawnattr_settypeid(NULL, &attr, "reprieve_repro_t", SECPOL_TYPE_NAME) == -1) {
+            err = errno != 0 ? errno : EINVAL;
+        }
+        uint32_t xf = 0;
+        if (err == 0) {
+            err = posix_spawnattr_getxflags(&attr, &xf);
+        }
+        if (err == 0) {
+            err = posix_spawnattr_setxflags(&attr, xf | POSIX_SPAWN_SETCRED);
+        }
+        if (err != 0) {
+            dprintf(log_fd, "  import case-%d: re-proof not started: type/uid not set: %s; left unproven\n", c,
+                    strerror(err));
+        }
+    }
+    pid_t pid = -1;
+    if (err == 0) {
+        err = posix_spawn(&pid, repro_path, &fa, &attr, argv, environ);
+        if (err != 0) {
+            pid = -1;
+            dprintf(log_fd, "  import case-%d: reprieve-repro not started: %s; left unproven\n", c, strerror(err));
+        }
+    }
+    if (have_attr) {
+        posix_spawnattr_destroy(&attr);
+    }
+    posix_spawn_file_actions_destroy(&fa);
+    close(repro_log);
+    return pid;
+}
+
+static void remove_repro(int i) {
+    memmove(&repro[i], &repro[i + 1], (size_t)(nrepro - i - 1) * sizeof(repro[0]));
+    nrepro--;
+}
+
+/* A uid in the reserved re-proof range: the engine (1017) or a copy
+ * (1020-1051). */
+static bool uid_in_reserved_range(uid_t u) {
+    return u == REPRIEVE_REPRO_UID ||
+           (u >= REPRIEVE_REPRO_COPY_UID_BASE &&
+            u < REPRIEVE_REPRO_COPY_UID_BASE + REPRIEVE_REPRO_COPY_UID_COUNT);
+}
+
+/* Is any process running under a re-proof uid? skip_pid, the 32-bit pid of a
+ * process the caller has just seen die, is matched against the low 32 bits of
+ * each 64-bit pid and ignored: procnto may still answer its introspection
+ * query while it is terminating. A process whose flags say it is terminating
+ * or a zombie cannot signal, so it is ignored too. A per-pid read that fails
+ * with EPERM/EACCES (outside the xprocess_query uid subrange, which gates on
+ * the effective uid) or ESRCH (already gone) is not a re-proof process; any
+ * other error fails closed. Enumeration failure also fails closed. */
+static bool repro_uid_live(pid_t skip_pid) {
+    pid64_t *pids = NULL;
+    size_t npids = 0;
+    if (introspection_allocate_and_get_all_pids(&pids, &npids) != 0) {
+        return true;
+    }
+    bool live = false;
+    for (size_t i = 0; i < npids && !live; i++) {
+        if (skip_pid > 0 && (pid_t)(pids[i] & 0xffffffff) == skip_pid) {
+            continue;
+        }
+        debug_process_t info;
+        int err = introspection_get_proc_info(pids[i], &info);
+        if (err != 0) {
+            if (err != EPERM && err != EACCES && err != ESRCH) {
+                live = true;
+            }
+            continue;
+        }
+        if (info.flags & (_NTO_PF_TERMING | _NTO_PF_ZOMBIE)) {
+            continue;
+        }
+        if (uid_in_reserved_range(info.uid) ||
+            uid_in_reserved_range(info.euid)) {
+            live = true;
+        }
+    }
+    free(pids);
+    return live;
+}
+
+/* Arm the hold-retry timer: while a case is held, a 1 s pulse retries
+ * start_repro on the supervisor's own channel. */
+static void hold_retry_start(void) {
+    if (!have_hold_timer) {
         return;
     }
+    struct itimerspec its;
+    memset(&its, 0, sizeof(its));
+    its.it_value.tv_sec = 1;
+    its.it_interval.tv_sec = 1;
+    if (timer_settime(hold_timer, 0, &its, NULL) == -1) {
+        dprintf(log_fd, "  hold-retry timer not armed: %s; a death pulse is the only retry\n", strerror(errno));
+    }
+}
+
+static void hold_retry_stop(void) {
+    if (!have_hold_timer) {
+        return;
+    }
+    struct itimerspec its;
+    memset(&its, 0, sizeof(its));
+    if (timer_settime(hold_timer, 0, &its, NULL) == -1) {
+        dprintf(log_fd, "  hold-retry timer not stopped: %s\n", strerror(errno));
+    }
+}
+
+/* Start the next waiting re-proof unless one is already in flight. On an
+ * enforcing image a re-proof is refused while any process still runs under a
+ * re-proof uid (a stale copy, or an orphaned engine, must not collide with this
+ * engine's copies); the case stays queued and UNPROVEN, the hold is logged once
+ * per case, and the death pulse plus the hold-retry timer retry. A case whose
+ * re-proof cannot start is left unproven and the next one is tried. */
+static void start_repro(pid_t skip_pid) {
+    while (nrepro > 0 && repro[0].pid == 0) {
+        if (policy_active() && repro_uid_live(skip_pid)) {
+            if (!repro[0].held_logged) {
+                dprintf(log_fd, "  import case-%d: re-proof held: a re-proof uid (1017, 1020-1051) is still alive; waiting for it to exit\n",
+                        repro[0].case_no);
+                repro[0].held_logged = true;
+                fsync(log_fd);
+            }
+            hold_retry_start();
+            return;
+        }
+        hold_retry_stop();
+        pid_t pid = spawn_repro(repro[0].case_no, repro[0].binary);
+        if (pid > 0) {
+            repro[0].pid = pid;
+            dprintf(log_fd, "  import case-%d: re-proof in flight (pid %d)\n", repro[0].case_no, pid);
+            break;
+        }
+        remove_repro(0);
+    }
+    hold_retry_stop();
+    fsync(log_fd);
+}
+
+/* Queue an imported case for its re-proof and start it if none is running. */
+static void queue_repro(int c, const uint8_t bin[32], long bytes, const uint8_t request[32]) {
     if (nrepro == MAX_REPRO) {
         dprintf(log_fd, "  import case-%d: re-proof table full; left unproven\n", c);
         return;
     }
-    char reqpath[320], casearg[32];
-    snprintf(reqpath, sizeof(reqpath), "%s/case-%d.bin", spool_dir, c);
-    snprintf(casearg, sizeof(casearg), "-report=%d", c);
-    char *argv[] = {repro_path, exe, reqpath, "-runs=3", "-min", casearg, NULL};
-    /* The re-proof's own output goes to a spool file, not reprieved's stdout. */
-    char logpath[320];
-    snprintf(logpath, sizeof(logpath), "%s/repro.log", spool_dir);
-    posix_spawn_file_actions_t fa;
-    posix_spawn_file_actions_init(&fa);
-    posix_spawn_file_actions_addopen(&fa, 1, logpath, O_WRONLY | O_CREAT | O_APPEND, 0644);
-    posix_spawn_file_actions_addopen(&fa, 2, logpath, O_WRONLY | O_CREAT | O_APPEND, 0644);
-    pid_t pid;
-    int err = posix_spawn(&pid, repro_path, &fa, NULL, argv, environ);
-    posix_spawn_file_actions_destroy(&fa);
-    if (err != 0) {
-        dprintf(log_fd, "  import case-%d: reprieve-repro not started: %s; left unproven\n", c, strerror(err));
-        return;
-    }
-    repro[nrepro].pid = pid;
+    repro[nrepro].pid = 0;
+    repro[nrepro].held_logged = false;
     repro[nrepro].case_no = c;
     memcpy(repro[nrepro].binary, bin, 32);
     repro[nrepro].bytes = bytes;
     memcpy(repro[nrepro].request, request, 32);
     nrepro++;
-    dprintf(log_fd, "  import case-%d: re-proof in flight (pid %d)\n", c, pid);
-    fsync(log_fd);
+    if (nrepro > 1) {
+        dprintf(log_fd, "  import case-%d: re-proof queued behind case-%d\n", c, repro[0].case_no);
+    }
+    start_repro(0);
 }
 
 static int is_repro_pid(pid_t pid) {
-    for (int i = 0; i < nrepro; i++) {
-        if (repro[i].pid == pid) {
-            return 1;
-        }
-    }
-    return 0;
+    return pid > 0 && nrepro > 0 && repro[0].pid == pid;
 }
 
 /* The re-proof process itself faulted: release it and clear its slot; the case
- * stays unproven (no verdict was reported). */
+ * stays unproven (no verdict was reported). The next re-proof starts. */
 static void release_repro(pid64_t dead) {
     pid_t pid = (pid_t)(dead & 0xffffffff);
-    for (int i = 0; i < nrepro; i++) {
-        if (repro[i].pid == pid) {
-            dprintf(log_fd, "  re-proof pid %d faulted; case-%d left unproven\n", pid, repro[i].case_no);
-            memmove(&repro[i], &repro[i + 1], (size_t)(nrepro - i - 1) * sizeof(repro[0]));
-            nrepro--;
-            break;
-        }
+    if (is_repro_pid(pid)) {
+        dprintf(log_fd, "  re-proof pid %d faulted; case-%d left unproven\n", pid, repro[0].case_no);
+        remove_repro(0);
     }
     if (cont_term(dead) == -1) {
         dprintf(log_fd, "  cont_term failed: %s\n", strerror(errno));
     }
     fsync(log_fd);
+    start_repro(0);
+}
+
+/* The re-proof in flight died without reporting a verdict (it exited or was
+ * killed): its case stays unproven and the next re-proof starts. A re-proof
+ * that reported, or faulted, has already left the table. */
+static void repro_died(pid_t pid) {
+    if (is_repro_pid(pid)) {
+        dprintf(log_fd, "  re-proof pid %d ended with no verdict; case-%d left unproven\n", pid, repro[0].case_no);
+        remove_repro(0);
+    }
+    /* Retry on every death pulse, not only the in-flight engine's, and skip the
+     * process that just died: it can still answer an introspection query while
+     * terminating, so it must not re-hold the queue. An engine that reported
+     * its verdict is still alive (uid 1017) when the first post-report attempt
+     * ran; its death — or the death of a stale copy it left — is what frees the
+     * uids the next engine needs. */
+    start_repro(pid);
 }
 
 /* A re-proof finished and reported its verdict. FATAL ALONE arms the door on
  * the full request and on the minimised bytes; any other verdict leaves the
  * import unarmed, with the verdict recorded. Returns EOK, or an errno. */
 static int reproved_case(rcvid_t rcvid, const struct _msg_info *info, const reprieve_reproved_msg_t *m) {
-    int slot = -1;
-    for (int i = 0; i < nrepro; i++) {
-        if (repro[i].pid == info->pid && repro[i].case_no == m->case_no) {
-            slot = i;
-            break;
+    if (!is_repro_pid(info->pid) || repro[0].case_no != m->case_no) {
+        return EPERM; /* not the re-proof this daemon has in flight */
+    }
+    struct repro_pending rp = repro[0];
+    remove_repro(0);
+
+    /* Decide the verdict again from the counts, against the runs this daemon
+     * asked for, and accept the reported code only when the two agree: FATAL
+     * ALONE needs every clean start crashed and none undriven. Anything else is
+     * UNPROVEN. */
+    int verdict = REPRIEVE_VERDICT_UNDRIVEN;
+    if (m->runs == REPRO_RUNS && m->undriven == 0 && m->crashes >= 0 && m->crashes <= m->runs) {
+        verdict = m->crashes == m->runs ? REPRIEVE_VERDICT_FATAL_ALONE
+                  : m->crashes == 0     ? REPRIEVE_VERDICT_NOT_REPRODUCED
+                                        : REPRIEVE_VERDICT_STATE_DEPENDENT;
+    }
+    if (verdict != m->verdict) {
+        if (m->verdict != REPRIEVE_VERDICT_UNDRIVEN) {
+            dprintf(log_fd, "  re-proof case-%d: reported verdict %d disagrees with crashes %d/%d, undriven %d\n",
+                    m->case_no, m->verdict, m->crashes, m->runs, m->undriven);
         }
+        verdict = REPRIEVE_VERDICT_UNDRIVEN;
     }
-    if (slot == -1) {
-        return EPERM; /* not a re-proof this daemon spawned */
-    }
-    struct repro_pending rp = repro[slot];
-    memmove(&repro[slot], &repro[slot + 1], (size_t)(nrepro - slot - 1) * sizeof(repro[0]));
-    nrepro--;
 
     struct case_record rec;
     memset(&rec, 0, sizeof(rec));
@@ -1045,21 +1247,32 @@ static int reproved_case(rcvid_t rcvid, const struct _msg_info *info, const repr
     rec.hashed = true;
     memcpy(rec.binary, rp.binary, 32);
     memcpy(rec.request, rp.request, 32);
-    rec.verdict = m->verdict == REPRIEVE_VERDICT_FATAL_ALONE       ? "FATAL ALONE"
-                  : m->verdict == REPRIEVE_VERDICT_STATE_DEPENDENT ? "STATE-DEPENDENT"
-                                                                  : "NOT REPRODUCED";
+    rec.verdict = verdict == REPRIEVE_VERDICT_FATAL_ALONE       ? "FATAL ALONE"
+                  : verdict == REPRIEVE_VERDICT_STATE_DEPENDENT ? "STATE-DEPENDENT"
+                  : verdict == REPRIEVE_VERDICT_NOT_REPRODUCED  ? "NOT REPRODUCED"
+                                                                : "UNPROVEN";
     rec.crashes = m->crashes;
     rec.runs = m->runs;
+    rec.undriven = m->undriven;
 
-    if (m->verdict != REPRIEVE_VERDICT_FATAL_ALONE) {
+    if (verdict != REPRIEVE_VERDICT_FATAL_ALONE) {
         rec.armed = false;
-        rec.status = m->verdict == REPRIEVE_VERDICT_STATE_DEPENDENT ? "IMPORTED, STATE-DEPENDENT"
-                                                                   : "IMPORTED, NOT REPRODUCED";
-        rec.arming = m->verdict == REPRIEVE_VERDICT_STATE_DEPENDENT
-                         ? "the re-proof crashed some clean starts, not all; not armed on this alone"
-                         : "the re-proof did not reproduce the crash on this machine; not armed";
+        /* Fail closed: an UNDRIVEN, unknown or inconsistent verdict is an
+         * honest UNPROVEN with the reason stated, never a NOT REPRODUCED. */
+        if (verdict == REPRIEVE_VERDICT_STATE_DEPENDENT) {
+            rec.status = "IMPORTED, STATE-DEPENDENT";
+            rec.arming = "the re-proof crashed some clean starts, not all; not armed on this alone";
+        } else if (verdict == REPRIEVE_VERDICT_NOT_REPRODUCED) {
+            rec.status = "IMPORTED, NOT REPRODUCED";
+            rec.arming = "the re-proof did not reproduce the crash on this machine; not armed";
+        } else {
+            rec.status = "IMPORTED, UNPROVEN";
+            rec.arming = "the re-proof could not run here";
+        }
         if (write_meta(m->case_no, &rec) == -1) {
             dprintf(log_fd, "  re-proof case-%d: record not written: %s\n", m->case_no, strerror(errno));
+        } else if (verdict == REPRIEVE_VERDICT_UNDRIVEN) {
+            dprintf(log_fd, "  re-proof case-%d: UNPROVEN; the re-proof could not run here; left unproven\n", m->case_no);
         } else {
             dprintf(log_fd, "  re-proof case-%d: %s %d/%d; not armed\n", m->case_no, rec.verdict, m->crashes, m->runs);
         }
@@ -1449,6 +1662,18 @@ int main(int argc, char **argv) {
         perror("ConnectAttach");
         return 1;
     }
+    /* The hold-retry timer: while a case is held, a 1 s pulse lands on this
+     * channel and retries start_repro. It is the backstop when process-death
+     * events are unavailable, and it covers the ordering between a death event
+     * and the process's removal from introspection. */
+    struct sigevent htev;
+    SIGEV_PULSE_INIT(&htev, coid, -1, HOLD_RETRY_PULSE_CODE, 0);
+    if (timer_create(CLOCK_MONOTONIC, &htev, &hold_timer) == -1) {
+        dprintf(log_fd, "  hold-retry timer not available: %s; a held re-proof retries only on death pulses\n",
+                strerror(errno));
+    } else {
+        have_hold_timer = true;
+    }
     if (register_dumper_event(coid) == -1) {
         if (errno == EBUSY) {
             fprintf(stderr, "reprieved: the dumper slot is held by another process; stop it first\n");
@@ -1458,7 +1683,7 @@ int main(int argc, char **argv) {
         return 1;
     }
     if (register_death_event(coid) == -1) {
-        dprintf(log_fd, "  process-death events not available: %s; a dead service's slot is freed on the next look-up\n",
+        dprintf(log_fd, "  process-death events not available: %s; a dead service's slot is freed on the next look-up, and a held re-proof is retried by the hold timer\n",
                 strerror(errno));
     }
     spawn_cases();
@@ -1496,7 +1721,10 @@ int main(int argc, char **argv) {
                     handle_case(c++, dead);
                 }
             } else if (msg.pulse.code == DEATH_PULSE_CODE) {
+                repro_died((pid_t)msg.pulse.value.sival_int);
                 service_died((pid_t)msg.pulse.value.sival_int);
+            } else if (msg.pulse.code == HOLD_RETRY_PULSE_CODE) {
+                start_repro(0);
             }
             continue;
         }
@@ -1583,9 +1811,10 @@ int main(int argc, char **argv) {
                 dprintf(log_fd, "  reproved from pid %d case %d rejected: %s\n", info.pid, msg.repro.case_no,
                         strerror(err));
                 MsgError(rcvid, err);
-                continue;
+            } else {
+                MsgReply(rcvid, EOK, NULL, 0);
             }
-            MsgReply(rcvid, EOK, NULL, 0);
+            start_repro(0);
         } else {
             MsgError(rcvid, ENOSYS);
         }

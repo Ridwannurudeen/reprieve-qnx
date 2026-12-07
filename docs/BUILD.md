@@ -128,15 +128,40 @@ identities:
 |---|---|---|
 | Supervisor | `reprieved_t` | `1010:1010` |
 | Case manager | `reprieve_cases_t` | `1011:1010` |
+| Re-proof engine | `reprieve_repro_t` | `1017:1010` |
+| Re-proof clean-start copy | `reprieve_repro_copy_t` | `per copy, cycling 1020-1051:1010` |
 | Herd | `reprieve_herd_t` | `1012:1010` |
 | Radio resource manager | `radio_rm_t` | `1013:1013` |
 | Tuner | `radio_tuner_t` | `1009:1009` |
 | Tower | `tower_t` | `1014:1014` |
 | Head unit | `headunit_t` | `1015:1015` |
 
-The supervisor's child type is forced by `default_spawn_type`;
+The supervisor's case-manager child type is forced by `default_spawn_type`;
 `runtime_types.sh` passes `-c 1011:1010` to select the parser credentials through
 spawn attributes. Without `-c`, the parser inherits the daemon's credentials.
+The re-proof engine and each of its clean-start copies are spawned with an
+explicit type and uid set at spawn (`settypeid`, `spawn_setuid` in
+`build/secpol/reprieve.policy`; `secpol_posix_spawnattr_settypeid` in
+`src/reprieved.c` and `src/reprieve_repro.c`). If either cannot be set, the
+process is not started, and anything the re-proof spawns without an explicit
+type lands in the copy type (`default_spawn_type`). Each copy gets a uid from a
+reserved range, cycling within one engine. A copy's uid is not fresh across
+re-proofs: every engine restarts its sequence at 1020, and a copy left alive by
+a dead re-proof or a supervisor restart could share a uid with the next
+re-proof's copies. The supervisor therefore refuses to start a re-proof while
+any process runs under a re-proof uid (1017 or 1020-1051), on the enforcing
+image. That fails closed — reprieved cannot signal, so one stale process halts
+re-proofs until an operator removes it, drops imports beyond the queue depth
+while held, and loses held cases on a supervisor restart. The copy type, which
+parses the
+untrusted imported request, is granted no dumper, spawn or peer-memory ability,
+no signal ability and no connection to the supervisor. While a re-proof runs,
+its engine holds a SIGKILL (signal 9) grant that QNX scopes only by signal
+number, not by target; in practice that is bounded by the engine killing only
+the copies it spawned and has not yet reaped, and by only the supervisor's type,
+or the administrator, being able to enter the engine's type. The antidote
+trials show re-proof arming armed on both enforcing images: an imported case
+that re-proves FATAL ALONE arms on the secure and test-secure image alike.
 The shared spool group permits
 reading evidence and appending to the log. The parser cannot modify evidence
 files or remove them from the supervisor-owned directory. The group-writable
@@ -839,9 +864,13 @@ request against clean starts of the binary that crashed and classifies it:
 ```
 
 `-runs N` clean-start copies each feed the request through the real parse path
-on a private `/dev/repro-<pid>-<n>` device; a fault-signal death is a crash.
-The verdict is FATAL ALONE (N/N), STATE-DEPENDENT (some), or NOT REPRODUCED
-(none). With `-min`, a FATAL ALONE request is delta-debugged to the smallest
+on a private `/dev/repro/<pid>-<n>` device; a fault-signal death is a crash.
+The verdict is FATAL ALONE (N/N), STATE-DEPENDENT (some), NOT REPRODUCED
+(none), or UNPROVEN when at least one clean start could not run: it could not
+be spawned, its device never appeared, or its device name could not be opened
+or is answered by a server other than the copy (`UNDRIVEN`, an honest "could not re-prove here"; the count is carried
+by the report). With
+`-min`, a FATAL ALONE request is delta-debugged to the smallest
 still-crashing input the bounded search finds and written to
 `<request.bin>.min`. It runs in its own process, so it never stalls the
 supervisor's dumper slot. Each copy is started as `<exe> dev=<path> nodoor`:
@@ -855,7 +884,19 @@ re-proof on this machine, and a fixed build's refusal can be said to retire only
 once a re-proof shows the request no longer crashes it. The import path in
 `reprieved` starts `reprieve-repro` for each new import and arms the case on the
 reported verdict; the engine stays independent of the supervisor and reports its
-verdict back by message, so it never stalls the dumper slot.
+verdict back by message, so it never stalls the dumper slot. Re-proofs run one
+at a time, in import order, and each copy gets its own uid from a reserved
+range, cycling within one engine. A copy left alive by a dead re-proof or a
+supervisor restart is not fresh against the next re-proof's copies, so the
+supervisor refuses to start a re-proof, on the enforcing image, while any
+process still runs under a re-proof uid (1017, 1020-1051); that fails closed —
+one stale process halts re-proofs until an operator removes it, imports beyond
+the queue depth are dropped while held, and held cases are lost on a supervisor
+restart. The supervisor checks the verdict against the
+reported counts and the runs it asked for: FATAL ALONE arms only with every
+clean start crashed and none undriven, and a verdict that disagrees with its
+counts is left UNPROVEN. A re-proof that ends without a verdict leaves its case
+unproven, and the next one starts.
 
 ```sh
 bash build/run_repro_trials.sh
@@ -864,7 +905,11 @@ bash build/run_repro_trials.sh
 runs the re-proof trials on the guest: poison re-proved FATAL ALONE 3/3,
 good tag NOT REPRODUCED, patched build NOT REPRODUCED, the 6 KB poison FATAL
 ALONE with its minimised file re-proved, the 47-byte poison minimised, and an
-unspawnable binary that never fabricates a verdict. Counts stay private.
+unspawnable binary, a copy whose device name it does not serve, a copy that
+hangs in its parse (the write times out), a copy killed by a non-fault
+signal, and a copy that answers the write with an error and keeps serving
+(reaped, no live stub left), each left UNPROVEN honestly (every clean start
+undriven), never a fabricated verdict. Counts stay private.
 
 ## The door (refusal at the door)
 
