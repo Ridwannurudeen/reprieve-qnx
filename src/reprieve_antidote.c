@@ -28,8 +28,8 @@
  * Then the case goes, unchanged, to /dev/reprieve/import. This process never
  * parses the case file: reprieve-cases does, strictly, and reprieved re-checks
  * it and stores it IMPORTED, UNPROVEN, not armed. A signature says the operator
- * sent the case, not that it is true; arming waits on a re-proof on this unit
- * (item 3), which reprieved would apply to the stored import. Nothing here arms.
+ * sent the case, not that it is true; arming waits on a re-proof on this unit,
+ * which reprieved would apply to the stored import. Nothing here arms.
  *
  * Under the state's lock, the newer sequence is saved (fsynced, renamed into
  * place, its directory fsynced) before the case is written, so no case is ever

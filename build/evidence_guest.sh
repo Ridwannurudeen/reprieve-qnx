@@ -9,7 +9,7 @@
 #   for a second unit. It runs the same /dev/radio binary once, so it knows the
 #   executable, and serves the Herd on loopback; unit-a sends it the case
 #   through herd_proxy, which keeps both byte streams. unit-b stores it, then
-#   re-proves it FATAL ALONE on its own copy and arms it (item 3), on the
+#   re-proves it FATAL ALONE on its own copy and arms it, on the
 #   request and on its minimised form, which the pack carries.
 # unit-a seals the pack with its Herd key (evidence_sign). Output:
 #   <out>/pack/    demo.txt case.meta request.bin export.case reprieved.log
@@ -146,7 +146,7 @@ check "unit-b's own log: stored" 1 "$(grep -c 'as unit-a: STORED' evidence-serve
 note "unit-b's log: $(grep 'herd: from' evidence-serve.out)"
 check "the supervisor logged the import before its re-proof" 1 \
     "$(grep -c 'import: stored as case-0, IMPORTED, UNPROVEN, not armed' "$SPOOL_B/reprieved.log")"
-# Item 3: unit-b re-proves the received case on its own copy. The verdict comes
+# Re-proof: unit-b re-proves the received case on its own copy. The verdict comes
 # back by message, then the record turns to IMPORTED, PROVEN and arms on the
 # FATAL ALONE result. The minimiser's clean starts take tens of seconds; the
 # budget mirrors build/door_trials.sh.
@@ -158,7 +158,7 @@ cp "$SPOOL_B/case-0.bin.min" "$PACK/minimised.bin" 2>/dev/null
 check "  re-proof verdict" "FATAL ALONE" "$(grep '^verdict: ' "$PACK/received.meta" | sed 's/^verdict: //')"
 check "  as IMPORTED, PROVEN" "IMPORTED, PROVEN" "$(grep '^status: ' "$PACK/received.meta" | sed 's/^status: //')"
 check "  armed" yes "$(grep '^armed: ' "$PACK/received.meta" | sed 's/^armed: //')"
-# item 3 arms on the minimised bytes: the received record must bind their
+# Re-proofing arms on the minimised bytes: the received record must bind their
 # length and digest, the pack carries them, and the shorter form is never
 # longer than the request. evidence/verify.py checks the digest.
 min_bytes=$(grep '^minimised-bytes: ' "$PACK/received.meta" | sed 's/^minimised-bytes: //')

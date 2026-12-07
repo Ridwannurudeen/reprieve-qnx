@@ -55,7 +55,7 @@ $CC -o reprieved reprieved.o svcslot.o sha256.o -lintrospection -lsecpol
 # reprieve-cases: the /dev/reprieve case-file resource manager reprieved starts.
 $CC -I. -o reprieve-cases reprieve_cases.c sha256.o
 
-# reprieve-repro: the item 3 re-proof engine. Runs the exact request against
+# reprieve-repro: the re-proof engine. Runs the exact request against
 # clean copies of a crashed binary and classes the verdict, then delta-debugs.
 $CC -I. -o reprieve-repro reprieve_repro.c sha256.o -lsecpol
 

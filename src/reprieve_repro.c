@@ -1,5 +1,5 @@
 /*
- * reprieve-repro - the item 3 re-proof engine.
+ * reprieve-repro - the re-proof engine.
  *
  * Runs the exact recovered request against N clean starts of the binary that
  * crashed and classes the result:

@@ -249,7 +249,7 @@ if [ "$PHASE" = reject ]; then
 fi
 
 if [ "$PHASE" = import ]; then
-  echo "== item 5 + item 3: import, re-proof, and arm on the minimised bytes"
+  echo "== case import + re-proof: import, re-proof, and arm on the minimised bytes"
   start_sup fresh
   check "spool empty at start" 0 $(metas)
   check "import before the service ever ran: binary unknown" "No such file or directory" "$(import export-0.case)"

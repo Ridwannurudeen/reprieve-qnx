@@ -16,8 +16,6 @@ section).
 Built for QNX 8.0 (SDP 8.0.6, with the 8.0.5 Introspection API). Runs entirely in
 QEMU; no hardware is needed.
 
-**Film.** *[YouTube link added at publication.]*
-
 ## How it works
 
 ```
@@ -45,6 +43,19 @@ The Introspection API lets a supervisor take the dumper slot and read a held pro
 before it goes away. A sender that sends and exits at once (hit and run) leaves no
 client to read, which is why a service can also link `libreprieve` and receive each
 request into a ledger slot the supervisor reads instead.
+
+## QNX capabilities
+
+Each QNX facility Reprieve uses, where it lives in this repository, and what it buys:
+
+| QNX capability | Where in this repository | What it buys |
+|---|---|---|
+| Introspection API dumper slot (QNX 8.0.5) | `src/reprieved.c` — `register_dumper_event()`, `cont_term()` | The kernel holds a faulting process and notifies `reprieved`, which reads the request and writes the case file before `_PROC_COREDUMP_CONT_TERM` lets termination continue. |
+| Synchronous message passing (a REPLY-blocked sender) | `src/reprieved.c` — `read_from_client()`, `strip_io_header()` | With exactly one supported REPLY-blocked sender and an unchanged, readable send buffer, the supervisor can recover the pending request. [QNX buffer semantics](https://qnx.com/developers/docs/8.0/com.qnx.doc.neutrino.lib_ref/topic/m/msgwrite.html). |
+| Resource-manager framework (`dispatch` + `iofunc` + `resmgr_attach`) | `victim/radio_rm.c`; `src/reprieve_cases.c` | The door and the ledger sit on the same `/dev/radio` path the real service serves, and `/dev/reprieve/cases` (read) and `/dev/reprieve/import` (write) keep untrusted case parsing in a separate process. |
+| Kernel-stamped sender identity and process introspection | `src/reprieved.c` — `proc_identity()`, `svc_alive()` | A service can register only its own memory (the kernel stamps the sender's pid), and a pid the kernel reuses inherits nothing, because each entry is keyed by pid and start time. |
+| Security policy (`secpol` types and spawn credentials) | `src/reprieve_repro.c` — `spawn_copy()`; `build/secpol/*.policy` | On an enforcing image, re-proof copies run under their own least-privilege type and uid, and a copy that cannot be contained is not spawned at all. |
+| Shared-memory handles between a service and its supervisor | `src/reprieve.c` — `door_subscribe()`, `reprieve_door_check()`; `include/reprieve.h` | The door matches against a mapped refusal table locally; subscription and periodic refresh contact the supervisor. [QNX shared-memory mechanism](https://www.qnx.com/developers/docs/8.0/com.qnx.doc.neutrino.prog/topic/shared_memory_handles.html). |
 
 ## Honest scope
 
@@ -244,6 +255,25 @@ The demonstration victim is our own service. It uses the public libid3tag 0.15.1
 release, which carries a known, public bug (CVE-2017-11550, a NULL dereference on a
 tag with an unknown text encoding); the fixed build applies Debian's patch for it.
 
+## Impact
+
+UN Regulation No. 155 (cybersecurity and cybersecurity management
+systems) and No. 156 (software update management) both entered into force on
+22 January 2021
+([R155](https://eur-lex.europa.eu/eli/reg/2021/387/oj/eng),
+[R156](https://eur-lex.europa.eu/eli/reg/2021/388/oj/eng)).
+EU implementation dates depend on vehicle category and approval route; R156’s final phase covers new completed vehicles from 7 July 2029.
+([R155 implementation](https://eur-lex.europa.eu/eli/reg/2019/2144/oj/eng),
+[R156 Article 2](https://eur-lex.europa.eu/legal-content/EN/ALL/?uri=CELEX%3A32022R2236)).
+QNX publishes that its
+software is embedded in more than 275 million vehicles on the road
+([QNX](https://www.nasdaq.com/press-release/qnx-embedded-technology-now-powering-more-275-million-vehicles-road-2025-12-16)).
+PCA Cyber Security’s July 2025 PerfektBlue advisory describes vulnerabilities enabling one-click remote code execution through BlueSDK.
+([Primary advisory](https://pcacybersecurity.com/resources/advisory/perfekt-blue)).
+Reprieve addresses one slice of that problem: it recovers
+the exact request that was in flight when a service crashed and refuses it at the
+door after restart, so one poison does not become a repeating outage.
+
 ## Prior art
 
 Reprieve stands on a long line of recovery research and claims none of these ideas
@@ -257,6 +287,13 @@ as new:
 - **Blaming and refusing the input, and sharing it:** Vigilante (SOSP 2005),
   Sweeper (EuroSys 2007), Bouncer (SOSP 2007), and Exchange's poison message queue.
 
-What Reprieve adds is an open implementation of this combination on a production
-RTOS, with no compiler pass and no kernel change: QNX's synchronous message passing
-makes the reply the commit point, and the Introspection API is the capture route.
+Alongside that research,
+[Crash Desk](https://github.com/Midknight56/crashdesk) turns a dumper-completion
+notification into durable capsules and parses QNX core notes into symbols and
+source lines, and
+[coredump-workbench](https://github.com/yesheng701/coredump-workbench) pairs shared
+symbols with QNX core analysis and GDB integration.
+
+[Faultline](https://github.com/zuhairhalawa/faultline) combines fault injection, recovery diagnosis and service supervision.
+[Phoenix](https://github.com/wongang2/qnx-phoenix-driver) restarts a camera driver after process death.
+Reprieve focuses on automatic request capture and refusal after restart.

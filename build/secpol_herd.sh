@@ -1,6 +1,6 @@
 #!/bin/sh
 # One guest, two fleet identities: authenticated export and re-proved import.
-# On every image the import re-proves FATAL ALONE and arms (item 3); on an
+# On every image the import re-proves FATAL ALONE and arms; on an
 # enforcing image the re-proof and its copies run in their own least-privilege
 # types (R1b) and the same holds.
 # Usage: sh secpol_herd.sh <deployed directory>
@@ -193,7 +193,7 @@ if [ "$REPRIEVE_TYPED" = 1 ]; then
     check "live re-proof copy: its own uid in the reserved range, gid 1010" yes "$copy_ok"
     check "live re-proof copy: type" "$(echo reprieve_repro_copy_t | cut -c1-16)" "$copy_type"
 fi
-# Both images: item 3 re-proves the received case on the receiver's own copy and
+# Both images: the re-proof engine re-proves the received case on the receiver's own copy and
 # arms it on the FATAL ALONE verdict. The minimiser's clean starts take tens of
 # seconds; the budget mirrors build/door_trials.sh.
 k=0; while [ -z "$(grep '^verdict: ' "$SPOOL/receiver/case-0.meta" 2>/dev/null)" ] && [ $k -lt 450 ]; do
