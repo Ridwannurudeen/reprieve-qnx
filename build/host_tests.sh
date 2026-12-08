@@ -547,6 +547,19 @@ for bad in 'policy id:0' 'policy id:0 (immutable)' 'policy id:00000000 (immutabl
     rm -rf "$T"
 done
 
+# a second line with no newline after it still counts the one newline of the first
+for pair in 'secure:policy id:7c21e9a4 (immutable)\nx' 'baseline:policy id:0\nx'; do
+    ftree
+    FMODE=${pair%%:*}
+    printf "${pair#*:}" > "$T/policy"
+    frunner 3 5
+    check "$FMODE with a second line and no final newline: the run fails closed" "1 1" \
+        "$([ "$RC" -ne 0 ] && echo 1 || echo 0) $(said 'unit-a: the .* fleet capture requires')"
+    check "  before the origin run" 0 "$(called fleet-origin)"
+    unset FMODE
+    rm -rf "$T"
+done
+
 for bad in 'policy id:7c21e9a4 (immutable)' 'policy id:7c21e9a4' '' "$(printf 'extra line\npolicy id:0')" \
     "$(printf 'policy id:0\npolicy id:0')" "$(printf 'policy id:0\n')"; do
     ftree
@@ -648,6 +661,14 @@ printf '%s\n' 'policy id:7c21e9a4 (immutable)' '' > "$G/secpol.out"
 OUT=$(cd "$G" && env REPRIEVE_FLEET_POLICY=secure PATH="$G/bin:$PATH" sh fleet_capture_guest.sh "$G" origin 2>&1); RC=$?
 check "a trailing blank line after the policy line is not dropped" "1 1" \
     "$RC $(said 'needs an immutable enforcing policy with a non-zero id')"
+printf '%s' 'policy id:7c21e9a4 (immutable)
+x' > "$G/secpol.out"
+OUT=$(cd "$G" && env REPRIEVE_FLEET_POLICY=secure PATH="$G/bin:$PATH" sh fleet_capture_guest.sh "$G" origin 2>&1); RC=$?
+check "a second line with no final newline is not a single line" "1 1" \
+    "$RC $(said 'needs an immutable enforcing policy with a non-zero id')"
+printf '#!/bin/sh\necho "failed with x"\nexit 3\n' > "$G/bin/secpol"
+OUT=$(cd "$G" && env REPRIEVE_FLEET_POLICY=secure PATH="$G/bin:$PATH" sh fleet_capture_guest.sh "$G" origin 2>&1); RC=$?
+check "a failing secpol -Q reports its output with a genuine trailing x" "1 1" "$RC $(said 'secpol -Q failed: failed with x$')"
 printf '#!/bin/sh\necho "policy id:7c21e9a4 (immutable)"\nexit 3\n' > "$G/bin/secpol"
 OUT=$(cd "$G" && env REPRIEVE_FLEET_POLICY=secure PATH="$G/bin:$PATH" sh fleet_capture_guest.sh "$G" origin 2>&1); RC=$?
 check "a secpol -Q that fails stops the step, whatever it printed" "1 1" "$RC $(said 'secpol -Q failed')"
@@ -674,7 +695,7 @@ bstep() { # $1 what secpol -Q prints (printf format), rest: the step and its arg
     RC=$?
 }
 for bad in 'policy id:7c21e9a4 (immutable)\n' 'policy id:7c21e9a4\n' 'policy id:0\n\n' 'noise\npolicy id:0\n' \
-    'policy id:0\npolicy id:0\n' 'policy id:0' ''; do
+    'policy id:0\npolicy id:0\n' 'policy id:0\nx' 'policy id:0' ''; do
     for step in origin receive "seal unit-a 1 none no"; do
         bstep "$bad" $step
         check "a baseline $step on '$(printf "$bad" | tr '\n' '|')': stops" "1 1" \

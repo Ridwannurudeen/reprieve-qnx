@@ -126,6 +126,14 @@ deploy() { # $1 order
     guest "cd $GDIR && for f in .fleet-deploy/*; do mv -f \"\$f\" . || exit 1; done && rmdir .fleet-deploy"
 }
 
+# true when the file is exactly one line: one newline, and it is the last byte
+one_line() {
+    local c nl=$'\n'
+    c=$(cat "$1" && echo x) || return 1
+    c=${c%x}
+    [[ $c == *"$nl" && ${c%"$nl"} != *"$nl"* ]]
+}
+
 unit() { # $1 order
     local order=$1 u
     u=unit-$(printf "\\x$(printf %x $((96 + order)))")
@@ -136,14 +144,14 @@ unit() { # $1 order
         guest 'test -e /proc/boot/reprieve-policy && test ! -e /proc/boot/reprieve-test-policy && secpol -Q' \
             > "$LOGDIR/$u-policy.log" || { echo "$u: the image is not the secure image" >&2; exit 1; }
         # fail closed: an immutable policy whose id is not zero
-        [ "$(wc -l < "$LOGDIR/$u-policy.log" | tr -d ' ')" = 1 ] &&
+        one_line "$LOGDIR/$u-policy.log" &&
             grep -Eq '^policy id:[0-9a-fA-F]*[1-9a-fA-F][0-9a-fA-F]* \(immutable\)$' "$LOGDIR/$u-policy.log" ||
             { echo "$u: the secure fleet capture requires an immutable enforcing policy, not policy id:0" >&2; exit 1; }
     else
         guest 'test ! -e /proc/boot/reprieve-policy && secpol -Q' \
             > "$LOGDIR/$u-policy.log" || { echo "$u: the image is not the baseline image" >&2; exit 1; }
         # fail closed: exactly one line, no active policy
-        [ "$(wc -l < "$LOGDIR/$u-policy.log" | tr -d ' ')" = 1 ] &&
+        one_line "$LOGDIR/$u-policy.log" &&
             grep -qx 'policy id:0' "$LOGDIR/$u-policy.log" ||
             { echo "$u: the baseline fleet capture requires no active policy" >&2; exit 1; }
     fi

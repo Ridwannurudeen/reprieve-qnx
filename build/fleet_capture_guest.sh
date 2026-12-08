@@ -180,19 +180,24 @@ note() { echo "$*" >> "$NOTES"; }
 # "policy id:0", and no policy in the boot image. Otherwise the step stops
 # before it does anything.
 policy_check() {
-    q=$(secpol -Q 2>&1 && echo x) || die "secpol -Q failed: ${q%x}"
+    q=$(secpol -Q 2>&1 && echo x) || die "secpol -Q failed: $q"
     q=${q%x}
-    pn=$(printf '%s' "$q" | wc -l | tr -d ' ')
+    # exactly one line: one newline, and it is the last byte
+    nl='
+'
+    body=${q%"$nl"}
+    pn=0
+    case $q in *"$nl") case $body in *"$nl"*) ;; *) pn=1 ;; esac ;; esac
     if [ "$POLICY" = secure ]; then
         if [ "$pn" = 1 ] &&
-            printf '%s' "$q" | grep -Eq '^policy id:[0-9a-fA-F]*[1-9a-fA-F][0-9a-fA-F]* \(immutable\)$'; then
+            printf '%s\n' "$body" | grep -Eq '^policy id:[0-9a-fA-F]*[1-9a-fA-F][0-9a-fA-F]* \(immutable\)$'; then
             check "an immutable enforcing policy is active" yes yes
         else
             die "the secure fleet capture needs an immutable enforcing policy with a non-zero id; secpol -Q says: $q"
         fi
     else
         if [ ! -e /proc/boot/reprieve-policy ] && [ "$pn" = 1 ] &&
-            printf '%s' "$q" | grep -qx 'policy id:0'; then
+            printf '%s\n' "$body" | grep -qx 'policy id:0'; then
             check "no policy is active" yes yes
         else
             die "the baseline fleet capture needs no active policy; secpol -Q says: $q"
