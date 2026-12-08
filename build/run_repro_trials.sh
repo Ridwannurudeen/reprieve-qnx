@@ -1,6 +1,6 @@
 #!/bin/bash
 #
-# Build Reprieve and run the item 3 re-proof trials on the QEMU guest.
+# Build Reprieve and run the re-proof trials on the QEMU guest.
 # Run inside WSL:
 #   bash build/run_repro_trials.sh
 # The trials run reprieve-repro against the demonstration victim: a poison

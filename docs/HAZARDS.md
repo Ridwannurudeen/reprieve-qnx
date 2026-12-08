@@ -11,19 +11,32 @@ file or a design decision in this repository.
   an ASIL/safety-certified component, and never runs inside a safety-certified
   path (`README.md` "Honest scope").
 - **Not immunity, not a zero-day claim.** The door refuses only a request that is
-  byte-identical to one already recovered (plus an imported case's re-proved
-  minimised form). A *different* request that reaches the same bug is admitted
+  byte-identical to one already recovered (plus the re-proved
+  minimised form of an imported case or of a `reprieved -P` local case). A *different* request that reaches the same bug is admitted
   and, if it kills the service, makes its own case. The case is the request, not
   the bug (`docs/PROTECT-YOURS.md` "Limits"; `build/pool_trials.sh`).
 - **Not "never restarts".** The service restarts in the restart and door arms;
   only opt-in rewind keeps the same process alive, and only for a single-threaded
   service while a client holds the connection open (`docs/BUILD.md` "Rewind").
 - **Not a fix for hang or memory deaths.** Reprieve recovers the request and
-  arms the door; it does not detect or repair hangs or memory exhaustion.
-- **Stored-poison boot loops are not claimed away.** An imported case stays
-  unproven until it is re-proved, but a request that is already armed will be
-  refused at the door on every boot; anything beyond that is not promised
-  (`docs/BUILD.md` "The re-proof", "The antidote").
+  arms the door; it does not detect or repair hangs or memory exhaustion. A
+  service that opts in with a per-request deadline (`reprieve_deadline_begin`,
+  `docs/PROTECT-YOURS.md` "Opt-in extras") turns a bounded spin into a case when
+  the deadline passes, but a hang is still only caught where the service set
+  that bound itself.
+- **SIGABRT is a fault signal.** `abort()`, a failed `assert()`, a raised
+  `SIGABRT`, and a deadline overrun all core and are recorded (and armed) as a
+  case in every supervised process: SIGABRT is in the supervisor's fault set
+  (`src/reprieved.c` `is_fault_signal`).
+- **A stored poison is refused only once it is armed.** A request that is armed
+  is refused at the door on every boot — including one the service itself
+  persisted to a file and re-reads at start-up (`victim/radio_rm.c` `store=`;
+  `build/bootloop_trials.sh`). A poison that is recorded but not yet armed (an
+  import awaiting its re-proof) still kills the service again until the re-proof
+  arms it (`docs/BUILD.md` "The re-proof", "The antidote"). The `store=`
+  boot-loop demonstration requires the image without a security policy: on the
+  enforcing image the victim has no filesystem write, so it cannot persist its
+  store, and the trial refuses the typed image.
 - **Units are not shown running together.** The capture records units one at a
   time, each a fresh image booted alone, and the packs carry no clock to prove
   the order (`evidence/README.md` "What it does not prove").
@@ -50,8 +63,19 @@ does not.
 
 ## While the supervisor is down
 
-The door admits every request, so the service behaves exactly as it would without
-Reprieve (`docs/PROTECT-YOURS.md` Level 2; `build/hardening_trials.sh`).
+A service that has already subscribed keeps the refusal table mapped in its own
+address space, so it keeps refusing an armed request while the supervisor is
+down. A service that has not yet subscribed (for example, one that only came up
+after the supervisor stopped) admits every request until the supervisor returns
+and its subscription is retried — its behaviour is then exactly what it would be
+without Reprieve (`docs/PROTECT-YOURS.md` Level 2; `build/hardening_trials.sh`).
+
+## The dumper slot
+
+reprieved holds the QNX system's single dumper slot, so the stock core dump is
+consumed by Reprieve's capture (a case is recorded, then termination continues)
+and is not left beside the case while reprieved runs. Handing the core back off
+so both can be kept is on the roadmap, not shipped here.
 
 ## Licence hazards
 

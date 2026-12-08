@@ -76,6 +76,7 @@ $CC -O2 -I. -I"$ID3DIR" -o radio_rm_rebuilt radio_rm.c libreprieve.a "$ID3DIR"/.
 $CC -I. -o repro_hang repro_stub.c
 $CC -I. -DREPRO_KILLED -o repro_killed repro_stub.c
 $CC -I. -DREPRO_ERROR -o repro_error repro_stub.c
+$CC -I. -DREPRO_ABORT -o repro_abort repro_stub.c
 
 # Test fixtures.
 python3 make_tags.py . >/dev/null
@@ -85,11 +86,11 @@ ssh $SSHOPT -p "$PORT" "$GUEST" "mkdir -p $GDIR"
 # ended may still be releasing its processes, so stop what an earlier run left
 # before copying over it; every suite starts by starting its own anyway.
 ssh $SSHOPT -p "$PORT" "$GUEST" 'sh -s' <<'EOF'
-slay -f reprieved reprieve-cases reprieve-repro radio_rm radio_rm_write repro_hang repro_killed repro_error 2>/dev/null
+slay -f reprieved reprieve-cases reprieve-repro radio_rm radio_rm_write repro_hang repro_killed repro_error repro_abort 2>/dev/null
 k=0
 while [ "$k" -lt 100 ]; do
     busy=0
-    for name in reprieved reprieve-cases reprieve-repro radio_rm radio_rm_write repro_hang repro_killed repro_error; do
+    for name in reprieved reprieve-cases reprieve-repro radio_rm radio_rm_write repro_hang repro_killed repro_error repro_abort; do
         pids=$(pidin -p "$name" -f a) || exit 1
         if printf '%s\n' "$pids" | grep -Eq '^[[:space:]]*[0-9]'; then busy=1; fi
     done
@@ -103,14 +104,14 @@ EOF
 # QNX can reject truncation during executable teardown even after its PID is
 # gone. Upload new files and rename them over the old directory entries.
 ssh $SSHOPT -p "$PORT" "$GUEST" "mkdir -p $GDIR/.reprieve-deploy"
-scp $SSHOPT -P "$PORT" reprieved reprieve-cases reprieve-repro radio_rm radio_rm_fixed radio_rm_rebuilt radio_rm_write repro_hang repro_killed repro_error \
+scp $SSHOPT -P "$PORT" reprieved reprieve-cases reprieve-repro radio_rm radio_rm_fixed radio_rm_rebuilt radio_rm_write repro_hang repro_killed repro_error repro_abort \
     "$GUEST":"$GDIR"/.reprieve-deploy/ >/dev/null
 ssh $SSHOPT -p "$PORT" "$GUEST" "cd $GDIR && sh -s" <<'EOF'
-for binary in reprieved reprieve-cases reprieve-repro radio_rm radio_rm_fixed radio_rm_rebuilt radio_rm_write repro_hang repro_killed repro_error; do
+for binary in reprieved reprieve-cases reprieve-repro radio_rm radio_rm_fixed radio_rm_rebuilt radio_rm_write repro_hang repro_killed repro_error repro_abort; do
     mv -f ".reprieve-deploy/$binary" "$binary" || exit 1
 done
 rmdir .reprieve-deploy || exit 1
 EOF
 scp $SSHOPT -P "$PORT" *.id3 "$GUEST:$GDIR"/ >/dev/null
 scp $SSHOPT -P "$PORT" "$SRC/build/runtime_types.sh" "$GUEST:$GDIR"/ >/dev/null
-echo "BUILT and copied to guest $GDIR: reprieved reprieve-cases reprieve-repro radio_rm radio_rm_fixed radio_rm_rebuilt radio_rm_write repro_hang repro_killed repro_error and the .id3 fixtures"
+echo "BUILT and copied to guest $GDIR: reprieved reprieve-cases reprieve-repro radio_rm radio_rm_fixed radio_rm_rebuilt radio_rm_write repro_hang repro_killed repro_error repro_abort and the .id3 fixtures"

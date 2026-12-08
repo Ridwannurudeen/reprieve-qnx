@@ -3,6 +3,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <string.h>
@@ -221,7 +222,8 @@ long reprieve_door_check(const void *req, size_t len) {
     uint8_t sha[32];
     for (uint32_t i = 0; i < count; i++) {
         const reprieve_door_entry_t *e = &t->entry[i];
-        if (e->len != len || memcmp(e->binary_sha256, door_binary, sizeof(door_binary)) != 0) {
+        uint32_t elen = __atomic_load_n(&e->len, __ATOMIC_ACQUIRE);
+        if (elen == 0 || elen != len || memcmp(e->binary_sha256, door_binary, sizeof(door_binary)) != 0) {
             continue;
         }
         if (!have_fnv) {
@@ -284,6 +286,78 @@ int reprieve_unregister(void) {
         door_reg_id = 0;
     }
     return r == -1 ? -1 : 0;
+}
+
+/* ---- opt-in per-request deadline ---- */
+
+/* A per-thread CLOCK_MONOTONIC timer that raises SIGABRT on the calling thread
+ * when it fires. SIGABRT's default action cores, so a deadline overrun is a
+ * fault the supervisor's dumper slot captures, and the request still held in
+ * the worker's ledger slot is the case. The timer is cancelled cleanly in
+ * reprieve_deadline_end(), which is idempotent and safe to call when begin()
+ * was never called or failed. begin(0) is refused (EINVAL): a deadline of zero
+ * cannot bound work. A second begin() while one is already armed re-arms the
+ * same timer to the new deadline with timer_settime, so the caller may narrow
+ * or extend the budget in place. */
+static __thread timer_t deadline_timer;
+static __thread bool deadline_armed;
+
+int reprieve_deadline_begin(unsigned timeout_ms) {
+    if (timeout_ms == 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (!deadline_armed) {
+        struct sigevent sev;
+        memset(&sev, 0, sizeof(sev));
+        SIGEV_SIGNAL_THREAD_INIT(&sev, SIGABRT, NULL, 0);
+        if (timer_create(CLOCK_MONOTONIC, &sev, &deadline_timer) == -1) {
+            return -1;
+        }
+    }
+    struct itimerspec its;
+    memset(&its, 0, sizeof(its));
+    its.it_value.tv_sec = (time_t)(timeout_ms / 1000);
+    its.it_value.tv_nsec = (long)(timeout_ms % 1000) * 1000000L;
+    if (timer_settime(deadline_timer, 0, &its, NULL) == -1) {
+        if (!deadline_armed) {
+            timer_delete(deadline_timer);
+            deadline_timer = 0;
+        }
+        return -1;
+    }
+    deadline_armed = true;
+    return 0;
+}
+
+void reprieve_deadline_end(void) {
+    if (!deadline_armed) {
+        return;
+    }
+    timer_delete(deadline_timer);
+    deadline_timer = 0;
+    deadline_armed = false;
+}
+
+/* Parse one service command-line argument for the two standard per-process
+ * options the library's examples share: "dev=<path>" names the device path
+ * the resource manager mounts, and "nodoor" opts the process out of the door
+ * (reprieve-repro's clean copies pass it). Returns 1 when the argument was one
+ * of these, 0 otherwise. */
+int reprieve_parse_arg(const char *arg, const char **dev_out, int *nodoor_out) {
+    if (strncmp(arg, "dev=", 4) == 0) {
+        if (dev_out != NULL) {
+            *dev_out = arg + 4;
+        }
+        return 1;
+    }
+    if (strcmp(arg, "nodoor") == 0) {
+        if (nodoor_out != NULL) {
+            *nodoor_out = 1;
+        }
+        return 1;
+    }
+    return 0;
 }
 
 reprieve_slot_t *reprieve_claim(reprieve_slot_t *slots, unsigned index) {

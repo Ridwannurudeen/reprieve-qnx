@@ -70,7 +70,6 @@ check "a count not a number: fails" 1 "$(bad nan '/arm=door/s/crashes=1 /crashes
 check "the suite reported a failure: fails" 1 "$(bad guestfail 's/0 failed$/2 failed/')"
 check "a truncated log (no last line): fails" 1 "$(bad trunc '/^== campaign n=/d')"
 check "  says why" 1 "$(grep -c 'the suite did not finish' "$T/trunc.err")"
-check "  says the guest may need a reboot" 1 "$(grep -c 'may need a reboot' "$T/trunc.err")"
 check "an empty log: fails" 1 "$(: > "$T/empty.log"; run empty "$T/empty.log")"
 check "one bad round among good ones: fails" 1 "$(run mixed "$T/r1.log" "$T/door2.log" "$T/r2.log")"
 check "no logs: usage" 2 "$(run none)"

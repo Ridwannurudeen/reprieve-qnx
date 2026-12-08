@@ -36,7 +36,7 @@
  * The stock /system/bin/dumper holds the slot until it is stopped; registration
  * returns EBUSY until then, and a second registrant is refused.
  *
- * Usage: reprieved [-c uid:gid] [spool_dir]   (default /var/reprieve)
+ * Usage: reprieved [-P] [-c uid:gid] [spool_dir]   (default /var/reprieve)
  */
 #include <dirent.h>
 #include <elfdefinitions.h>
@@ -107,6 +107,7 @@ static int nknown;
 static char cases_path[PATH_MAX];
 static char repro_path[PATH_MAX];
 static pid_t cases_pid;
+static uint64_t cases_start_time;
 static bool cases_credentials;
 static uid_t cases_uid;
 static gid_t cases_gid;
@@ -132,9 +133,11 @@ static struct repro_pending {
     uint8_t binary[32];
     long bytes;
     uint8_t request[32];
+    bool local;       /* -P: a local case re-proved in place, not an import */
     bool held_logged; /* the hold for this case has been logged */
 } repro[MAX_REPRO];
 static int nrepro;
+static bool repro_local; /* -P: re-prove and re-arm local cases in place */
 
 /* Everything case-N.meta says about one case. */
 struct case_record {
@@ -357,7 +360,10 @@ static long read_from_ledger(pid64_t dead, unsigned fault_tid, char *out, size_t
         if (hdr[2] != fault_tid) {
             continue;
         }
-        size_t len = hdr[1] < outsz ? hdr[1] : outsz;
+        if (hdr[1] > outsz) {
+            return -4; /* a length no slot can hold: corrupt, not a request */
+        }
+        size_t len = hdr[1];
         int n = read_mem_full(dead, (uintptr_t)(base + offsetof(reprieve_slot_t, data)), out, len);
         *slot_out = (int)i;
         return n < 0 ? -4 : n;
@@ -366,7 +372,10 @@ static long read_from_ledger(pid64_t dead, unsigned fault_tid, char *out, size_t
 }
 
 static bool is_fault_signal(int signo) {
-    return signo == SIGSEGV || signo == SIGBUS || signo == SIGILL || signo == SIGFPE;
+    /* SIGABRT is included so a reprieve_deadline_begin() overrun (which raises
+     * SIGABRT) is treated as the fault: its faulting thread is the worker the
+     * timer signalled, whose ledger slot then names the request. */
+    return signo == SIGSEGV || signo == SIGBUS || signo == SIGILL || signo == SIGFPE || signo == SIGABRT;
 }
 
 /* Find the thread that faulted and log every thread of the dead process.
@@ -725,6 +734,23 @@ static void door_arm(int c, long n, const uint8_t binary[32], const uint8_t requ
     __atomic_store_n(&door->count, door->count + 1, __ATOMIC_RELEASE);
 }
 
+/* Retire every refusal bound to case_no from the table: a re-proved local case
+ * that did not reproduce is disarmed, so the request it once carried is
+ * admitted again. A reader loads each entry's length under __atomic_load_n
+ * and skips a zero length, so the aligned release store of 0 to the length
+ * field is what retires the entry, whatever other fields still hold; release
+ * order also publishes every earlier write to this entry before a reader can
+ * observe the zero. The slot itself is not reclaimed: a disarmed entry keeps
+ * its place in the table until the table is rebuilt on the next supervisor
+ * restart. */
+static void door_disarm(int case_no) {
+    for (unsigned i = 0; i < door->count; i++) {
+        if (door->entry[i].case_no == (uint32_t)case_no) {
+            __atomic_store_n(&door->entry[i].len, 0, __ATOMIC_RELEASE);
+        }
+    }
+}
+
 /* Re-arm one spooled case and remember its executable. A record whose .bin no
  * longer matches its digest is not re-armed. A re-proved import arms two
  * entries: the full request and, when present, its minimised form. */
@@ -755,7 +781,11 @@ static void load_one(int c, void *arg) {
     }
     door_arm(c, n, bin, rq);
     (*rearmed)++;
-    if (meta_value(text, "minimised-sha256", v, sizeof(v)) == 0 && sha256_from_hex(v, rq) == 0) {
+    uint8_t full_rq[32];
+    memcpy(full_rq, rq, 32);
+    /* A minimised form equal to the request is the entry just armed: no second one. */
+    if (meta_value(text, "minimised-sha256", v, sizeof(v)) == 0 && sha256_from_hex(v, rq) == 0 &&
+        memcmp(rq, full_rq, 32) != 0) {
         long mn = read_case_bin(c, ".bin.min");
         if (mn > 0) {
             sha256(req, (size_t)mn, got);
@@ -891,8 +921,8 @@ static int serve_door(rcvid_t rcvid, pid_t pid, uint64_t known_id) {
         }
         s->hashed = true;
         /* record the executable's path alongside the digest, so an imported case
-         * can be re-proved against this same binary (item 3); a path not yet
-         * seen leaves the digest known without a spawn target */
+         * can be re-proved against this same binary; a path not yet seen leaves
+         * the digest known without a spawn target */
         char exe[PATH_MAX];
         const char *path = exe_path(pid, exe, sizeof(exe)) == 0 ? exe : NULL;
         add_known(s->binary, path);
@@ -916,14 +946,14 @@ static int serve_door(rcvid_t rcvid, pid_t pid, uint64_t known_id) {
     return EOK;
 }
 
-static void queue_repro(int c, const uint8_t bin[32], long bytes, const uint8_t request[32]);
+static void queue_repro(int c, const uint8_t bin[32], long bytes, const uint8_t request[32], bool local);
 
 /* Store a case handed over by reprieve-cases, which has already checked the
  * bundle's format, lengths and digest. Re-check length and digest here, then
  * what only the supervisor knows: that the binary hash is an executable seen
  * on this machine, and that the case is new. The case is stored IMPORTED,
- * UNPROVEN and is not armed: arming it needs a re-proof on this machine
- * (item 3), which is not built. Returns EOK, or an errno for the importer. */
+ * UNPROVEN and is not armed: arming it needs a re-proof on this machine.
+ * Returns EOK, or an errno for the importer. */
 static int import_case(rcvid_t rcvid, const struct _msg_info *info, const reprieve_import_msg_t *im, int c) {
     struct case_record rec;
     memset(&rec, 0, sizeof(rec));
@@ -969,7 +999,7 @@ static int import_case(rcvid_t rcvid, const struct _msg_info *info, const reprie
     }
     dprintf(log_fd, "  import: stored as case-%d, IMPORTED, UNPROVEN, not armed\n", c);
     fsync(log_fd);
-    queue_repro(c, im->binary_sha256, im->len, rec.request);
+    queue_repro(c, im->binary_sha256, im->len, rec.request, false);
     return EOK;
 }
 
@@ -982,15 +1012,22 @@ static bool policy_active(void) {
     return secpol_get_policy_id(&id) != 0 || id != SECPOL_POLICY_ID_NO_POLICY;
 }
 
+/* The re-proof queue's log subject: an imported case says "import", a -P local
+ * re-proof says "local", so the two are told apart in reprieved.log. */
+static const char *repro_kind(bool local) {
+    return local ? "local" : "import";
+}
+
 /* Spawn reprieve-repro to re-prove an imported case against clean starts of
  * the executable said to have died. The verdict comes back by message
  * (REPRIEVE_MSG_REPROVED). On an enforcing image the re-proof runs in its own
  * least-privilege type (reprieve_repro_t) and uid, set explicitly at spawn; if
  * either cannot be set it is not started. Returns the pid, or -1. */
-static pid_t spawn_repro(int c, const uint8_t bin[32]) {
+static pid_t spawn_repro(int c, const uint8_t bin[32], bool local) {
+    const char *kind = repro_kind(local);
     char exe[PATH_MAX];
     if (known_path(bin, exe, sizeof(exe)) == -1) {
-        dprintf(log_fd, "  import case-%d: no known executable path to re-prove; left unproven\n", c);
+        dprintf(log_fd, "  %s case-%d: no known executable path to re-prove; left unproven\n", kind, c);
         return -1;
     }
     char reqpath[320], casearg[32], runsarg[32];
@@ -1005,7 +1042,8 @@ static pid_t spawn_repro(int c, const uint8_t bin[32]) {
     snprintf(logpath, sizeof(logpath), "%s/repro.log", spool_dir);
     int repro_log = open(logpath, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
     if (repro_log == -1) {
-        dprintf(log_fd, "  import case-%d: re-proof not started: %s: %s; left unproven\n", c, logpath, strerror(errno));
+        dprintf(log_fd, "  %s case-%d: re-proof not started: %s: %s; left unproven\n", kind, c, logpath,
+                strerror(errno));
         return -1;
     }
     posix_spawn_file_actions_t fa;
@@ -1028,7 +1066,7 @@ static pid_t spawn_repro(int c, const uint8_t bin[32]) {
             err = posix_spawnattr_setxflags(&attr, xf | POSIX_SPAWN_SETCRED);
         }
         if (err != 0) {
-            dprintf(log_fd, "  import case-%d: re-proof not started: type/uid not set: %s; left unproven\n", c,
+            dprintf(log_fd, "  %s case-%d: re-proof not started: type/uid not set: %s; left unproven\n", kind, c,
                     strerror(err));
         }
     }
@@ -1037,7 +1075,7 @@ static pid_t spawn_repro(int c, const uint8_t bin[32]) {
         err = posix_spawn(&pid, repro_path, &fa, &attr, argv, environ);
         if (err != 0) {
             pid = -1;
-            dprintf(log_fd, "  import case-%d: reprieve-repro not started: %s; left unproven\n", c, strerror(err));
+            dprintf(log_fd, "  %s case-%d: reprieve-repro not started: %s; left unproven\n", kind, c, strerror(err));
         }
     }
     if (have_attr) {
@@ -1136,8 +1174,8 @@ static void start_repro(pid_t skip_pid) {
     while (nrepro > 0 && repro[0].pid == 0) {
         if (policy_active() && repro_uid_live(skip_pid)) {
             if (!repro[0].held_logged) {
-                dprintf(log_fd, "  import case-%d: re-proof held: a re-proof uid (1017, 1020-1051) is still alive; waiting for it to exit\n",
-                        repro[0].case_no);
+                dprintf(log_fd, "  %s case-%d: re-proof held: a re-proof uid (1017, 1020-1051) is still alive; waiting for it to exit\n",
+                        repro_kind(repro[0].local), repro[0].case_no);
                 repro[0].held_logged = true;
                 fsync(log_fd);
             }
@@ -1145,10 +1183,11 @@ static void start_repro(pid_t skip_pid) {
             return;
         }
         hold_retry_stop();
-        pid_t pid = spawn_repro(repro[0].case_no, repro[0].binary);
+        pid_t pid = spawn_repro(repro[0].case_no, repro[0].binary, repro[0].local);
         if (pid > 0) {
             repro[0].pid = pid;
-            dprintf(log_fd, "  import case-%d: re-proof in flight (pid %d)\n", repro[0].case_no, pid);
+            dprintf(log_fd, "  %s case-%d: re-proof in flight (pid %d)\n", repro_kind(repro[0].local),
+                    repro[0].case_no, pid);
             break;
         }
         remove_repro(0);
@@ -1157,21 +1196,24 @@ static void start_repro(pid_t skip_pid) {
     fsync(log_fd);
 }
 
-/* Queue an imported case for its re-proof and start it if none is running. */
-static void queue_repro(int c, const uint8_t bin[32], long bytes, const uint8_t request[32]) {
+/* Queue an imported case for its re-proof and start it if none is running.
+ * local: a -P local case re-proved in place (same queue, told apart in the
+ * log and in the verdict). */
+static void queue_repro(int c, const uint8_t bin[32], long bytes, const uint8_t request[32], bool local) {
     if (nrepro == MAX_REPRO) {
-        dprintf(log_fd, "  import case-%d: re-proof table full; left unproven\n", c);
+        dprintf(log_fd, "  %s case-%d: re-proof table full; left unproven\n", repro_kind(local), c);
         return;
     }
     repro[nrepro].pid = 0;
     repro[nrepro].held_logged = false;
     repro[nrepro].case_no = c;
+    repro[nrepro].local = local;
     memcpy(repro[nrepro].binary, bin, 32);
     repro[nrepro].bytes = bytes;
     memcpy(repro[nrepro].request, request, 32);
     nrepro++;
     if (nrepro > 1) {
-        dprintf(log_fd, "  import case-%d: re-proof queued behind case-%d\n", c, repro[0].case_no);
+        dprintf(log_fd, "  %s case-%d: re-proof queued behind case-%d\n", repro_kind(local), c, repro[0].case_no);
     }
     start_repro(0);
 }
@@ -1212,9 +1254,192 @@ static void repro_died(pid_t pid) {
     start_repro(pid);
 }
 
+/* Append one formatted piece to a bounded buffer. Returns the new length, or
+ * cap when the piece does not fit (and stays at cap), so a caller checks the
+ * length once at the end and never writes past the buffer. */
+static size_t out_add(char *out, size_t cap, size_t o, const char *fmt, ...) {
+    if (o >= cap) {
+        return cap;
+    }
+    va_list ap;
+    va_start(ap, fmt);
+    int r = vsnprintf(out + o, cap - o, fmt, ap);
+    va_end(ap);
+    if (r < 0 || (size_t)r >= cap - o) {
+        return cap;
+    }
+    return o + (size_t)r;
+}
+
+/* Rewrite case-N.meta for a -P local re-proof verdict: the fault site, route
+ * and sender lines are preserved, the status/armed/arming lines are replaced,
+ * and the verdict (with the minimised bytes on FATAL ALONE) is inserted ahead
+ * of the request-bytes line, matching an imported record's layout. A record
+ * that lacks any of those four lines, or that does not fit, is not rewritten
+ * (EINVAL / EOVERFLOW). */
+static int local_verdict_meta(int c, const char *status, bool armed, const char *arming, const char *verdict,
+                              int crashes, int runs, int undriven, bool has_min, long min_bytes,
+                              const uint8_t min_sha[32]) {
+    char text[META_MAX];
+    if (read_meta(c, text, sizeof(text)) == -1) {
+        return -1;
+    }
+    char out[META_MAX + 640];
+    const size_t cap = sizeof(out);
+    size_t o = 0;
+    char hex[65];
+    if (has_min) {
+        sha256_hex(min_sha, hex);
+    }
+    bool saw_status = false, saw_armed = false, saw_arming = false, saw_request = false;
+    const char *p = text;
+    while (*p != '\0') {
+        const char *eol = strchr(p, '\n');
+        size_t len = eol != NULL ? (size_t)(eol - p) : strlen(p);
+        if (strncmp(p, "status: ", 8) == 0) {
+            o = out_add(out, cap, o, "status: %s\n", status);
+            saw_status = true;
+        } else if (strncmp(p, "armed: ", 7) == 0) {
+            o = out_add(out, cap, o, "armed: %s\n", armed ? "yes" : "no");
+            saw_armed = true;
+        } else if (strncmp(p, "arming: ", 8) == 0) {
+            o = out_add(out, cap, o, "arming: %s\n", arming);
+            saw_arming = true;
+        } else if (strncmp(p, "request-bytes: ", 15) == 0) {
+            o = out_add(out, cap, o, "verdict: %s\ncrashes: %d/%d\nundriven: %d\n", verdict, crashes, runs, undriven);
+            if (has_min) {
+                o = out_add(out, cap, o, "minimised-bytes: %ld\nminimised-sha256: %s\n", min_bytes, hex);
+            }
+            o = out_add(out, cap, o, "%.*s\n", (int)len, p);
+            saw_request = true;
+        } else {
+            o = out_add(out, cap, o, "%.*s\n", (int)len, p);
+        }
+        if (eol == NULL) {
+            break;
+        }
+        p = eol + 1;
+    }
+    if (o >= META_MAX) {
+        errno = EOVERFLOW;
+        return -1;
+    }
+    if (!saw_status || !saw_armed || !saw_arming || !saw_request) {
+        errno = EINVAL;
+        return -1;
+    }
+    char name[64];
+    snprintf(name, sizeof(name), "case-%d.meta", c);
+    return write_atomic(name, out, o);
+}
+
+/* A -P local case reached its re-proof verdict. FATAL ALONE writes the
+ * minimised bytes and arms them (the full request was armed at capture), and
+ * records LOCAL, PROVEN. NOT REPRODUCED disarms the case and records LOCAL,
+ * NOT REPRODUCED. STATE-DEPENDENT and UNDRIVEN keep the capture armed, honest
+ * about why. Returns EOK, or an errno. */
+static int reproved_local_case(rcvid_t rcvid, const struct _msg_info *info, const reprieve_reproved_msg_t *m,
+                               const struct repro_pending *rp, int verdict) {
+    if (verdict == REPRIEVE_VERDICT_FATAL_ALONE) {
+        if (m->len == 0 || m->len > sizeof(minbuf) || info->srcmsglen != (long)(sizeof(*m) + m->len)) {
+            dprintf(log_fd, "  local case-%d: FATAL ALONE with no valid minimised bytes; stays LOCAL, UNPROVEN\n",
+                    m->case_no);
+            return EINVAL;
+        }
+        if (MsgRead(rcvid, minbuf, m->len, sizeof(*m)) != (long)m->len) {
+            return EINVAL;
+        }
+        char name[64];
+        snprintf(name, sizeof(name), "case-%d.bin.min", m->case_no);
+        if (write_atomic(name, (const char *)minbuf, (size_t)m->len) == -1) {
+            int werr = errno;
+            dprintf(log_fd, "  local case-%d: minimised bytes not written: %s; not armed on them\n", m->case_no,
+                    strerror(werr));
+            return werr;
+        }
+        uint8_t min_sha[32];
+        sha256(minbuf, (size_t)m->len, min_sha);
+        /* Decide before writing the record or publishing an entry. These bytes
+         * are already refused when an active entry owned by this same case
+         * matches them, which is the full request when minimisation kept it
+         * whole. An entry owned by another case does not count: that case can
+         * still be disarmed by its own re-proof. */
+        bool already_refused = false;
+        uint64_t fnv = reprieve_fnv64(minbuf, (size_t)m->len);
+        for (unsigned i = 0; i < door->count; i++) {
+            const reprieve_door_entry_t *e = &door->entry[i];
+            if (e->case_no == (uint32_t)m->case_no && e->len == m->len && e->fnv == fnv &&
+                memcmp(e->binary_sha256, rp->binary, 32) == 0 && memcmp(e->request_sha256, min_sha, 32) == 0) {
+                already_refused = true;
+                break;
+            }
+        }
+        bool arm_min = !already_refused && door->count < REPRIEVE_DOOR_MAX;
+        if (local_verdict_meta(m->case_no, "LOCAL, PROVEN", true,
+                               arm_min
+                                   ? "re-proved FATAL ALONE on this machine; the door refuses the request and its minimised form"
+                               : already_refused
+                                   ? "re-proved FATAL ALONE on this machine; the door refuses the request; its minimised form is already refused by an existing entry"
+                                   : "re-proved FATAL ALONE on this machine; the door refuses the request, but the refusal table is full, so its minimised form is not armed",
+                               "FATAL ALONE", m->crashes, m->runs, m->undriven, true, (long)m->len, min_sha) == -1) {
+            int werr = errno;
+            dprintf(log_fd, "  local case-%d: record not written: %s; not armed on the minimised form\n", m->case_no,
+                    strerror(werr));
+            return werr;
+        }
+        if (arm_min) {
+            memcpy(req, minbuf, (size_t)m->len);
+            door_arm(m->case_no, (long)m->len, rp->binary, min_sha);
+            dprintf(log_fd, "  local case-%d: FATAL ALONE %d/%d; LOCAL, PROVEN; armed\n", m->case_no, m->crashes, m->runs);
+        } else if (already_refused) {
+            dprintf(log_fd, "  local case-%d: FATAL ALONE %d/%d; LOCAL, PROVEN; minimised form already refused by an existing entry\n",
+                    m->case_no, m->crashes, m->runs);
+        } else {
+            dprintf(log_fd, "  local case-%d: FATAL ALONE %d/%d; LOCAL, PROVEN; minimised form not armed (table full)\n",
+                    m->case_no, m->crashes, m->runs);
+        }
+    } else if (verdict == REPRIEVE_VERDICT_NOT_REPRODUCED) {
+        /* The record is written first and the case disarmed only after it
+         * lands: a failed write leaves the live table armed (fail closed)
+         * rather than admitting a request whose record still says armed. */
+        if (local_verdict_meta(m->case_no, "LOCAL, NOT REPRODUCED", false,
+                               "the re-proof did not reproduce the crash on this machine; disarmed",
+                               "NOT REPRODUCED", m->crashes, m->runs, m->undriven, false, 0, NULL) == -1) {
+            int werr = errno;
+            dprintf(log_fd, "  local case-%d: record not written: %s; still armed\n", m->case_no, strerror(werr));
+            return werr;
+        }
+        door_disarm(m->case_no);
+        dprintf(log_fd, "  local case-%d: NOT REPRODUCED %d/%d; disarmed\n", m->case_no, m->crashes, m->runs);
+    } else if (verdict == REPRIEVE_VERDICT_STATE_DEPENDENT) {
+        if (local_verdict_meta(m->case_no, "LOCAL, STATE-DEPENDENT", true,
+                               "the re-proof crashed some clean starts, not all; stays armed on this machine's capture",
+                               "STATE-DEPENDENT", m->crashes, m->runs, m->undriven, false, 0, NULL) == -1) {
+            int werr = errno;
+            dprintf(log_fd, "  local case-%d: record not written: %s\n", m->case_no, strerror(werr));
+            return werr;
+        }
+        dprintf(log_fd, "  local case-%d: STATE-DEPENDENT %d/%d; stays armed\n", m->case_no, m->crashes, m->runs);
+    } else {
+        if (local_verdict_meta(m->case_no, "LOCAL, UNPROVEN", true,
+                               "the re-proof could not run here; the capture stays armed", "UNPROVEN", m->crashes,
+                               m->runs, m->undriven, false, 0, NULL) == -1) {
+            int werr = errno;
+            dprintf(log_fd, "  local case-%d: record not written: %s\n", m->case_no, strerror(werr));
+            return werr;
+        }
+        dprintf(log_fd, "  local case-%d: UNPROVEN; the re-proof could not run here; stays armed\n", m->case_no);
+    }
+    fsync(log_fd);
+    return EOK;
+}
+
 /* A re-proof finished and reported its verdict. FATAL ALONE arms the door on
  * the full request and on the minimised bytes; any other verdict leaves the
- * import unarmed, with the verdict recorded. Returns EOK, or an errno. */
+ * import unarmed, with the verdict recorded. A -P local case is re-proved in
+ * place instead: it stays armed on the exact capture until the verdict, which
+ * upgrades the record (LOCAL, PROVEN + minimised bytes on FATAL ALONE) or
+ * disarms it (LOCAL, NOT REPRODUCED). Returns EOK, or an errno. */
 static int reproved_case(rcvid_t rcvid, const struct _msg_info *info, const reprieve_reproved_msg_t *m) {
     if (!is_repro_pid(info->pid) || repro[0].case_no != m->case_no) {
         return EPERM; /* not the re-proof this daemon has in flight */
@@ -1238,6 +1463,10 @@ static int reproved_case(rcvid_t rcvid, const struct _msg_info *info, const repr
                     m->case_no, m->verdict, m->crashes, m->runs, m->undriven);
         }
         verdict = REPRIEVE_VERDICT_UNDRIVEN;
+    }
+
+    if (rp.local) {
+        return reproved_local_case(rcvid, info, m, &rp, verdict);
     }
 
     struct case_record rec;
@@ -1291,8 +1520,9 @@ static int reproved_case(rcvid_t rcvid, const struct _msg_info *info, const repr
     char name[64];
     snprintf(name, sizeof(name), "case-%d.bin.min", m->case_no);
     if (write_atomic(name, (const char *)minbuf, (size_t)m->len) == -1) {
-        dprintf(log_fd, "  re-proof case-%d: minimised bytes not written: %s; not armed\n", m->case_no, strerror(errno));
-        return errno;
+        int werr = errno;
+        dprintf(log_fd, "  re-proof case-%d: minimised bytes not written: %s; not armed\n", m->case_no, strerror(werr));
+        return werr;
     }
     sha256(minbuf, (size_t)m->len, rec.min_sha);
     rec.min_hashed = true;
@@ -1301,11 +1531,13 @@ static int reproved_case(rcvid_t rcvid, const struct _msg_info *info, const repr
     rec.status = "IMPORTED, PROVEN";
     rec.arming = "re-proved FATAL ALONE on this machine; the door refuses the request and its minimised form";
     if (write_meta(m->case_no, &rec) == -1) {
-        dprintf(log_fd, "  re-proof case-%d: record not written: %s; not armed\n", m->case_no, strerror(errno));
-        return errno;
+        int werr = errno;
+        dprintf(log_fd, "  re-proof case-%d: record not written: %s; not armed\n", m->case_no, strerror(werr));
+        return werr;
     }
     /* Arm the full request (the bytes the peer proved), then the minimised
-     * bytes (the smaller still-crashing form item 3 found). */
+     * bytes (the smaller still-crashing form the re-proof found). */
+    bool full_armed = false;
     if (door->count < REPRIEVE_DOOR_MAX) {
         long full = read_case_bin(m->case_no, ".bin");
         uint8_t fullsha[32];
@@ -1316,9 +1548,12 @@ static int reproved_case(rcvid_t rcvid, const struct _msg_info *info, const repr
             dprintf(log_fd, "  re-proof case-%d: full request unreadable; armed on the minimised form only\n", m->case_no);
         } else {
             door_arm(m->case_no, full, rp.binary, rp.request);
+            full_armed = true;
         }
     }
-    if (door->count < REPRIEVE_DOOR_MAX) {
+    if (full_armed && memcmp(rec.min_sha, rp.request, 32) == 0) {
+        /* minimisation kept the whole request: its entry is already armed */
+    } else if (door->count < REPRIEVE_DOOR_MAX) {
         memcpy(req, minbuf, (size_t)m->len);
         door_arm(m->case_no, (long)m->len, rp.binary, rec.min_sha);
     } else {
@@ -1348,6 +1583,10 @@ static void spawn_cases(void) {
     if (err != 0) {
         cases_pid = 0;
         dprintf(log_fd, "  reprieve-cases not started: %s\n", strerror(err));
+    } else if (!proc_identity(cases_pid, &cases_start_time)) {
+        /* already gone, or unreadable: no identity to check imports against */
+        dprintf(log_fd, "  reprieve-cases pid %d has no readable start time; imports stay unavailable\n", cases_pid);
+        cases_pid = 0;
     }
 }
 
@@ -1390,7 +1629,7 @@ static void record_case(int c, struct case_record *rec, const char *route, long 
     }
 
     /* Arm on what this machine saw: the exact bytes, bound to the hash of the
-     * executable that faulted. Nothing here re-proves the case (item 3). */
+     * executable that faulted. Nothing here re-proves the case. */
     if (route == NULL) {
         rec->arming = "the request was not recovered";
     } else if (!saved) {
@@ -1413,6 +1652,12 @@ static void record_case(int c, struct case_record *rec, const char *route, long 
     } else {
         if (rec->armed) {
             door_arm(c, n, rec->binary, rec->request);
+            /* -P: a local case that armed is re-proved in the background and
+             * upgraded or disarmed by the verdict; the case stays armed on the
+             * exact bytes this machine saw until then. */
+            if (repro_local && strcmp(rec->origin, "local") == 0) {
+                queue_repro(c, rec->binary, n, rec->request, true);
+            }
         }
         dprintf(fd, "  record case-%d.meta: %s, armed %s: %s\n", c, rec->status, rec->armed ? "yes" : "no",
                 rec->arming);
@@ -1437,14 +1682,30 @@ static void handle_case(int c, pid64_t dead) {
     dprintf(fd, "  faulting thread %u\n", ftid);
     log_fault_site(dead, ftid, fd, &rec);
 
-    /* Client route: only when exactly one client is REPLY-blocked on the dead
-     * process. With several (a multi-threaded service), the client cannot be tied
-     * to the faulting thread, so the faulting thread's ledger slot decides. That
-     * one client is also the only sender whose identity is known; a sender that
-     * has already gone (hit and run) leaves none. */
+    /* A service that registered ledger slots names its faulting thread's own
+     * request, so the ledger is read first. The client route is kept only to
+     * attribute a sender when exactly one client is REPLY-blocked and its
+     * stripped payload is byte-identical to the slot; otherwise the slot's
+     * bytes are the case and the sender is unknown. A service without a ledger
+     * keeps the client-only rule: exactly one REPLY-blocked client, or none. */
+    reprieve_service_t *svc = service_of(rec.pid);
+    bool has_ledger = svc != NULL && svc->nslots > 0;
+
     const char *route = NULL;
     const char *client_io = "raw";
     long n = -1;
+
+    static char lbuf[REPRIEVE_REQUEST_MAX];
+    long ledger_n = -1;
+    if (has_ledger) {
+        int slot = -1;
+        ledger_n = read_from_ledger(dead, ftid, lbuf, sizeof(lbuf), &slot);
+        dprintf(fd, "  ledger: slot %d, read %ld bytes\n", slot, ledger_n);
+        /* the ledger slot is REPRIEVE_REQUEST_MAX bytes and the service refuses
+         * a longer request, so this route never sees a cut-short request */
+        rec.truncated = false;
+    }
+
     int candidates = 0;
     pid64_t *pids = NULL;
     size_t npids = 0;
@@ -1481,24 +1742,49 @@ static void handle_case(int c, pid64_t dead) {
         }
     }
     free(pids);
-    if (candidates == 1 && n > 0) {
-        route = "client";
-    } else if (candidates > 1) {
-        dprintf(fd, "  client route ambiguous: %d clients REPLY-blocked\n", candidates);
-    }
-    if (candidates != 1 || route == NULL) {
-        rec.sender_known = false;
-    }
-    if (route == NULL) {
-        int slot = -1;
-        memset(req, 0, sizeof(req));
-        n = read_from_ledger(dead, ftid, req, sizeof(req), &slot);
-        dprintf(fd, "  ledger: slot %d, read %ld bytes\n", slot, n);
-        /* the ledger slot is REPRIEVE_REQUEST_MAX bytes and the service refuses
-         * a longer request, so this route never sees a cut-short request */
-        rec.truncated = false;
-        if (n > 0) {
+
+    if (has_ledger) {
+        if (candidates > 1) {
+            dprintf(fd, "  client route ambiguous: %d clients REPLY-blocked\n", candidates);
+        }
+        if (ledger_n <= 0) {
+            /* The faulting thread's slot held nothing (or could not be read):
+             * fall back to the client route, as before the ledger-first change,
+             * so a single REPLY-blocked client's request is still recovered.
+             * The ledger-first rule only prefers the slot's bytes; an empty
+             * slot has no request to prefer, so nothing here breaks that. */
+            if (candidates == 1 && n > 0) {
+                route = "client";
+            } else {
+                route = NULL;
+                n = -1;
+                rec.sender_known = false;
+            }
+        } else if (candidates == 1 && n == ledger_n && n > 0 &&
+                   memcmp(req, lbuf, (size_t)ledger_n) == 0) {
+            /* The one REPLY-blocked client's stripped payload is the same bytes
+             * the slot holds: the sender is attributed and the client route is
+             * kept for its io kind. */
+            route = "client";
+            /* The slot holds the whole request, so a longer client message is
+             * only padding past it: the case is complete. */
+            rec.truncated = false;
+        } else {
+            /* The slot's bytes are the case whatever the client route says. */
+            memcpy(req, lbuf, (size_t)ledger_n);
+            n = ledger_n;
             route = "ledger";
+            rec.sender_known = false;
+            rec.truncated = false;
+        }
+    } else {
+        if (candidates == 1 && n > 0) {
+            route = "client";
+        } else if (candidates > 1) {
+            dprintf(fd, "  client route ambiguous: %d clients REPLY-blocked\n", candidates);
+        }
+        if (candidates != 1 || route == NULL) {
+            rec.sender_known = false;
         }
     }
     rec.io = route != NULL && strcmp(route, "client") == 0 ? client_io : "unknown";
@@ -1583,31 +1869,34 @@ static int next_case_number(const char *spool) {
 
 int main(int argc, char **argv) {
     int opt;
-    while ((opt = getopt(argc, argv, "c:")) != -1) {
-        if (opt != 'c' || cases_credentials) {
-            fprintf(stderr, "reprieved: usage: reprieved [-c uid:gid] [spool_dir]\n");
+    while ((opt = getopt(argc, argv, "c:P")) != -1) {
+        if (opt == 'P') {
+            repro_local = true;
+        } else if (opt == 'c' && !cases_credentials) {
+            char *end;
+            errno = 0;
+            unsigned long uid = strtoul(optarg, &end, 10);
+            if (errno != 0 || optarg[0] < '0' || optarg[0] > '9' || *end != ':' || uid > INT32_MAX) {
+                fprintf(stderr, "reprieved: invalid case parser credentials: expected decimal uid:gid\n");
+                return 2;
+            }
+            const char *group = end + 1;
+            errno = 0;
+            unsigned long gid = strtoul(group, &end, 10);
+            if (errno != 0 || group[0] < '0' || group[0] > '9' || *end != '\0' || gid > INT32_MAX) {
+                fprintf(stderr, "reprieved: invalid case parser credentials: expected decimal uid:gid\n");
+                return 2;
+            }
+            cases_uid = (uid_t)uid;
+            cases_gid = (gid_t)gid;
+            cases_credentials = true;
+        } else {
+            fprintf(stderr, "reprieved: usage: reprieved [-P] [-c uid:gid] [spool_dir]\n");
             return 2;
         }
-        char *end;
-        errno = 0;
-        unsigned long uid = strtoul(optarg, &end, 10);
-        if (errno != 0 || optarg[0] < '0' || optarg[0] > '9' || *end != ':' || uid > INT32_MAX) {
-            fprintf(stderr, "reprieved: invalid case parser credentials: expected decimal uid:gid\n");
-            return 2;
-        }
-        const char *group = end + 1;
-        errno = 0;
-        unsigned long gid = strtoul(group, &end, 10);
-        if (errno != 0 || group[0] < '0' || group[0] > '9' || *end != '\0' || gid > INT32_MAX) {
-            fprintf(stderr, "reprieved: invalid case parser credentials: expected decimal uid:gid\n");
-            return 2;
-        }
-        cases_uid = (uid_t)uid;
-        cases_gid = (gid_t)gid;
-        cases_credentials = true;
     }
     if (argc - optind > 1) {
-        fprintf(stderr, "reprieved: usage: reprieved [-c uid:gid] [spool_dir]\n");
+        fprintf(stderr, "reprieved: usage: reprieved [-P] [-c uid:gid] [spool_dir]\n");
         return 2;
     }
     const char *spool = optind < argc ? argv[optind] : "/var/reprieve";
@@ -1713,7 +2002,8 @@ int main(int argc, char **argv) {
         if (rcvid == 0) {
             if (msg.pulse.code == DUMP_PULSE_CODE) {
                 pid64_t dead = (pid64_t)msg.pulse.value.sival_long;
-                if (cases_pid != 0 && (pid_t)(dead & 0xffffffff) == cases_pid) {
+                if (cases_pid != 0 && (pid_t)(dead & 0xffffffff) == cases_pid &&
+                    svc_alive(cases_pid, cases_start_time)) {
                     release_cases(dead);
                 } else if (is_repro_pid((pid_t)(dead & 0xffffffff))) {
                     release_repro(dead);
@@ -1721,6 +2011,15 @@ int main(int argc, char **argv) {
                     handle_case(c++, dead);
                 }
             } else if (msg.pulse.code == DEATH_PULSE_CODE) {
+                if (cases_pid != 0 && (pid_t)msg.pulse.value.sival_int == cases_pid) {
+                    /* reprieve-cases died without a dump (killed, or it exited).
+                     * The pulse names the pid before it can be reused, and a dying
+                     * process may still answer the proc-info query, so clear on the
+                     * pid alone and forget the start time too. */
+                    dprintf(log_fd, "  reprieve-cases pid %d died; imports stay unavailable until restart\n", cases_pid);
+                    cases_pid = 0;
+                    cases_start_time = 0;
+                }
                 repro_died((pid_t)msg.pulse.value.sival_int);
                 service_died((pid_t)msg.pulse.value.sival_int);
             } else if (msg.pulse.code == HOLD_RETRY_PULSE_CODE) {
@@ -1786,7 +2085,7 @@ int main(int argc, char **argv) {
             }
         } else if (msg.type == REPRIEVE_MSG_IMPORT) {
             /* only reprieve-cases, the child this daemon started, may import */
-            if (cases_pid == 0 || info.pid != cases_pid) {
+            if (cases_pid == 0 || info.pid != cases_pid || !svc_alive(cases_pid, cases_start_time)) {
                 MsgError(rcvid, EPERM);
                 continue;
             }

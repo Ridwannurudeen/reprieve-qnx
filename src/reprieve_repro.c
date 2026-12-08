@@ -68,14 +68,15 @@ static int usleep_ms(long ms) {
 }
 
 /* Classify one dead copy's waitpid status:
- *    1  died by a fault signal (SIGSEGV/SIGBUS/SIGILL/SIGFPE): a crash;
+ *    1  died by a fault signal (SIGSEGV/SIGBUS/SIGILL/SIGFPE/SIGABRT): a crash;
  *   -1  died by any other signal (killed before it parsed): not a crash and
  *       not a survive — the run was not driven to an outcome;
  *    0  exited cleanly: a survive. */
 static int classify_death(int st) {
     if (WIFSIGNALED(st)) {
         int sig = WTERMSIG(st);
-        if (sig == SIGSEGV || sig == SIGBUS || sig == SIGILL || sig == SIGFPE) {
+        if (sig == SIGSEGV || sig == SIGBUS || sig == SIGILL || sig == SIGFPE ||
+            sig == SIGABRT) {
             return 1;
         }
         return -1;

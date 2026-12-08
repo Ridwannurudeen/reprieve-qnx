@@ -9,7 +9,7 @@
  * rewinds and the last title/artist, for the head unit.
  * Single-threaded dispatch loop.
  *
- * Usage: radio_rm [ledger] [rewind[=budget]] [ucontext] [ackfirst] [nodoor] [dev=<path>]
+ * Usage: radio_rm [ledger] [rewind[=budget]] [ucontext] [ackfirst] [nodoor] [dev=<path>] [store=<path>] [coincide]
  *   rewind    survive a fatal request in the same process (libreprieve rewind,
  *             needs ledger): the sender gets EBADMSG, clients stay connected, and
  *             the service exits cleanly for its launcher to restart once no
@@ -22,8 +22,13 @@
  *   nodoor    do not consult the Reprieve door. Only the re-proof copy
  *             (reprieve-repro) passes this, so it reaches the bare parse path
  *             and never subscribes a second entry for the binary.
+ *   store=    persist each admitted tag to <path> before the parse, and re-read
+ *             it at start-up (the stored-poison boot-loop demo).
+ *   coincide  fault on each admitted request regardless of its bytes, so a
+ *             clean re-proof copy of the same bytes does not reproduce.
  */
 #include <errno.h>
+#include <fcntl.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -31,6 +36,7 @@
 #include <sys/dispatch.h>
 #include <sys/iofunc.h>
 #include <sys/neutrino.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <id3tag.h>
 #include "radio.h"
@@ -39,12 +45,15 @@
 static reprieve_slot_t ledger;
 
 #define REWIND_BUDGET 3
+#define STORE_TMP_LEN 320 /* room for store= path + ".tmp" + NUL */
 
 static unsigned char plain[REPRIEVE_REQUEST_MAX];
 static int use_ledger;
 static int no_door; /* the re-proof copy opts out of the door explicitly */
 static int ack_first;
 static const char *mnt_path = "/dev/radio";
+static const char *store_path; /* store=<path>: persist each parsed tag before the parse */
+static int coincide; /* a planted coincidence: fault on a request regardless of bytes */
 
 static resmgr_connect_funcs_t connect_funcs;
 static resmgr_io_funcs_t io_funcs;
@@ -80,6 +89,42 @@ static void note_tag(struct id3_tag const *tag) {
     copy_text_frame(tag, ID3_FRAME_ARTIST, report.artist, sizeof(report.artist));
 }
 
+/* Persist a tag to store_path, atomically (write a dot-name, fsync, rename),
+ * so a poison that kills the parse is on disk for a restarted service to
+ * re-read. Nothing is written when store= was not given. */
+static void store_tag(const void *buf, size_t len) {
+    if (store_path == NULL) {
+        return;
+    }
+    char tmp[STORE_TMP_LEN];
+    snprintf(tmp, sizeof(tmp), "%s.tmp", store_path);
+    int f = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (f == -1) {
+        return;
+    }
+    size_t done = 0;
+    int ok = 1;
+    while (done < len) {
+        ssize_t w = write(f, (const char *)buf + done, len - done);
+        if (w <= 0) {
+            ok = 0;
+            break;
+        }
+        done += (size_t)w;
+    }
+    if (ok && fsync(f) == -1) {
+        ok = 0;
+    }
+    if (close(f) == -1 && ok) {
+        ok = 0;
+    }
+    if (!ok) {
+        unlink(tmp);
+        return;
+    }
+    rename(tmp, store_path);
+}
+
 static int radio_write(resmgr_context_t *ctp, io_write_t *msg, RESMGR_OCB_T *ocb) {
     int status = iofunc_write_verify(ctp, msg, ocb, NULL);
     if (status != EOK) {
@@ -109,6 +154,18 @@ static int radio_write(resmgr_context_t *ctp, io_write_t *msg, RESMGR_OCB_T *ocb
         report.refused++;
         report.refused_case = (int32_t)refusing;
         return EBADMSG;
+    }
+    /* store=: persist the tag before it is parsed, so a request that kills the
+     * parse is the one a restarted service reads back. This runs only after the
+     * door has admitted the request (a refused write returns above), so the
+     * stored bytes are always ones the door let through. */
+    store_tag(buf, (size_t)got);
+    if (coincide) {
+        /* A planted coincidence: fault on this request regardless of its bytes,
+         * as a state-dependent crash would. A clean re-proof copy (no coincide)
+         * parses the same bytes and survives, so reprieved -P disarms it. */
+        volatile int *nullp = NULL;
+        *nullp = 0;
     }
     if (ack_first) {
         /* A failed reply means the writer has gone; the tag is parsed either way. */
@@ -189,8 +246,20 @@ int main(int argc, char **argv) {
             no_door = 1;
         } else if (strncmp(argv[i], "dev=", 4) == 0) {
             mnt_path = argv[i] + 4;
+        } else if (strncmp(argv[i], "store=", 6) == 0) {
+            store_path = argv[i] + 6;
+            /* The dot-name used for the atomic write appends ".tmp": a path
+             * that would overflow that buffer is refused rather than truncated,
+             * so the temp file always lands next to the real store path. */
+            if (strlen(store_path) + sizeof(".tmp") > STORE_TMP_LEN) {
+                fprintf(stderr, "radio_rm: store= path is too long (max %u characters)\n",
+                        (unsigned)(STORE_TMP_LEN - sizeof(".tmp")));
+                return 2;
+            }
+        } else if (strcmp(argv[i], "coincide") == 0) {
+            coincide = 1;
         } else {
-            fprintf(stderr, "usage: radio_rm [ledger] [rewind[=budget]] [ucontext] [ackfirst] [nodoor] [dev=<path>]\n");
+            fprintf(stderr, "usage: radio_rm [ledger] [rewind[=budget]] [ucontext] [ackfirst] [nodoor] [dev=<path>] [store=<path>] [coincide]\n");
             return 2;
         }
     }
@@ -232,6 +301,41 @@ int main(int argc, char **argv) {
             perror("reprieve_rewind_enable");
             return 1;
         }
+    }
+    /* store=<path>: a request persisted by an earlier crash is re-read into the
+     * slot and parsed again, so a stored poison either loops (no Reprieve, or
+     * the door admits it) or is refused at the door (the case is armed) and the
+     * service stays up. */
+    if (store_path != NULL) {
+        int sf = open(store_path, O_RDONLY);
+        if (sf != -1) {
+            struct stat st;
+            if (fstat(sf, &st) == 0 && st.st_size > REPRIEVE_REQUEST_MAX) {
+                /* A store file larger than one ledger slot would be read cut
+                 * short, so it is refused and left on disk rather than half a
+                 * request being offered to the door or parsed. */
+                fprintf(stderr, "radio_rm: store= file is %lld bytes, over the %d-byte request limit; not re-read\n",
+                        (long long)st.st_size, REPRIEVE_REQUEST_MAX);
+            } else {
+                ssize_t sg = read(sf, ledger.data, REPRIEVE_REQUEST_MAX);
+                if (sg > 0 && (size_t)sg <= REPRIEVE_REQUEST_MAX) {
+                    ledger.len = (uint32_t)sg;
+                    long refusing = no_door ? -1 : reprieve_door_check(ledger.data, (size_t)sg);
+                    if (refusing == -1) {
+                        /* Only a request the door admits is parsed here: the same
+                         * boot loop as without Reprieve when nothing is armed. */
+                        struct id3_tag *tag = id3_tag_parse(ledger.data, (id3_length_t)sg);
+                        if (tag != NULL) {
+                            id3_tag_delete(tag);
+                        }
+                    }
+                }
+            }
+            close(sf);
+        }
+        /* The stored request is no longer in flight: do not offer it to a later
+         * fault on this thread. */
+        ledger.len = 0;
     }
     for (;;) {
         if ((ctp = dispatch_block(ctp)) == NULL) {

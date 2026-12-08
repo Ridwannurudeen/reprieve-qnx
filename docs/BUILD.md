@@ -549,7 +549,9 @@ supervisor writes `reprieved.log`, `case-<n>.bin` (the recovered request) and
 `case-<n>.meta` (the case record) into the spool directory. It resumes case
 numbering past any cases already there and re-arms the door from the records. It
 starts `reprieve-cases` from its own directory; that process exits when the
-supervisor does.
+supervisor does. The supervisor restarts it after a fault, but not after an
+external kill or exit: `/dev/reprieve/cases` and imports then stay unavailable
+until `reprieved` is restarted, while the door and crash supervision keep running.
 
 `-c uid:gid` sets the case parser's real, effective and saved user/group IDs,
 including when it restarts after a fault. IDs must be decimal integers in the
@@ -708,7 +710,7 @@ reprieve-antidote receive -o <operators> -s <state> --from <path>
   renamed into place and its directory fsynced. If it cannot be saved, nothing is
   imported. The sequence stays used when the import stores the case or refuses it
   for what it is (`EINVAL`, `EBADMSG`, `ENOENT`, `EEXIST`, `EFBIG`); any other
-  answer (shown with `REPRIEVE_ANTIDOTE_KILL=1`) puts the old sequence back and the antidote is held back, as it is when
+  answer (shown by killing the case manager while the import's write is in flight; it is not restarted after that kill, so imports stay unavailable until `reprieved` is restarted) puts the old sequence back and the antidote is held back, as it is when
   the import node is not there, the operators file cannot be read, or the state
   cannot be locked or saved. A held-back antidote whose sequence was put back
   (or never moved) counts when it is sent again. A body that does not end in its
@@ -777,8 +779,9 @@ bash build/run_antidote_trials.sh secure 3
 bash build/run_antidote_trials.sh test-secure 3
 ```
 
-`REPRIEVE_ANTIDOTE_KILL=1` adds the step that stops and then kills the import's
-supervisor with a write in flight; it is off by default.
+The suite always includes the step that holds the supervisor stopped so the import's
+write is in flight, then kills the case manager (`reprieve-cases`) and checks that
+the sequence is put back and the antidote is held back.
 
 ## The re-proof: sandbox re-run, verdicts and delta-debug
 

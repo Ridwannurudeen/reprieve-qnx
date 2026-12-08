@@ -267,16 +267,13 @@ touch pool-go
 reap $A
 wait_count "pool_rm: ready" 2
 check "  deaths" 1 "$(deaths)"
-check "  exactly one client REPLY-blocked: the client route is taken" 1 "$(logged 'RECOVERED via client')"
-check "  LIMIT: case-0.bin is the parked request, not the poison" "yes no" "$(holds 0 pool-a.req) $(holds 0 pool-ackpoison.req)"
+check "  the ledger names the poison, not the parked request" 1 "$(logged 'RECOVERED via ledger')"
+check "  case-0.bin is the poison, byte for byte" yes "$(holds 0 pool-ackpoison.req)"
 check "  and it is armed" yes "$(key 0 armed)"
-check "LIMIT: the parked request is refused from then on" refused "$(park_outcome a)"
-check "the poison is not refused: answered, then the service dies" ok "$(send pool-ackpoison.req)"
-wait_count "pool_rm: ready" 3
-check "  deaths" 2 "$(deaths)"
-check "  no client in flight: case 1 by the ledger, armed" "ledger yes" "$(key 1 route) $(key 1 armed)"
-check "  case-1.bin is the poison" yes "$(holds 1 pool-ackpoison.req)"
-check "then the poison is refused" refused "$(send pool-ackpoison.req)"
+check "  sender unknown: the client route was not trusted" unknown "$(key 0 sender-pid)"
+check "the poison is refused from then on" refused "$(send pool-ackpoison.req)"
+check "the parked request was not armed: still admitted" "ok 1" "$(park_and_release a)"
+check "  and one death total" 1 "$(deaths)"
 stop_svc; stop_sup
 
 echo "== 7. the ledger, a poison acknowledged before its parse, and two parked requests"

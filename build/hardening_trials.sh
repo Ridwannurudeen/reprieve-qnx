@@ -229,6 +229,30 @@ fi
 stop_holder
 stop_svc
 
+echo "== an already-subscribed service keeps refusing while the supervisor is down"
+start_sup fresh
+start_svc radio_rm ledger
+check "a poison kills the service and arms a case" lost "$(send poison-13.id3 -1)"
+died
+check "  case 0 armed" yes "$(key 0 armed)"
+stop_svc
+start_svc radio_rm ledger
+svc=$SVC
+check "the restarted service refuses the armed poison" refused "$(send poison-13.id3 -1)"
+check "  and it subscribed to the door once" 1 "$(subs $svc)"
+stop_sup
+check "with the supervisor down, the subscribed service still refuses" refused "$(send poison-13.id3 -1)"
+check "  a good request is still admitted" ok "$(send good.id3 -1)"
+check "  and the service is still up" yes "$(alive $svc)"
+start_sup
+check "the supervisor is back and re-armed the case" 1 \
+  "$(grep 'spool:' $LOG | tail -1 | sed 's/.*spool: \([0-9]*\) case.*/\1/')"
+sleep 0.5
+check "  the running service still refuses after the restart" refused "$(send poison-13.id3 -1)"
+check "  and it re-subscribed to the restarted supervisor" 2 "$(subs $svc)"
+stop_svc
+stop_sup
+
 echo "== a door check inside a rewind window that finds a refresh due"
 # The door must not ask inside a window (a message would close it), so that check
 # returns without asking. It must also return without keeping the door's

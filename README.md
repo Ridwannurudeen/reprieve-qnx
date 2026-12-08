@@ -146,9 +146,10 @@ where the spool and the harness's files live, is read before and after each
 arm, and the runner fails if an arm uses more than a fixed 1,024 KB, a bound
 that does not grow with N. The head unit's screen log is kept in RAM, outside
 that count; the restart arm's own use grows with N (its relaunch loop logs one
-line per run). The suite stops the guest's dumper and starts it again when it
-exits. Run one campaign on a guest at a time; after an interrupted round, wait
-for it to unwind or reboot the guest before the next run.
+line per run). The suite starts the stock dumper if the guest has none, stops it
+for each arm, and leaves it stopped when it exits. Run one campaign on a guest at a
+time; after an interrupted round, wait for it to unwind or reboot the guest before
+the next run.
 
 ## Evidence
 

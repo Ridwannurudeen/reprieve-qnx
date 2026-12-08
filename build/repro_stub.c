@@ -9,17 +9,20 @@
  *                 before anything is parsed;
  *   repro_error   receives a write, answers EIO, and keeps serving (a copy that
  *                 survives a failed write).
+ *   repro_abort   receives a write and calls abort(): it dies by SIGABRT, as a
+ *                 failed assert() or an overrun deadline does.
  * They let the trials exercise the engine's write timeout, its
  * non-fault-death classification, and its reap of a copy that answered the
  * write with an error, without fabricating a hostile ID3 stream.
  *
  * Built from this one source: repro_hang plain, repro_killed with
- * -DREPRO_KILLED, repro_error with -DREPRO_ERROR.
+ * -DREPRO_KILLED, repro_error with -DREPRO_ERROR, repro_abort with -DREPRO_ABORT.
  */
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/dispatch.h>
 #include <sys/iofunc.h>
@@ -51,6 +54,10 @@ static int stub_write(resmgr_context_t *ctp, io_write_t *msg, RESMGR_OCB_T *ocb)
      * undriven, never a survive and never a crash. */
     kill(getpid(), SIGTERM);
     /* not reached */
+#endif
+#ifdef REPRO_ABORT
+    /* Die by SIGABRT before any parse: a crash, as the supervisor counts it. */
+    abort();
 #endif
 #ifdef REPRO_ERROR
     /* Answer the write with an error and keep serving: the engine must reap

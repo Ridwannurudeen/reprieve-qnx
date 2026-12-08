@@ -13,7 +13,7 @@
 #           (loopback here) and
 #           from a file, as a mounted image would carry it. Every forged,
 #           replayed, older and malformed antidote is dropped; a genuine one is
-#           stored and then re-proved on item 3's clean-start engine: a poison
+#           stored and then re-proved on the clean-start engine: a poison
 #           re-proves FATAL ALONE and is armed (the poison is then refused with
 #           no death), and an operator-signed harmless case re-proves NOT
 #           REPRODUCED and is declined (left unarmed). On an enforcing image the
@@ -48,7 +48,7 @@ check() {
 cleanup() {
     if [ -n "$RXP" ]; then kill -TERM "$RXP" 2>/dev/null; wait "$RXP" 2>/dev/null; fi
     if [ -n "$SVC" ]; then kill "$SVC" 2>/dev/null; wait "$SVC" 2>/dev/null; fi
-    if [ -n "$SUP" ]; then kill "$SUP" 2>/dev/null; wait "$SUP" 2>/dev/null; fi
+    if [ -n "$SUP" ]; then kill -CONT "$SUP" 2>/dev/null; kill "$SUP" 2>/dev/null; wait "$SUP" 2>/dev/null; fi
 }
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
@@ -122,10 +122,10 @@ field() { # $1 case file, $2 key
     sed -n "s/^$2: //p" "$1"
 }
 
-# Wait until a case's re-proof finishes and records a verdict. Item 3's
-# byte-level minimisation re-runs the victim once per candidate cut, so a
-# non-shrinking request can take tens of seconds; the budget mirrors
-# build/door_trials.sh and fails the check that follows on timeout.
+# Wait until a case's re-proof finishes and records a verdict. The byte-level
+# minimisation re-runs the victim once per candidate cut, so a non-shrinking
+# request can take tens of seconds; the budget mirrors build/door_trials.sh
+# and fails the check that follows on timeout.
 reprove_wait() { # $1 case number
     k=0
     while [ -z "$(field /dev/reprieve/cases/$1 verdict 2>/dev/null)" ] && [ "$k" -lt 450 ]; do
@@ -191,7 +191,7 @@ reset() {
 echo "re-proof arming: armed"
 case "$STEP" in
 status)
-    echo "  an imported case is re-proved on item 3's clean-start engine:"
+    echo "  an imported case is re-proved on the clean-start engine:"
     echo "  FATAL ALONE arms it, NOT REPRODUCED declines it, and a clean start"
     echo "  that cannot run leaves it UNPROVEN honestly"
     exit 0
@@ -376,34 +376,40 @@ all)
             "held back: state $STATE not saved: EACCES; nothing imported (exit 1)" "$(from_file "$IMG/big.ad")"
         chmod 700 "$SEQ" || exit 1
     fi
-    # opt-in, off by default (REPRIEVE_ANTIDOTE_KILL=1): this step stops and
-    # then kills the supervisor with an import write in flight
-    if [ "${REPRIEVE_ANTIDOTE_KILL:-0}" = 1 ]; then
-        # the import cannot answer: its supervisor is stopped with the write in
-        # flight, then killed, so the write fails with no verdict on the case
-        # by name: on an enforcing image $SUP is the launcher, not the supervisor
-        slay -s SIGSTOP -f reprieved > /dev/null  # slay exits with the count it signalled
-        from_file "$IMG/big.ad" > antidote-transient.out &
-        bg=$!
-        sleep 0.5
-        slay -s SIGKILL -f reprieved > /dev/null
-        wait "$SUP" 2>/dev/null
-        SUP=
-        wait "$bg"
-        # where the kill lands decides the errno (ESRCH, EBADF, ...); any answer
-        # outside the import's definitive set must hold the antidote back
-        transient=$(sed -n 's/^held back: the import answered \([^;]*\); .*/\1/p' antidote-transient.out)
-        case "$transient" in
-        ""|EINVAL|EBADMSG|ENOENT|EEXIST|EFBIG) shown=$(cat antidote-transient.out) ;;
-        *) shown=$(sed "s/answered $transient;/answered a non-definitive errno;/" antidote-transient.out) ;;
-        esac
-        check "the import's supervisor killed mid-write: held back" \
-            "held back: the import answered a non-definitive errno; operator ops stays at sequence 6 (exit 1)" "$shown"
-        k=0
-        while [ -e /dev/reprieve/import ] && [ "$k" -lt 100 ]; do sleep 0.05; k=$((k+1)); done
-        check "  the sequence is unchanged" "ops 6" "$(cat "$STATE")"
-        start_sup unit
-    fi
+    # default-enabled: an import write answered by a non-definitive errno is
+    # held back and the sequence is not used up. The supervisor is stopped, so
+    # the import's write blocks in the case manager (reprieve-cases, the child
+    # that serves /dev/reprieve/import) once the state file holds the new
+    # sequence; the case manager is then killed, so the write fails without a
+    # verdict and the sequence is rolled back. Only reprieve-cases is killed.
+    slay -s SIGSTOP -f reprieved > /dev/null  # slay exits with the count it signalled
+    from_file "$IMG/big.ad" > antidote-transient.out &
+    bg=$!
+    k=0
+    while [ "$(cat "$STATE")" != "ops 7" ] && [ "$k" -lt 100 ]; do sleep 0.05; k=$((k+1)); done
+    check "  the write is in flight: the sequence is advanced" "ops 7" "$(cat "$STATE")"
+    sleep 0.5
+    slay -s SIGKILL -f reprieve-cases > /dev/null
+    wait "$bg"
+    # reprieved stays stopped until the case manager is gone and from_file has
+    # finished rolling back, so it can never receive the queued import.
+    k=0
+    while [ -e /dev/reprieve/import ] && [ "$k" -lt 100 ]; do sleep 0.05; k=$((k+1)); done
+    slay -s SIGCONT -f reprieved > /dev/null
+    # The write to the case manager fails with a non-definitive errno (ESRCH and
+    # friends); whatever that errno is, the antidote is held back and the
+    # sequence is rolled back. A definitive errno, or a failure before the
+    # write, leaves the output as it is and fails the check.
+    transient=$(sed -n 's/^held back: the import answered \([^;]*\); .*/\1/p' antidote-transient.out)
+    case "$transient" in
+    ""|EINVAL|EBADMSG|ENOENT|EEXIST|EFBIG) shown=$(cat antidote-transient.out) ;;
+    *) shown=$(sed "s/answered $transient;/answered a non-definitive errno;/" antidote-transient.out) ;;
+    esac
+    check "the case manager killed mid-write: held back" \
+        "held back: the import answered a non-definitive errno; operator ops stays at sequence 6 (exit 1)" "$shown"
+    check "  the sequence is unchanged" "ops 6" "$(cat "$STATE")"
+    stop_sup
+    start_sup unit
     check "  none of those stored a case" "$cases_before" "$(ls /dev/reprieve/cases | wc -l | tr -d ' ')"
     start_svc
     check "from a file, sent again: stored" \

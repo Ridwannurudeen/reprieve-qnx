@@ -88,9 +88,11 @@ the server stays up.
 - Refusal in a rebuilt server. A new build has a new digest, so its door
   admits the old case. That is deliberate: the fix may be in the new build.
   Test the new build against the case with `tools/case_to_test.py`.
-- Anything while the supervisor is down. The door admits every request when it
-  cannot reach the supervisor's table, so your server behaves as it would
-  without Reprieve.
+- A request that arrives before the first subscription. Once your server has
+  subscribed it keeps refusing an armed request while the supervisor is down;
+  before its first table is mapped it admits every request, exactly as it would
+  without Reprieve, and refusal begins once the supervisor is reachable
+  (`build/hardening_trials.sh`).
 
 ## Level 3: the ledger
 
@@ -130,12 +132,18 @@ thread's. In `examples/pool_rm.c`, every line that matters is under
    no request.
 
 **What it gives:** the faulting worker's own request, armed, even when the
-pool has every worker busy and more clients queued. The client route still
-comes first. When it is ambiguous, because several clients are REPLY-blocked,
-the supervisor takes the ledger. In that case the case has no sender pid
-(`unknown`), because the supervisor never learned which client sent it. Every
-other request in flight dies with the service, as it would without Reprieve.
-Resent with the same bytes, each is admitted.
+pool has every worker busy and more clients queued, and even when a request was
+answered before its parse faulted. The ledger comes first: the supervisor reads
+the faulting thread's slot, and takes the client route only to name the sender
+when exactly one client is REPLY-blocked and its stripped payload is
+byte-identical to the slot. This needs a valid, populated slot: when the
+faulting worker's slot is empty or unreadable, the supervisor falls back to the
+single REPLY-blocked client's request (as a Level 2 service does), which a
+post-reply fault can make an innocent request — see Limits. A case read from
+the ledger names no sender pid (`unknown`), because the supervisor never
+learned which client sent it. Every other request in flight dies with the
+service, as it would without Reprieve. Resent with the same bytes, each is
+admitted.
 
 **What it does not give:**
 - Survival of the fault. The process still dies and is restarted, and every
@@ -147,20 +155,23 @@ Resent with the same bytes, each is admitted.
 
 ## Which requests in flight become cases
 
-The supervisor tries the client route first, at every level. It takes that
-route only when exactly one client is REPLY-blocked on the dead process. If
-that fails, it takes the ledger, when the service has one. Otherwise it takes
-nothing.
+The supervisor reads the faulting thread's ledger slot first, when the service
+has one, and takes the client route only to name the sender when exactly one
+client is REPLY-blocked and its stripped payload is byte-identical to the slot.
+With a ledger it still falls back to the client route for that single
+REPLY-blocked client when the faulting worker's slot is empty or unreadable —
+there is no slot request to prefer. Without a ledger it takes the client route
+when exactly one client is REPLY-blocked, and otherwise takes nothing.
 
 | In flight when it died | Level 1 or 2 | Level 3 |
 |---|---|---|
-| the faulting request alone | its client's request | its client's request |
+| the faulting request alone | its client's request | its client's request (the slot matches the client) |
 | it and others, all REPLY-blocked | no request (`ambiguous`) | the faulting worker's slot |
 | others queued, SEND-blocked | not counted: a queued client is not in flight | not counted |
 | its sender exited while the request was held | still REPLY-blocked until the server dies, so counted as in flight: with one other in flight, no request (`ambiguous`) | the faulting worker's slot when it is ambiguous |
-| it was answered before it faulted, one other in flight | the other client's request: wrong (see Limits) | the other client's request: wrong |
+| it was answered before it faulted, one other in flight | the other client's request: wrong (see Limits) | the faulting worker's slot |
 | it was answered before it faulted, two or more others in flight | no request (`ambiguous`) | the faulting worker's slot |
-| nothing: the worker faulted after its request was answered | no request | no request, when the slot was emptied (step 6) |
+| nothing: the worker faulted after its request was answered | no request when no other client is in flight; with one other client REPLY-blocked, that client's request (wrong, see Limits) | no request when the slot was emptied (step 6) and no other client is in flight; with one other client REPLY-blocked, that client's request (wrong, see Limits) |
 
 A queued client's request has not been received, so it cannot be the request
 that faulted. The client route ignores it, and so does this table.
@@ -176,36 +187,84 @@ from the route rule (`handle_case` in `src/reprieved.c`) and are not trialled.
 
 ## Limits
 
-**A server that answers before it parses can have the wrong request armed.**
-Suppose a handler replies to its client, then goes on working on the request.
-That is an early acknowledgement (`ack=` in the example). If it faults after
-the reply, its client is no longer REPLY-blocked. The supervisor tries the
-client route first, at every level, and takes it whenever exactly one client
-is REPLY-blocked. So with exactly one other client in flight, it takes that
-client's request, even with a ledger. The case then holds an innocent request,
-and it is armed: that request is refused from then on, while the request that
-faulted is still admitted and kills the server again. Its next case comes
-through the ledger, when no other client is in flight. With two or more others
-in flight, the client route is ambiguous and the ledger gives the right
-request. Scenarios 6 and 7 of `build/pool_trials.sh` check both cases, and
-10 and 11 the same without a ledger. If your server answers early, the client
-route cannot be trusted for it. Until the supervisor can prefer a service's
-ledger over the client route, reply only after the parse.
+**A server without a ledger that answers before it parses can still have the
+wrong request armed.** Suppose a handler replies to its client, then goes on
+working on the request. That is an early acknowledgement (`ack=` in the
+example). If it faults after the reply, its client is no longer REPLY-blocked.
+Without a ledger (Levels 1 and 2), the supervisor takes the one REPLY-blocked
+client's request, and with exactly one other client in flight that is the other
+client's innocent request; it is armed, refused from then on, while the request
+that faulted is still admitted and kills the server again. Scenarios 10 and 11
+of `build/pool_trials.sh` check this. A Level 3 service is exposed to it only
+when the faulting worker's slot is empty or unreadable: the supervisor then
+falls back to the client route, so a worker that faults after its reply (slot
+emptied, step 6) with one other client parked can arm that innocent request.
+When the slot holds the request, the supervisor reads it first, so an
+early-acknowledged request is still named correctly (scenarios 6 and 7). Reply
+only after the parse if you do not use a ledger.
 
 **The case is the request, not the bug.** A case is one exact byte string, and
 the door is exact match. A different request that reaches the same bug is
 admitted, and it gives a case of its own when it kills the server.
 
-**Recorded is not proven.** Every local case is `UNPROVEN`: one unit saw this
-request in flight when the server died. An imported case is re-proved on this
-machine before arming (`reprieve-repro` runs the exact request against clean
-copies of the executable and arms only on a FATAL ALONE verdict). A clean start
-that cannot run leaves an import `UNPROVEN` honestly — it is never reported
-`NOT REPRODUCED` and never armed. The enforcing images arm an imported case the
-same way, with the re-proof engine and its copies under their own uids. A local
-case still arms on the request as it was in flight. `tools/case_to_test.py` gives
-you the test to run it yourself.
+**Recorded is not proven, unless you opt in.** By default every local case is
+`LOCAL, UNPROVEN`: one unit saw this request in flight when the server died, and
+it arms on the exact bytes. Running `reprieved -P` re-proves a local case in the
+background — the supervisor enqueues the same clean-start engine an import uses,
+upgrades the case to `LOCAL, PROVEN` and arms the minimised bytes on a FATAL
+ALONE verdict, or disarms it (`LOCAL, NOT REPRODUCED`) when the engine does not
+reproduce the crash. An imported case is always re-proved on this machine before
+arming (`reprieve-repro` runs the exact request against clean copies of the
+executable and arms only on a FATAL ALONE verdict). A clean start that cannot run
+leaves a case `UNPROVEN` honestly — it is never reported `NOT REPRODUCED` and
+never armed (a local one stays armed on the capture, as `LOCAL, UNPROVEN`). The
+enforcing images arm an imported case the same way, with the re-proof engine and
+its copies under their own uids. `tools/case_to_test.py` gives you the test to
+run it yourself.
 
 **Requests lost with the server stay lost.** Reprieve takes only the request
 that killed the server. The other clients in flight get an error, as they would
 without it, and must resend.
+
+## Opt-in extras
+
+These are off by default and touch only the service that opts in.
+
+**Per-request deadline.** A service that wants one request bounded by time calls
+`reprieve_deadline_begin(ms)` on the thread handling it, does its work, and calls
+`reprieve_deadline_end()` before it replies (before `MsgReply`, or before the
+handler returns through the resource manager). If the deadline passes first, a
+per-thread `CLOCK_MONOTONIC` timer raises `SIGABRT` on that thread (via
+`SIGEV_SIGNAL_THREAD`), whose default action cores, so the supervisor captures
+the request — the worker's ledger slot names it, and its single sender is
+attributed by the client route — and arms the door. `examples/pool_rm.c` `spin`
+(with `deadline=<ms>`) and `build/deadline_trials.sh` show it; the `bounded`
+request there arms the deadline, does short work, and ends it before the reply.
+
+The timer has a hard contract: `SIGABRT` must not be blocked, ignored or handled
+on that thread, or the overrun will not core and the case is lost; `end()` must
+run on every exit path after `begin()` (a thread that exits still holding the
+timer leaves it armed); `begin(0)` is refused, and a second `begin()` re-arms
+the same timer to the new deadline. `end()` is idempotent and safe to call when
+`begin()` was never called or failed.
+
+A deadline that only a command-line flag turns on (`pool_rm`'s `deadline=<ms>`) is not
+passed to the clean copies `reprieve-repro` starts, which run with `dev=<path> nodoor`,
+so the deadline is inactive there. `pool_rm`'s `spin` then answers `EINVAL` (`UNPROVEN`),
+an unbounded spin times out (`UNPROVEN`), and a slow request that finishes before the
+re-proof's write timeout survives (`NOT REPRODUCED`, which disarms the case under
+`reprieved -P`). A `SIGABRT` death counts as a crash in the
+re-proof, as it does in the supervisor. Do not combine `reprieve_deadline_begin()` with
+`reprieve_rewind_enable()`: a rewind restores the thread's memory but leaves the kernel
+timer armed, so the overrun can abort an unrelated later request.
+
+**Local re-proof.** `reprieved -P` (above) re-proves each armed local case in the
+background and upgrades or disarms it by the verdict.
+
+**Stored-poison boot loop.** `victim/radio_rm.c` `store=<path>` writes each parsed
+tag to a file before parsing it and re-reads it at start-up, so a poison that
+once killed the service would kill it again on every restart unless the door has
+armed it. `build/bootloop_trials.sh` shows the loop without Reprieve and its
+break with the door (`docs/HAZARDS.md`). This demonstration requires the image
+without a security policy: on the enforcing image the victim has no filesystem
+write, so it cannot persist its store, and the trial refuses the typed image.

@@ -198,6 +198,39 @@ long reprieve_door_check(const void *req, size_t len);
 int reprieve_unregister(void);
 
 /*
+ * Opt-in per-request deadline (see build/deadline_trials.sh). A service that
+ * wants one request bounded by time calls reprieve_deadline_begin(ms) on the
+ * thread handling it, does its work, and calls reprieve_deadline_end() before
+ * it replies (before MsgReply, or before the handler returns through the
+ * resource manager). If the deadline passes first, a CLOCK_MONOTONIC timer
+ * raises SIGABRT on that thread via SIGEV_SIGNAL_THREAD, whose default action
+ * cores, so the supervisor's dumper slot captures it and the request still held
+ * in the worker's ledger slot is the case.
+ *
+ * Contract the caller must keep:
+ *   - SIGABRT must not be blocked, ignored or handled on the deadline thread,
+ *     or the overrun will not core and the case is lost.
+ *   - end() must run on every exit path after a successful begin(), including
+ *     error paths; a thread that exits still holding the timer leaves it armed.
+ *   - end() is idempotent and safe to call when begin() was never called or
+ *     failed.
+ *
+ * begin(0) is refused with EINVAL. A second begin() while one is armed re-arms
+ * the same timer to the new deadline. begin() returns -1 with errno if the
+ * timer could not be armed.
+ */
+int reprieve_deadline_begin(unsigned timeout_ms);
+void reprieve_deadline_end(void);
+
+/* Parse one service command-line argument for the two standard per-process
+ * options the examples share: "dev=<path>" names the device path the resource
+ * manager mounts (returned through *dev_out, unchanged otherwise), and
+ * "nodoor" opts the process out of the door (sets *nodoor_out). Returns 1 when
+ * the argument was one of these, 0 when the caller should handle it itself.
+ * Either out pointer may be NULL. */
+int reprieve_parse_arg(const char *arg, const char **dev_out, int *nodoor_out);
+
+/*
  * Rewind (opt-in): the service survives the request that would have killed it.
  *
  * Each received message is a window. Before the handler runs, the library

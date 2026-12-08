@@ -33,8 +33,8 @@
 # sent while it restarts. Free space on /data (where <dir> must live) is read
 # before and after each arm; an arm may use at most DISK_MAX_KB of it, a bound
 # that does not grow with n.
-# The suite stops the guest's dumper; at the end it starts it again with the
-# arguments it had, and removes its own files.
+# The suite ensures the stock dumper at startup, then stops it for its arms.
+# It removes its own files when it ends.
 # Each arm prints one line, "CAMPAIGN arm=... n=... key=value ...", which
 # build/run_campaign.sh parses.
 DIR=$1
@@ -52,6 +52,7 @@ if [ $# -gt 2 ]; then
     { echo 'usage: sh campaign_trials.sh <dir> <n> [armed <spool>], n >= 1' >&2; exit 2; }
   SEED=$4
 fi
+ensure_stock_dumper || exit 1
 SPOOL=$DIR/reprieve-campaign
 LOG=$SPOOL/reprieved.log
 DUMPS=/data/var/dumper
@@ -62,9 +63,6 @@ DISK_MAX_KB=1024
 HOLDLOG=/dev/shmem/campaign-holder.log
 SENDS=/dev/shmem/campaign-sends.txt
 fails=0
-# The stock dumper's command line, to start it again after the suite.
-DUMPER_CMD=$(pidin -p dumper arg | grep '^ *[0-9]' | head -1 | sed 's/^ *[0-9]* *//')
-echo "dumper before the suite: ${DUMPER_CMD:-none}"
 
 check() { # $1 label, $2 expected, $3 got
   if [ "$2" = "$3" ]; then r=PASS; else r=FAIL; fails=$((fails+1)); fi
@@ -74,15 +72,12 @@ check() { # $1 label, $2 expected, $3 got
 running() { pidin -p $1 -f a | grep -c '[0-9]'; }
 
 # Undo what the suite did to the guest: stop this run's relaunch loop and
-# processes, remove its files, and start the dumper again (only if none is
-# running) with the exact arguments it had before the suite. Idempotent, so it
-# is safe to run more than once; its own output goes to /dev/null so it also
+# processes and remove its files. Its own output goes to /dev/null so it also
 # works when the ssh session is gone and a write would raise SIGPIPE.
-restore() {
+cleanup() {
   {
     touch stop
-    # slay takes one name at a time (a multi-name call was never verified);
-    # the dumper is restarted below, never slain. Slay the children first so a
+    # Slay the children first so a
     # relaunch loop blocked inside one run can see 'stop' and exit.
     for p in headunit radio_rm_write radio_rm reprieved; do slay -f "$p" 2>/dev/null; done
     if [ -n "${LOOP:-}" ]; then
@@ -91,14 +86,10 @@ restore() {
     fi
     wait 2>/dev/null
     rm -rf "$SPOOL" stop exits.log radio_rm.out reprieved.out "$HOLDLOG" "$SENDS"
-    if [ -n "$DUMPER_CMD" ] && [ "$(running dumper)" = 0 ]; then
-      $DUMPER_CMD > /dev/null 2>&1 < /dev/null &
-    fi
   } > /dev/null 2>&1
 }
-# A signal ends the suite through EXIT so the dumper is always put back; a trap
-# that ran restore and returned would let the next arm slay it again.
-trap restore EXIT
+# A signal ends the suite through EXIT so cleanup runs only as it ends.
+trap cleanup EXIT
 trap 'exit 1' HUP INT TERM PIPE
 
 # Free KB on /data, after a sync so the count is current.

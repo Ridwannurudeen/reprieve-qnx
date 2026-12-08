@@ -45,7 +45,7 @@ case "\$cmd" in
     *antidote_trials.sh*) cat "$T/antidote-\${cmd##* }.out" 2>/dev/null; exec outcome "antidote-\${cmd##* }" ;;
     *twoboot_trials.sh*) exec outcome "twoboot-\${cmd##* }" ;;
     *campaign_trials.sh*) outcome campaign-round > /dev/null || exit 1; cat "$T/campaign-round.out" 2>/dev/null ;;
-    *'pidin -p dumper arg'*) outcome dumper-check > /dev/null || exit 1; cat "$T/dumper-check.out" 2>/dev/null ;;
+    *ensure_stock_dumper*) exec outcome dumper-start ;;
     *'fleet_capture_guest.sh'*' origin') exec outcome fleet-origin ;;
     *'fleet_capture_guest.sh'*' receive harmless') exec outcome fleet-receive-harmless ;;
     *'fleet_capture_guest.sh'*' receive ') exec outcome fleet-receive ;;
@@ -277,11 +277,9 @@ OUT=$(bash "$SRC/build/test_run_campaign.sh" 2>&1); rc=$?
 printf '%s\n' "$OUT"
 check "test_run_campaign.sh: all its checks pass" 0 "$rc"
 
-# A clean campaign round log: what a finished guest round prints, with the
-# dumper line at the top, three CAMPAIGN arms and the suite's last line.
+# A clean campaign round log: three CAMPAIGN arms and the suite's last line.
 campaign_log() { # $1 n
   local n=$1
-  echo "dumper before the suite: dumper -U 30:30 -d /data/var/dumper -M 1000 -D cores"
   echo "== arm restart: noise the parser skips | expected 1 | got 1 | PASS"
   echo "CAMPAIGN arm=restart n=$n crashes=$n refused=0 rewound=0 good_answered=$((2*n)) good_sent=$((2*n)) poison_lost=$n poison_ebadmsg=0 poison_admitted=0 cases=0 service_runs=$((n+1)) same_pid=no holder_restarts=40 free_before_kb=254000 free_after_kb=253990 used_kb=10 core_files_new=0"
   echo "CAMPAIGN arm=door n=$n crashes=1 refused=$((n-1)) rewound=0 good_answered=$((2*n)) good_sent=$((2*n)) poison_lost=1 poison_ebadmsg=$((n-1)) poison_admitted=0 cases=1 service_runs=2 same_pid=no holder_restarts=1 free_before_kb=254000 free_after_kb=253980 used_kb=20 core_files_new=0"
@@ -294,55 +292,50 @@ tree run_campaign.sh
 crunner run_campaign.sh 5 2
 check "an unfinished round fails the run" 1 "$([ "$RC" -ne 0 ] && echo 1 || echo 0)"
 check "  it runs no second round" 1 "$(called campaign-round)"
-check "  it says the guest may need a reboot" 1 "$(said 'Reboot the guest')"
+check "  it directs the operator to the guest log" 1 "$(said 'inspect its guest log')"
 rm -rf "$T"
 
-echo "== run_campaign.sh: after a clean round the dumper is re-checked across another session"
+echo "== run_campaign.sh: the stock dumper is established before the build and trials"
 tree run_campaign.sh
 campaign_log 5 > "$T/campaign-round.out"
-printf ' 22 dumper -U 30:30 -d /data/var/dumper -M 1000 -D cores\n' > "$T/dumper-check.out"
 crunner run_campaign.sh 5 1
-check "a matching dumper recheck passes the run" 0 "$RC"
-check "  and says the dumper survived with the same arguments" 1 "$(said 'the dumper is running after the session with the same arguments')"
-check "  and the recheck was made" 1 "$(called dumper-check)"
+check "successful startup passes the run" 0 "$RC"
+check "  the startup check was made once" 1 "$(called dumper-start)"
+check "  before the build and round" 'dumper-start build_stack campaign-round' \
+    "$(grep -E '^(dumper-start|build_stack|campaign-round)$' "$T/calls" | paste -sd ' ' -)"
 check "  and the summary accepts the round" 1 "$(said 'campaign: every count as expected')"
 rm -rf "$T"
 
 tree run_campaign.sh
 campaign_log 5 > "$T/campaign-round.out"
-: > "$T/dumper-check.out"
+echo dumper-start > "$T/fail"
 crunner run_campaign.sh 5 1
-check "a dumper gone after the session fails the run" 1 "$([ "$RC" -ne 0 ] && echo 1 || echo 0)"
-check "  and it reports the dumper did not survive" 1 "$(said 'did not survive the session')"
+check "a dumper startup failure fails the run" 1 "$([ "$RC" -ne 0 ] && echo 1 || echo 0)"
+check "  and reports the startup failure" 1 "$(said 'could not establish the stock dumper')"
+check "  before any build or round" '0 0' "$(called build_stack) $(called campaign-round)"
 rm -rf "$T"
 
-echo "== campaign_trials.sh: an interrupted run restarts the dumper through its EXIT trap"
+echo "== campaign_trials.sh: direct invocation requires a working stock dumper before any arm"
 D=$(mktemp -d)
-cp "$SRC/build/campaign_trials.sh" "$SRC/build/runtime_types.sh" "$D/"
-mkdir "$D/bin"
-MARKER="$D/dumper-restarted"
-cat > "$D/bin/pidin" <<STUB
+cp "$SRC/build/campaign_trials.sh" "$D/"
+cat > "$D/runtime_types.sh" <<STUB
 #!/bin/sh
-case "\$*" in
-  *" arg") echo " 42 touch $MARKER" ;;
-  *) exit 0 ;;
-esac
+REPRIEVE_TYPED=0
+ensure_stock_dumper() { echo startup > "$D/checked"; return 1; }
 STUB
-printf '#!/bin/sh\nexit 0\n' > "$D/bin/slay"
-chmod +x "$D/bin/"*
-( cd "$D" && PATH="$D/bin:$PATH" exec sh campaign_trials.sh "$D" 100 > "$D/out" 2>&1 ) &
-pid=$!
-k=0
-while ! grep -q '^== arm restart:' "$D/out" 2>/dev/null && [ $k -lt 400 ]; do
-    /bin/sleep 0.05; k=$((k+1))
-done
-kill -INT "$pid" 2>/dev/null
-wait "$pid" 2>/dev/null
-k=0
-while [ ! -e "$MARKER" ] && [ $k -lt 200 ]; do /bin/sleep 0.05; k=$((k+1)); done
-check "the interrupted suite restarts the dumper (EXIT trap ran restore)" yes "$([ -e "$MARKER" ] && echo yes || echo no)"
-check "  and the suite did not run to its end" 0 "$(grep -c '^== campaign n=' "$D/out")"
+sh "$D/campaign_trials.sh" "$D" 100 > "$D/out" 2>&1; RC=$?
+check "direct invocation checks dumper startup" startup "$(cat "$D/checked")"
+check "  and fails when startup fails" 1 "$RC"
+check "  before any arm" 0 "$(grep -c '^== arm ' "$D/out")"
 rm -rf "$D"
+
+echo "== stock dumper startup regressions"
+bash "$SRC/build/test_stock_dumper.sh"; RC=$?
+check "stock dumper startup tests pass" 0 "$RC"
+
+echo "== local re-proof refusal metadata regressions"
+python3 "$SRC/build/test_local_verdict.py"; RC=$?
+check "local re-proof refusal metadata tests pass" 0 "$RC"
 
 # The fleet capture's scratch tree: a home with an empty SDK environment, a stub
 # qcc, the work directory and a stub verifier that records its arguments.

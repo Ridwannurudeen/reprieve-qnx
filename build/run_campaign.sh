@@ -26,7 +26,6 @@ summarize() { # $1 round label, $2 log
     tail_line=$(grep '^== campaign n=' "$2" | tail -1 || true)
     if [ -z "$tail_line" ]; then
         echo "$1: the suite did not finish (no '== campaign' line)" >&2
-        echo "$1: the guest may need a reboot before another round; its dumper may be stopped" >&2
         bad=1
     elif [ "${tail_line##*: }" != "0 failed" ]; then
         echo "$1: the guest suite reported: ${tail_line##*: }" >&2
@@ -120,6 +119,7 @@ ROUNDS=${2:-1}
 SRC=$(cd "$(dirname "$0")/.." && pwd)
 WORK=${REPRIEVE_WORK:-$HOME/work/reprieve-build}
 GDIR=${REPRIEVE_GUEST_DIR:-/tmp}
+[[ "$GDIR" =~ ^/[a-zA-Z0-9_./-]+$ ]] || { echo 'guest directory must be an absolute shell-safe path' >&2; exit 2; }
 PORT=$REPRIEVE_GUEST_PORT
 LOGDIR=$WORK.campaign-runs
 SSHOPT=(-o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR)
@@ -128,6 +128,10 @@ guest() { ssh "${SSHOPT[@]}" -p "$PORT" root@127.0.0.1 "$@"; }
 # The plain image must have no active security policy.
 guest 'test ! -e /proc/boot/reprieve-policy && secpol -Q' | grep -qx 'policy id:0' ||
     { echo 'campaign trials require the plain image (no active policy)' >&2; exit 1; }
+guest "mkdir -p $GDIR"
+scp "${SSHOPT[@]}" -P "$PORT" "$SRC/build/runtime_types.sh" root@127.0.0.1:"$GDIR"/ >/dev/null
+guest "cd $GDIR && . ./runtime_types.sh && ensure_stock_dumper" ||
+    { echo 'campaign startup: could not establish the stock dumper' >&2; exit 1; }
 bash "$SRC/build/build_stack.sh"
 scp "${SSHOPT[@]}" -P "$PORT" "$SRC/build/campaign_trials.sh" root@127.0.0.1:"$GDIR"/ >/dev/null
 rm -rf "$LOGDIR"
@@ -139,35 +143,11 @@ for r in $(seq 1 "$ROUNDS"); do
     timeout $((600 + 3 * N)) ssh "${SSHOPT[@]}" -p "$PORT" root@127.0.0.1 "cd $GDIR; sh campaign_trials.sh $GDIR $N" 2>&1 | tee "$LOGDIR/round-$r.log" || true
     logs+=("$LOGDIR/round-$r.log")
     if ! grep -q '^== campaign n=' "$LOGDIR/round-$r.log"; then
-        dumpline=$(sed -n 's/^dumper before the suite: //p' "$LOGDIR/round-$r.log" | tail -1)
-        echo "round $r did not finish cleanly (no '== campaign n=' line); its dumper" >&2
-        echo "may be stopped (it was: ${dumpline:-not recorded}). Reboot the guest" >&2
-        echo "before running another round on it." >&2
+        echo "round $r did not finish cleanly (no '== campaign n=' line); inspect its guest log before another run" >&2
         dirty=1
         break
     fi
 done
-
-# The suite restarts the dumper inside its own ssh session; open one more
-# session to check it survived as an orphan of that shell (no pty, so no HUP).
-if [ "${#logs[@]}" -gt 0 ]; then
-    want=$(sed -n 's/^dumper before the suite: //p' "${logs[-1]}" | tail -1)
-    if [ -z "$want" ]; then
-        echo "no dumper command line was captured before the suite; the dumper's state is unknown, so reboot the guest" >&2
-        dirty=1
-    elif [ "$want" = none ]; then
-        echo "the guest had no dumper running before the suite; it is not restarted, so reboot it" >&2
-        dirty=1
-    else
-        got=$(timeout 30 ssh "${SSHOPT[@]}" -p "$PORT" root@127.0.0.1 'pidin -p dumper arg' 2>/dev/null | grep '^ *[0-9]' | head -1 | sed 's/^ *[0-9]* *//') || true
-        if [ "$got" = "$want" ]; then
-            echo "the dumper is running after the session with the same arguments"
-        else
-            echo "the dumper did not survive the session: it was '$want', it is now '${got:-none}'; reboot the guest" >&2
-            dirty=1
-        fi
-    fi
-fi
 
 echo "=== summary (logs: $LOGDIR)"
 WANT_N=$N

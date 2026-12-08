@@ -10,8 +10,6 @@
 # requires its own: every image re-proves and arms (a poison PROVEN and armed,
 # a harmless case declined; a clean start that cannot run is left UNPROVEN
 # honestly). A guest that states anything else fails before any trial runs.
-# REPRIEVE_ANTIDOTE_KILL=1 adds the step that kills the import's supervisor
-# mid-write; it is off by default.
 set -euo pipefail
 
 MODE=${1:-}
@@ -22,8 +20,6 @@ case "$MODE" in
     *) echo "usage: $0 plain|secure|test-secure [rounds]" >&2; exit 2 ;;
 esac
 [[ "$ROUNDS" =~ ^[1-9][0-9]*$ ]] || { echo 'rounds must be a positive integer' >&2; exit 2; }
-KILL=${REPRIEVE_ANTIDOTE_KILL:-0}
-[[ "$KILL" =~ ^[01]$ ]] || { echo 'REPRIEVE_ANTIDOTE_KILL must be 0 or 1' >&2; exit 2; }
 SRC=$(cd "$(dirname "$0")/.." && pwd)
 export REPRIEVE_GUEST_PORT=${REPRIEVE_SECPOL_PORT:-$PORT}
 export REPRIEVE_WORK=${REPRIEVE_WORK:-$HOME/work/reprieve-antidote-$MODE}
@@ -83,7 +79,7 @@ check_reproof status
 for ((round=1; round<=ROUNDS; round++)); do
     echo "=== antidote $MODE round $round of $ROUNDS"
     clear_audit
-    run_log "round-$round" guest "REPRIEVE_ANTIDOTE_KILL=$KILL sh $GDIR/antidote_trials.sh $GDIR all"
+    run_log "round-$round" guest "sh $GDIR/antidote_trials.sh $GDIR all"
     check_audit "round-$round-audit"
     if [ "$MODE" != plain ]; then
         run_log "round-$round-denials" guest "sh $GDIR/antidote_trials.sh $GDIR denials"

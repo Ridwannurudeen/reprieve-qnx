@@ -11,6 +11,10 @@
  *                 line is parsed
  *   ack=<x>       answer the client now and go on parsing, as a server that
  *                 acknowledges a request before it does the work
+ *   spin          (with deadline=<ms>) loop until the per-request deadline
+ *                 timer raises SIGABRT
+ *   bounded       (with deadline=<ms>) arm the deadline, do short work, then
+ *                 reprieve_deadline_end() before the reply, so no SIGABRT fires
  * The planted bug: the parser writes through strchr()'s result, so a line with
  * no '=' is a write through NULL (SIGSEGV).
  *
@@ -52,6 +56,12 @@ static iofunc_attr_t attr;
 static pthread_mutex_t park_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t park_cond = PTHREAD_COND_INITIALIZER;
 static unsigned release_gen;
+
+static const char *dev_path = "/dev/pool";
+#if defined(POOL_DOOR)
+static int no_door;          /* nodoor: skip the door check (a bare copy) */
+static int deadline_ms; /* deadline=<ms>: the spin and bounded requests' budget */
+#endif
 
 #if defined(POOL_LEDGER)
 /* One slot per worker. The pool never retires a worker (hi_water is maximum),
@@ -132,6 +142,37 @@ static int apply(resmgr_context_t *ctp, char *text, size_t got, int *acked) {
             MsgReply(ctp->rcvid, (long)got, NULL, 0);
             *acked = 1;
             fprintf(stderr, "pool_rm: acknowledged\n");
+        } else if (strcmp(line, "spin") == 0) {
+#if defined(POOL_DOOR)
+            /* spin until the deadline timer raises SIGABRT: the request held in
+             * this worker's slot is then the case reprieved captures. */
+            if (deadline_ms <= 0) {
+                return EINVAL;
+            }
+            if (reprieve_deadline_begin((unsigned)deadline_ms) == -1) {
+                return EINVAL;
+            }
+            for (;;) {
+            }
+#else
+            return EINVAL;
+#endif
+        } else if (strcmp(line, "bounded") == 0) {
+#if defined(POOL_DOOR)
+            /* Arm the deadline, do a short piece of work, then end() before the
+             * reply: the timer is cancelled, so no SIGABRT fires after the
+             * budget would have passed and no case is made. */
+            if (deadline_ms <= 0) {
+                return EINVAL;
+            }
+            if (reprieve_deadline_begin((unsigned)deadline_ms) == -1) {
+                return EINVAL;
+            }
+            usleep(1000); /* short work, well inside the deadline */
+            reprieve_deadline_end();
+#else
+            return EINVAL;
+#endif
         } else {
             return EINVAL;
         }
@@ -142,7 +183,7 @@ static int apply(resmgr_context_t *ctp, char *text, size_t got, int *acked) {
 /* One received request, from the door check to the reply status. */
 static int serve(resmgr_context_t *ctp, unsigned char *buf, ssize_t got) {
 #if defined(POOL_DOOR)
-    if (reprieve_door_check(buf, (size_t)got) != -1) {
+    if (!no_door && reprieve_door_check(buf, (size_t)got) != -1) {
         return EBADMSG;
     }
 #endif
@@ -254,6 +295,27 @@ int main(int argc, char **argv) {
             return 2;
         }
     }
+#if defined(POOL_DOOR)
+    /* A libreprieve build also takes the shared dev=<path> / nodoor options
+     * (reprieve_parse_arg) and deadline=<ms>, the spin request's budget. */
+    for (int i = optind; i < argc; i++) {
+        const char *dev = NULL;
+        int nodoor = 0;
+        if (reprieve_parse_arg(argv[i], &dev, &nodoor)) {
+            if (dev != NULL) {
+                dev_path = dev;
+            }
+            if (nodoor) {
+                no_door = 1;
+            }
+        } else if (strncmp(argv[i], "deadline=", 9) == 0) {
+            deadline_ms = atoi(argv[i] + 9);
+        } else {
+            fprintf(stderr, "usage: pool_rm [-n] [-i] [-t] [deadline=<ms>] [dev=<path>] [nodoor]\n");
+            return 2;
+        }
+    }
+#endif
     dispatch_t *dpp = dispatch_create();
     if (dpp == NULL) {
         perror("dispatch_create");
@@ -274,7 +336,7 @@ int main(int argc, char **argv) {
     resmgr_attr_t rattr;
     memset(&rattr, 0, sizeof(rattr));
     rattr.nparts_max = 1;
-    if (resmgr_attach(dpp, &rattr, "/dev/pool", _FTYPE_ANY, 0, &connect_funcs, &io_funcs, &attr) == -1) {
+    if (resmgr_attach(dpp, &rattr, dev_path, _FTYPE_ANY, 0, &connect_funcs, &io_funcs, &attr) == -1) {
         perror("resmgr_attach");
         return 1;
     }

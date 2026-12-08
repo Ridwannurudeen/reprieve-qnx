@@ -287,9 +287,12 @@ if [ "$PHASE" = import ]; then
   send_n 5 good.id3 -1; check "good tag admitted" 5 $ok
 
   echo "-- refusals survive a supervisor restart (re-armed from the spool)"
+  # Entries armed before the restart: the full request, plus the minimised form
+  # only when it differs from the request (an unshrunk import arms one entry).
+  if [ "$(key 0 request-sha256)" = "$(key 0 minimised-sha256)" ]; then entries=1; else entries=2; fi
   stop_svc
   start_sup
-  check "  door entries re-armed" 2 "$(grep 'spool:' $LOG | tail -1 | sed 's/.*spool: \([0-9]*\) case.*/\1/')"
+  check "  door entries re-armed (same as before the restart)" $entries "$(grep 'spool:' $LOG | tail -1 | sed 's/.*spool: \([0-9]*\) case.*/\1/')"
   start_svc radio_rm
   send_n 5 poison.id3 -1; check "  poison refused after restart" 5 $refused
   send_n 5 import-min.id3 -1; check "  minimised bytes refused after restart" 5 $refused
