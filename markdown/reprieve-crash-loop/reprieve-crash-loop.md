@@ -43,8 +43,9 @@ Reprieve can keep the next copy of that request off the service.
 
 Run host commands from a Reprieve checkout at commit f4004f3 inside WSL Ubuntu-24.04,
 with QEMU, working `/dev/kvm`, and `~/.ssh/id_ed25519` plus its public key.
-**UNVERIFIED PLACEHOLDER: public Reprieve checkout URL.** Obtain that checkout
-before running the setup commands; the codelabs repository is not the source checkout.
+Get it with `git clone https://github.com/Ridwannurudeen/reprieve-qnx.git`, then
+`cd reprieve-qnx && git checkout f4004f3`, before running the setup commands; the
+codelabs repository is not the source checkout.
 
 ## Set up the toolchain and guest
 Duration: 10:00
@@ -411,4 +412,5 @@ The honest scope of this mechanism, straight from the project's hazard notes:
 - Explore export and import between machines in `docs/BUILD.md`, so one crash can
   protect the rest of a fleet.
 
-**UNVERIFIED PLACEHOLDER: upstream contribution licensing requirements.**
+This codelab is released under the MIT License (see `LICENSE` in this directory),
+the same licence as Reprieve itself.
