@@ -1,5 +1,5 @@
 #!/bin/sh
-# Reprieve door and case-file trials (items 4 and 5), run inside the QNX guest.
+# Reprieve door and case-file trials, run inside the QNX guest.
 # Counts only. Each check prints "label | expected | got" and PASS or FAIL.
 # Usage: sh door_trials.sh <dir> <phase>
 #   door     the door end to end, then export case 0 to <dir>/export-0.case
@@ -100,7 +100,7 @@ import() {
 }
 
 if [ "$PHASE" = door ]; then
-  echo "== item 4: the door"
+  echo "== door: the door end to end"
   start_sup fresh
   start_svc radio_rm
   send_n 5 good.id3 -1; check "good tag, write, before any case: admitted" 5 $ok
@@ -163,7 +163,7 @@ if [ "$PHASE" = door ]; then
   died; check "  exit status" 139 $STATUS
   check "cases so far" 5 $(cases)
 
-  echo "== item 4: binding to the executable hash"
+  echo "== door: binding to the executable hash"
   start_svc radio_rm_fixed
   send_n 5 poison.id3 -1; check "fixed build (patched libid3tag): case 0 poison admitted" 5 $ok
   check "  fixed build still alive" yes $(kill -0 $SVC 2>/dev/null && echo yes)
@@ -180,14 +180,14 @@ if [ "$PHASE" = door ]; then
   send_n 5 poison.id3 -1; check "original build: still refused under case 0" 5 $refused
   stop_svc
 
-  echo "== item 4: refusals survive a supervisor restart"
+  echo "== door: refusals survive a supervisor restart"
   start_sup
   check "cases re-armed from the spool" 6 "$(grep "spool:" $LOG | tail -1 | sed 's/.*spool: \([0-9]*\) case.*/\1/')"
   start_svc radio_rm
   send_n 5 poison.id3 -1; check "poison refused after the restart" 5 $refused
   stop_svc
 
-  echo "== item 5: the case-file resource manager"
+  echo "== case files: the case-file resource manager"
   check "ls /dev/reprieve/cases lists every record" $(metas) $(ls /dev/reprieve/cases | wc -l | tr -d ' ')
   cat /dev/reprieve/cases/0 > export-0.case
   check "export: format line" "REPRIEVE-CASE 1" "$(head -1 export-0.case)"
@@ -211,7 +211,7 @@ if [ "$PHASE" = door ]; then
 fi
 
 if [ "$PHASE" = reject ]; then
-  echo "== item 5: forged and malformed case files"
+  echo "== case files: forged and malformed case files"
   start_sup
   start_svc radio_rm
   logged=$(grep -c "import rejected" $LOG)

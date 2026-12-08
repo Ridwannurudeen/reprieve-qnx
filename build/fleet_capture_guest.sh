@@ -2,8 +2,20 @@
 # The sequential fleet capture, one unit's steps, run inside the QNX guest
 # from the directory build/run_fleet_capture.sh deployed to. Counts only. Each
 # check prints "label | expected | got" and PASS or FAIL; a step exits non-zero
-# on a failure. Every unit is its own fresh boot of the plain image; only the
-# files in <dir>/fleet-carry travel between units.
+# on a failure. Every unit is its own fresh boot; only the files in
+# <dir>/fleet-carry travel between units. REPRIEVE_FLEET_POLICY (required) is
+# "baseline" for the plain image (no policy: the engine and the services run as
+# root) or "secure" for the enforcing image (typed launchers from
+# runtime_types.sh: the supervisor, the case manager, the services, the antidote
+# receiver and the re-proof's engine and copies each run in their own type and
+# uid; the fixture sender runs under its own uid, 1009, in the operator's
+# administrative login type, which it needs to read the fixture tags, so it is
+# not confined by a type of its own). A secure capture refuses the image that
+# carries the trial-only test policy.
+#   sh fleet_capture_guest.sh <dir> denials
+#       The first unit of a secure capture only: run secpol_denials.sh (with
+#       secpol_probe) and keep its summary line in secpol_denials.log, which
+#       the seal then puts in the pack.
 #   sh fleet_capture_guest.sh <dir> origin
 #       The first unit: one real crash under the poison, then the door. The
 #       operator, on this unit, signs the case as the antidote (sequence 1) and
@@ -19,20 +31,33 @@
 #       Collect this unit's pack in fleet-pack/ and seal it with a key made on
 #       this unit for this run; prints the unit's public key. The private key
 #       stays on the guest. <record> is yes only for the run of record; the
-#       pack's unit.meta says which.
+#       pack's unit.meta says which, and which policy the unit ran under.
 # Each send of a tag is noted in the pack's unit.txt as
 # "send <tag>: ok|refused|lost: <the writer's own line>", which evidence/verify.py
-# counts. The re-proof runs item 3's clean-start engine, so this is the plain
-# image only.
+# counts.
 DIR=$1
 STEP=$2
 cd "$DIR" || exit 1
 . ./runtime_types.sh
-[ "$REPRIEVE_TYPED" = 0 ] || { echo 'the fleet capture runs on the plain image' >&2; exit 2; }
-SPOOL=$DIR/fleet-spool
+POLICY=${REPRIEVE_FLEET_POLICY:-}
+case "$POLICY" in
+    secure) want_typed=1 ;;
+    baseline) want_typed=0 ;;
+    *) echo 'set REPRIEVE_FLEET_POLICY to secure or baseline' >&2; exit 2 ;;
+esac
+[ "$REPRIEVE_TYPED" = "$want_typed" ] ||
+    { echo "the $POLICY fleet capture runs on the $POLICY image: the image marker says otherwise" >&2; exit 2; }
+[ "$REPRIEVE_TEST_POLICY" = 0 ] ||
+    { echo 'the fleet capture refuses the image with the trial-only test policy' >&2; exit 2; }
+SPOOL=${REPRIEVE_SPOOL_ROOT:-$DIR}/fleet-spool
 OPS=$DIR/fleet-op
 CARRY=$DIR/fleet-carry
 RX=$DIR/fleet-rx
+R_RX=
+if [ "$REPRIEVE_TYPED" = 1 ]; then
+    RX=/data/var/reprieve-fleet-rx
+    R_RX='on -T reprieve_antidote_t -u 1019:1010'
+fi
 PACK=$DIR/fleet-pack
 KEYS=$DIR/fleet-keys
 NOTES=$DIR/fleet-notes.txt
@@ -78,7 +103,7 @@ reset() {
 }
 
 start_sup() {
-    ./reprieved "$SPOOL" > fleet-sup.out 2>&1 < /dev/null &
+    $R_SUP ./reprieved $R_CASES "$SPOOL" > fleet-sup.out 2>&1 < /dev/null &
     SUP=$!
     k=0
     while { ! grep -q READY fleet-sup.out 2>/dev/null || [ ! -e /dev/reprieve/import ]; } && [ "$k" -lt 100 ]; do
@@ -96,7 +121,7 @@ stop_sup() {
 }
 
 start_svc() {
-    ./radio_rm ledger > fleet-radio.out 2>&1 < /dev/null &
+    $R_RADIO ./radio_rm ledger > fleet-radio.out 2>&1 < /dev/null &
     SVC=$!
     k=0
     while [ ! -e /dev/radio ] && [ "$k" -lt 100 ]; do sleep 0.05; k=$((k+1)); done
@@ -131,7 +156,7 @@ stop_svc() {
 # One tag to /dev/radio: ok, refused (the door), or lost (the service died
 # under it); the outcome and the writer's own line go into the notes.
 send_tag() { # $1 tag
-    out=$(./radio_rm_write "$1" -1 2>&1)
+    out=$($R_SEND ./radio_rm_write "$1" -1 2>&1)
     case "$out" in
         *"Bad message"*) r=refused ;;
         *wrote*) r=ok ;;
@@ -149,9 +174,29 @@ svc_wait() {
 
 note() { echo "$*" >> "$NOTES"; }
 
+# On the enforcing image the policy in force is immutable and not the empty
+# one: exactly one such line from secpol -Q, or the step stops before it does
+# anything.
+policy_check() {
+    [ "$POLICY" = secure ] || return 0
+    q=$(secpol -Q 2>&1) || die "secpol -Q failed: $q"
+    if [ "$(printf '%s\n' "$q" | wc -l | tr -d ' ')" = 1 ] &&
+        printf '%s\n' "$q" | grep -Eq '^policy id:[0-9a-fA-F]*[1-9a-fA-F][0-9a-fA-F]* \(immutable\)$'; then
+        check "an immutable enforcing policy is active" yes yes
+    else
+        die "the secure fleet capture needs an immutable enforcing policy with a non-zero id; secpol -Q says: $q"
+    fi
+}
+
+# What the re-proof could not do for want of a type or uid: its engine (1017)
+# logs to the supervisor's log, its copies (1020-1051) to the engine's own log.
+reprove_refusals() {
+    cat "$SPOOL/reprieved.log" "$SPOOL/repro.log" 2>/dev/null | grep -c 'type/uid not set'
+}
+
 # Take one antidote file with --from; prints the receiver's line for it.
 take() { # $1 antidote file
-    out=$(./reprieve-antidote receive -o "$RX/operators" -s "$RX/seq/state" --from "$1" 2>&1)
+    out=$($R_RX ./reprieve-antidote receive -o "$RX/operators" -s "$RX/seq/state" --from "$1" 2>&1)
     status=$?
     line=$(echo "$out" | grep '^  antidote ' | sed 's/^  antidote file [^:]*: //')
     note "take $(basename "$1"): $line (exit $status)"
@@ -161,6 +206,7 @@ take() { # $1 antidote file
 case "$STEP" in
 origin)
     [ ! -e "$SPOOL" ] || die "this unit already has a spool; every unit starts from a fresh boot"
+    policy_check
     reset
     rm -rf "$OPS" "$CARRY" "$NOTES"
     mkdir -p "$OPS" "$CARRY" || exit 1
@@ -202,17 +248,36 @@ origin)
     check "the operator's public key is on file" yes "$([ -s "$CARRY/operator.pub" ] && echo yes)"
     note "the operator signed case 0 as the antidote (sequence 1) and a harmless case (sequence 2)"
     rm -f "$OPS/ops.key"
-    chmod 644 "$CARRY"/*
+    chmod 755 "$CARRY" || exit 1
+    chmod 644 "$CARRY"/* || exit 1
+    ;;
+
+denials)
+    [ "$POLICY" = secure ] || die "the denial checks need the enforcing image"
+    policy_check
+    [ -s secpol_denials.sh ] && [ -s secpol_probe ] || die "no secpol_denials.sh and secpol_probe to run"
+    rm -f secpol_denials.log fleet-denials.out
+    sh ./secpol_denials.sh "$DIR" > fleet-denials.out 2>&1
+    status=$?
+    cat fleet-denials.out
+    # the script's own last line, as printed; it exits 0 only when every denial held
+    line=$(grep -E '^secpol denials: [0-9]+ passed, [0-9]+ failed$' fleet-denials.out | tail -1)
+    check "the denial checks pass" 0 "$status"
+    check "  and print their one summary line" 1 "$(printf '%s' "$line" | grep -c .)"
+    if [ "$fails" -eq 0 ]; then printf '%s\n' "$line" > secpol_denials.log || exit 1; fi
     ;;
 
 receive)
+    policy_check
     [ ! -e "$SPOOL" ] || die "this unit already has a spool; every unit starts from a fresh boot"
     [ -s "$CARRY/antidote.ad" ] && [ -s "$CARRY/operator.pub" ] || die "no antidote and operator key to take"
     if [ "$3" = harmless ]; then [ -s "$CARRY/harmless.ad" ] || die "no harmless case to offer"; fi
     reset
     rm -rf "$RX" "$NOTES"
     mkdir -p "$RX/seq" || exit 1
-    chmod 700 "$RX" || exit 1
+    # the receiver's own files belong to its uid; the carried files are for anyone to read
+    if [ "$REPRIEVE_TYPED" = 1 ]; then chown 1019:1010 "$RX" "$RX/seq" || exit 1; fi
+    chmod 700 "$RX" "$RX/seq" || exit 1
     note "role: receiver. reprieved and /dev/radio (radio_rm ledger) on a fresh boot"
 
     echo "== receiver: the antidote from a file, re-proved on this unit"
@@ -220,6 +285,8 @@ receive)
     start_svc
     check "a good tag is served" ok "$(send_tag good.id3)"
     printf 'ops %s active\n' "$(cat "$CARRY/operator.pub")" > "$RX/operators" || exit 1
+    if [ "$REPRIEVE_TYPED" = 1 ]; then chown 1019:1010 "$RX/operators" || exit 1; fi
+    chmod 644 "$RX/operators" || exit 1
     target=$(awk '/^target-sha256: /{print $2; exit}' "$CARRY/antidote.ad")
     check "the antidote is taken from the file" \
         "stored: operator ops sequence 1 target $(echo "$target" | cut -c1-16), IMPORTED, UNPROVEN, not armed (exit 0)" \
@@ -230,6 +297,11 @@ receive)
     check "  it is armed" "import IMPORTED, PROVEN yes" \
         "$(field /dev/reprieve/cases/0 origin) $(field /dev/reprieve/cases/0 status) $(field /dev/reprieve/cases/0 armed)"
     note "case 0: $(field /dev/reprieve/cases/0 status), verdict $(field /dev/reprieve/cases/0 verdict) $(field /dev/reprieve/cases/0 crashes), armed $(field /dev/reprieve/cases/0 armed)"
+    if [ "$POLICY" = secure ]; then
+        # the re-proof spawns its engine (uid 1017) and copies (1020-1051) in their
+        # own types; if they could not be set it is left unproven and says so
+        check "  the re-proof was not refused its type and uid (1017, 1020-1051)" 0 "$(reprove_refusals)"
+    fi
 
     echo "-- the poison arrives"
     check "the poison: refused, no death" refused "$(send_tag poison.id3)"
@@ -249,6 +321,9 @@ receive)
             "$(field /dev/reprieve/cases/1 origin) $(field /dev/reprieve/cases/1 status) $(field /dev/reprieve/cases/1 armed)"
         check "  its request is the exact harmless tag" same "$(cmp -s "$SPOOL/case-1.bin" good.id3 && echo same)"
         note "case 1: $(field /dev/reprieve/cases/1 status), verdict $(field /dev/reprieve/cases/1 verdict) $(field /dev/reprieve/cases/1 crashes), armed $(field /dev/reprieve/cases/1 armed)"
+        if [ "$POLICY" = secure ]; then
+            check "  the second re-proof was not refused its type and uid either" 0 "$(reprove_refusals)"
+        fi
         check "the harmless tag is still served" ok "$(send_tag good.id3)"
         check "the poison is still refused" refused "$(send_tag poison.id3)"
         want=2
@@ -268,6 +343,7 @@ seal)
     case "$UNIT" in unit-[a-z]) ;; *) die "a unit is named unit-a to unit-z" ;; esac
     case "$ORDER" in [1-9]|[1-9][0-9]) ;; *) die "an order is 1 to 99" ;; esac
     case "$RECORD" in yes|no) ;; *) die "record is yes or no" ;; esac
+    policy_check
     [ -s "$CLOG" ] || die "no campaign log to seal"
     [ -s campaign-sends.txt ] || die "no campaign sends to seal"
     [ -s campaign-reprieved.log ] && [ -z "$(tail -c 1 campaign-reprieved.log)" ] ||
@@ -278,8 +354,8 @@ seal)
     if [ -e "$SPOOL/case-0.meta" ] && [ "$(field "$SPOOL/case-0.meta" origin)" = local ]; then role=origin; else role=receiver; fi
     harmless=no
     [ "$role" = receiver ] && [ -e "$SPOOL/case-1.meta" ] && harmless=yes
-    printf 'reprieve-fleet-unit: 1\nunit: %s\norder: %s\nrole: %s\nharmless: %s\nrecord: %s\n' \
-        "$UNIT" "$ORDER" "$role" "$harmless" "$RECORD" > "$PACK/unit.meta"
+    printf 'reprieve-fleet-unit: 1\nunit: %s\norder: %s\nrole: %s\nharmless: %s\nrecord: %s\npolicy: %s\n' \
+        "$UNIT" "$ORDER" "$role" "$harmless" "$RECORD" "$POLICY" > "$PACK/unit.meta"
     cp "$NOTES" "$PACK/unit.txt" || exit 1
     [ -z "$(tail -c 1 "$SPOOL/reprieved.log")" ] || die "the supervisor's log ends mid-line"
     cp "$SPOOL/reprieved.log" "$PACK/reprieved.log" || exit 1
@@ -295,6 +371,11 @@ seal)
         cp "$OPS/poison.case" "$PACK/export.case" &&
         cp "$CARRY/harmless.ad" "$PACK/harmless.ad" || exit 1
         files="unit.meta unit.txt reprieved.log campaign.txt campaign.log antidote.ad case.meta request.bin export.case harmless.ad"
+        if [ "$POLICY" = secure ]; then
+            [ -s secpol_denials.log ] || die "no secpol_denials.log to seal"
+            cp secpol_denials.log "$PACK/secpol_denials.log" || exit 1
+            files="$files secpol_denials.log"
+        fi
     else
         cp "$RX/operators" "$PACK/operators" &&
         cp "$SPOOL/case-0.meta" "$PACK/received.meta" &&
@@ -314,7 +395,7 @@ seal)
     ;;
 
 *)
-    die "unknown step $STEP (origin|receive|seal)"
+    die "unknown step $STEP (denials|origin|receive|seal)"
     ;;
 esac
 echo "== fleet $STEP: $fails failed"

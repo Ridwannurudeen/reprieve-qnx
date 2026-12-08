@@ -802,19 +802,19 @@ or is answered by a server other than the copy (`UNDRIVEN`, an honest "could not
 by the report). With
 `-min`, a FATAL ALONE request is delta-debugged to the smallest
 still-crashing input the bounded search finds and written to
-`<request.bin>.min`. It runs in its own process, so it never stalls the
+`<request.bin>.min`. It runs in its own process, so it does not hold the
 supervisor's dumper slot. Each copy is started as `<exe> dev=<path> nodoor`:
 it mounts a private device so it never touches the live `/dev/radio`, and it
 does not consult the door, so a request already armed still reaches the parse
 path (see `victim/radio_rm.c`, `dev=<path>` and `nodoor`). A service that is
 re-proved must accept both words.
 
-What this is for: an imported case (item 5) is armed only after a FATAL ALONE
+What this is for: an imported case is armed only after a FATAL ALONE
 re-proof on this machine, and a fixed build's refusal can be said to retire only
 once a re-proof shows the request no longer crashes it. The import path in
 `reprieved` starts `reprieve-repro` for each new import and arms the case on the
 reported verdict; the engine stays independent of the supervisor and reports its
-verdict back by message, so it never stalls the dumper slot. Re-proofs run one
+verdict back by message, so it does not hold the dumper slot. Re-proofs run one
 at a time, in import order, and each copy gets its own uid from a reserved
 range, cycling within one engine. A copy left alive by a dead re-proof or a
 supervisor restart is not fresh against the next re-proof's copies, so the
@@ -839,7 +839,7 @@ unspawnable binary, a copy whose device name it does not serve, a copy that
 hangs in its parse (the write times out), a copy killed by a non-fault
 signal, and a copy that answers the write with an error and keeps serving
 (reaped, no live stub left), each left UNPROVEN honestly (every clean start
-undriven), never a fabricated verdict. Counts stay private.
+undriven), never a fabricated verdict.
 
 ## The door (refusal at the door)
 

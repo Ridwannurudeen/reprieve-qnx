@@ -42,18 +42,20 @@ N=$2
 SEED=
 cd "$DIR" || exit 1
 . ./runtime_types.sh
-if [ "$REPRIEVE_TYPED" = 1 ]; then
-  echo 'campaign trials run on the plain image only' >&2
-  exit 2
-fi
 case "$N" in ''|*[!0-9]*|0) echo 'usage: sh campaign_trials.sh <dir> <n> [armed <spool>], n >= 1' >&2; exit 2 ;; esac
 if [ $# -gt 2 ]; then
   [ $# = 4 ] && [ "$3" = armed ] && [ -d "$4" ] ||
     { echo 'usage: sh campaign_trials.sh <dir> <n> [armed <spool>], n >= 1' >&2; exit 2; }
   SEED=$4
 fi
-ensure_stock_dumper || exit 1
-SPOOL=$DIR/reprieve-campaign
+# On an enforcing image only the armed arm runs: the other arms start no
+# supervisor, or the stock dumper, under the typed uids.
+if [ "$REPRIEVE_TYPED" = 1 ] && [ -z "$SEED" ]; then
+  echo 'on an enforcing image the campaign runs only its armed arm' >&2
+  exit 2
+fi
+[ "$REPRIEVE_TYPED" = 1 ] || ensure_stock_dumper || exit 1
+SPOOL=${REPRIEVE_SPOOL_ROOT:-$DIR}/reprieve-campaign
 LOG=$SPOOL/reprieved.log
 DUMPS=/data/var/dumper
 DISK_MAX_KB=1024
@@ -145,7 +147,10 @@ arm() { # $1 name, $2 sup/nosup, rest: radio_rm arguments
   rm -rf "$SPOOL" stop exits.log radio_rm.out "$HOLDLOG" "$SENDS" reprieved.out campaign-sends.txt campaign-reprieved.log
   extra=
   if [ $name = armed ]; then
-    cp -R "$SEED" "$SPOOL" || exit 1
+    # modes and owners kept: on an enforcing image the case manager (uid 1011,
+    # group 1010) appends to the log through the group-write bit
+    cp -Rp "$SEED" "$SPOOL" || exit 1
+    if [ "$REPRIEVE_TYPED" = 1 ]; then chown -R 1010:1010 "$SPOOL" || exit 1; fi
     deaths0=$(deaths)
     # what the supervisor's load_one re-arms: each armed record's request, and
     # its minimised form when the record binds one
@@ -153,7 +158,9 @@ arm() { # $1 name, $2 sup/nosup, rest: radio_rm arguments
     for m in "$SPOOL"/case-*.meta; do
       [ -e "$m" ] && grep -qx 'armed: yes' "$m" || continue
       armed_cases=$((armed_cases+1)); want_rearmed=$((want_rearmed+1))
-      grep -q '^minimised-sha256: ' "$m" && want_rearmed=$((want_rearmed+1))
+      # the minimised form is its own entry only when it differs from the request
+      req=$(sed -n 's/^request-sha256: //p' "$m"); min=$(sed -n 's/^minimised-sha256: //p' "$m")
+      if [ -n "$min" ] && [ "$min" != "$req" ]; then want_rearmed=$((want_rearmed+1)); fi
     done
   fi
   cores0=$(ls $DUMPS | wc -l | tr -d ' ')

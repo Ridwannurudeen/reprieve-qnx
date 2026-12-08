@@ -770,7 +770,7 @@ def check_sends(text, role, expected, where, notes):
     return len(poison), lost
 
 
-def check_campaign(text, trial_log, log, role, target, where):
+def check_campaign(text, trial_log, log, role, target, where, rearm_entries=None):
     """The unit's campaign on its own armed case, recounted from its every send
     (campaign.txt) and from what the campaign's restarted supervisor added to a
     copy of the unit's log (campaign.log): every poison refused at the door, no
@@ -821,10 +821,19 @@ def check_campaign(text, trial_log, log, role, target, where):
     # re-arms the door from its records. The origin's spool holds its own crash's
     # case (cases_before counts that crash's fault line), armed on the request:
     # one entry. A receiver's holds the antidote it re-proved, armed on the
-    # request and its minimised form: two entries; a declined case adds none.
+    # request and its minimised form: two entries, or one when the minimised
+    # form is the request itself; a declined case adds none. The supervisor
+    # that wrote the committed placeholder packs counted two entries even then,
+    # so the caller allows both counts for an unshrunk receiver of such a pack
+    # (no policy pinned, not the run of record), and one count only otherwise.
     # cases is the fault lines in the log after the campaign: no new one.
     origin = role == "origin"
-    rearmed = 1 if origin else 2
+    entries = rearm_entries or ((1,) if origin else (2,))
+    require(
+        counts["rearmed"] in [str(e) for e in entries],
+        f"{where}campaign.txt: rearmed={counts['rearmed']}, expected {' or '.join(map(str, entries))}",
+    )
+    rearmed = int(counts["rearmed"])
     for key, want in (
         ("arm", "armed"),
         ("n", n),
@@ -840,7 +849,6 @@ def check_campaign(text, trial_log, log, role, target, where):
         ("cases_before", 1 if origin else 0),
         ("cases", 1 if origin else 0),
         ("armed_cases", 1),
-        ("rearmed", rearmed),
         ("same_pid", "yes"),
         ("holder_restarts", 0),
         ("service_runs", 1),
@@ -1028,7 +1036,12 @@ def verify_fleet(fleet, roster, operators, pins, say=print, units=None, n=None, 
             files = DECLINER_FILES
         else:
             files = RECEIVER_FILES
-        if pinned_run.get("policy") == "secure" and u == "unit-a":
+        if pinned_run.get("policy") == "secure" and unit["role"] == "origin":
+            # the denial checks run on the first unit, unit-a, and nowhere else
+            require(
+                u == "unit-a",
+                f"{where}unit.meta: the origin of a secure run is unit-a",
+            )
             files += ("secpol_denials.log",)
         signer, data = check_signed(fleet / u, keys, files, where)
         if "secpol_denials.log" in data:
@@ -1044,6 +1057,20 @@ def verify_fleet(fleet, roster, operators, pins, say=print, units=None, n=None, 
         require(unit["unit"] == u, f"{where}unit.meta: names {unit['unit']}")
         fleet_units[u] = (unit, data)
     say(f"PASS  {len(names)} packs, each sealed by its own unit's active pinned key")
+    if "policy" in pinned_run:
+        if pinned_run["policy"] == "secure":
+            require(
+                "unit-a" in fleet_units
+                and fleet_units["unit-a"][0]["role"] == "origin"
+                and "secpol_denials.log" in fleet_units["unit-a"][1],
+                "secure policy: no unit-a denial evidence",
+            )
+            say(
+                "PASS  policy: secure, in the pins and in every unit.meta; unit-a's signed "
+                "secpol_denials.log reads 'secpol denials: 20 passed, 0 failed'"
+            )
+        else:
+            say("PASS  policy: baseline, in the pins and in every unit.meta")
     marks = sorted({fleet_units[u][0]["record"] for u in names})
     require(len(marks) == 1, "the units disagree on whether this is the run of record")
     record = marks[0] == "yes"
@@ -1114,6 +1141,8 @@ def verify_fleet(fleet, roster, operators, pins, say=print, units=None, n=None, 
     )
     require(hrequest != request, "harmless.ad: its request is the poison's")
 
+    legacy_packs = "policy" not in pinned_run and not pinned_run["record"]
+    rearmed_seen = {}
     exposures = crashes = 0
     unit_reports = []
     for u in order:
@@ -1199,6 +1228,23 @@ def verify_fleet(fleet, roster, operators, pins, say=print, units=None, n=None, 
             say(
                 f"PASS  {u}: the signed harmless case re-proved NOT REPRODUCED (0/3) and was declined"
             )
+        # The entries the unit's supervisor re-armed from its spool, from this
+        # unit's own records: the origin arms its request; a receiver arms its
+        # request, and its minimised form only when that differs from the request.
+        # Only a legacy pack (no policy pinned, not the run of record) may count
+        # the minimised form twice when it is the request itself.
+        entries = (1,)
+        shrunk = None
+        if unit["role"] == "receiver":
+            held = parse_meta(data["received.meta"], f"{where}received.meta")
+            shrunk = (
+                held.get("minimised-sha256") is not None
+                and held.get("minimised-sha256") != held.get("request-sha256")
+            )
+            if shrunk:
+                entries = (2,)
+            elif legacy_packs:
+                entries = (1, 2)
         cn = check_campaign(
             data["campaign.txt"],
             data["reprieved.log"],
@@ -1206,7 +1252,19 @@ def verify_fleet(fleet, roster, operators, pins, say=print, units=None, n=None, 
             unit["role"],
             target,
             where,
+            entries,
         )
+        if shrunk is not None:
+            # every receiver that minimised (or did not) re-arms the same count
+            count = int(
+                re.search(rb" rearmed=([0-9]+)(?: |\n)", data["campaign.txt"]).group(1)
+            )
+            require(
+                rearmed_seen.setdefault(shrunk, (u, count))[1] == count,
+                f"{where}campaign.txt: rearmed={count}, but {rearmed_seen[shrunk][0]}'s "
+                f"is {rearmed_seen[shrunk][1]}, for a receiver whose minimised form "
+                f"{'differs from' if shrunk else 'is'} the request",
+            )
         if u == origin:
             require(n is None or cn == n, f"n={cn}, not the {n} expected")
             first_n = cn

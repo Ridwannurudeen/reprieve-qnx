@@ -941,6 +941,29 @@ class FleetTests(unittest.TestCase):
             counts["denials"], {"unit": "unit-a", "passed": 20, "failed": 0}
         )
 
+    def test_policy_is_printed_when_pinned(self):
+        for policy, fragment in (
+            ("secure", "policy: secure"),
+            ("baseline", "policy: baseline"),
+        ):
+            with self.subTest(policy=policy):
+                self.fleet_of(policy=policy)
+                lines = []
+                self.fleet.write()
+                verify.verify_fleet(
+                    self.fleet.dir,
+                    self.fleet.roster,
+                    self.fleet.operators,
+                    self.fleet.pins_path,
+                    say=lines.append,
+                )
+                printed = [line for line in lines if fragment in line]
+                self.assertEqual(len(printed), 1)
+                self.assertEqual(
+                    "secpol denials: 20 passed, 0 failed" in printed[0],
+                    policy == "secure",
+                )
+
     def test_baseline_policy_verifies_without_denials(self):
         self.fleet_of(policy="baseline")
         counts = self.verdict()
@@ -2227,6 +2250,103 @@ class FleetTests(unittest.TestCase):
             Fleet.N, cases=1, cases_before=1
         )
         self.refused("unit-a/campaign.txt: rearmed=2, expected 1")
+
+    def unshrunk_receiver(self, unit, rearmed):
+        """unit's re-proof minimised nothing: its minimised bytes are the request."""
+        pack = self.fleet.packs[unit]
+        pack["minimised.bin"] = REQUEST
+        meta = pack["received.meta"].decode()
+        meta = meta.replace(
+            f"minimised-bytes: {len(MINIMISED)}", f"minimised-bytes: {len(REQUEST)}"
+        ).replace(
+            "minimised-sha256: " + hashlib.sha256(MINIMISED).hexdigest(),
+            "minimised-sha256: " + hashlib.sha256(REQUEST).hexdigest(),
+        )
+        pack["received.meta"] = meta.encode()
+        pack["campaign.txt"] = campaign_of(Fleet.N, rearmed=rearmed)
+        pack["campaign.log"] = pack["campaign.log"].replace(
+            b"  spool: 2 case(s) re-armed", f"  spool: {rearmed} case(s) re-armed".encode()
+        )
+
+    def test_legacy_unshrunk_receiver_may_rearm_one_entry_or_two(self):
+        # no policy pinned and not the run of record: the placeholder packs'
+        # older supervisor counted the request twice when nothing shrank
+        for rearmed in (1, 2):
+            with self.subTest(rearmed=rearmed):
+                self.setUp()
+                self.unshrunk_receiver("unit-c", rearmed)
+                self.verdict()
+
+    def test_pinned_policy_unshrunk_receiver_must_rearm_one_entry(self):
+        for policy in ("baseline", "secure"):
+            with self.subTest(policy=policy):
+                self.fleet_of(policy=policy)
+                self.unshrunk_receiver("unit-c", 1)
+                self.verdict()
+                self.fleet_of(policy=policy)
+                self.unshrunk_receiver("unit-c", 2)
+                self.refused("unit-c/campaign.txt: rearmed=2, expected 1")
+
+    def test_run_of_record_unshrunk_receiver_must_rearm_one_entry(self):
+        def of_record(rearmed):
+            self.fleet_of()
+            for files in self.fleet.packs.values():
+                files["unit.meta"] = files["unit.meta"].replace(
+                    b"record: no", b"record: yes"
+                )
+            self.fleet.pin_changes["record"] = True
+            self.unshrunk_receiver("unit-c", rearmed)
+
+        of_record(1)
+        self.verdict()
+        of_record(2)
+        self.refused("unit-c/campaign.txt: rearmed=2, expected 1")
+
+    def test_receivers_must_agree_on_the_rearmed_count(self):
+        # legacy packs allow either count for an unshrunk receiver, but the same
+        # one for every unshrunk receiver of the fleet
+        self.fleet_of(units=4)
+        self.unshrunk_receiver("unit-c", 1)
+        self.unshrunk_receiver("unit-d", 2)
+        self.refused("unit-d/campaign.txt: rearmed=2, but unit-c's is 1")
+        self.fleet_of(units=4)
+        self.unshrunk_receiver("unit-c", 2)
+        self.unshrunk_receiver("unit-d", 2)
+        self.verdict()
+
+    def test_secure_policy_without_unit_a_refused_and_no_pass_line(self):
+        self.fleet_of(policy="secure")
+        fleet = self.fleet
+        fleet.keys["unit-x"] = fleet.keys.pop("unit-a")
+        fleet.signers["unit-x"] = fleet.signers.pop("unit-a")
+        fleet.packs["unit-x"] = fleet.packs.pop("unit-a")
+        fleet.packs["unit-x"]["unit.meta"] = fleet.packs["unit-x"]["unit.meta"].replace(
+            b"unit: unit-a", b"unit: unit-x"
+        )
+        fleet.roster_text = fleet.roster_text.replace("unit-a ", "unit-x ")
+        lines = []
+        fleet.write()
+        with self.assertRaises(verify.Refused) as caught:
+            verify.verify_fleet(
+                fleet.dir,
+                fleet.roster,
+                fleet.operators,
+                fleet.pins_path,
+                say=lines.append,
+            )
+        self.assertIn("the origin of a secure run is unit-a", str(caught.exception))
+        self.assertEqual([line for line in lines if "policy: secure" in line], [])
+
+    def test_shrunk_receiver_must_rearm_both_entries(self):
+        self.fleet.packs["unit-c"]["campaign.txt"] = campaign_of(Fleet.N, rearmed=1)
+        self.fleet.packs["unit-c"]["campaign.log"] = self.fleet.packs["unit-c"][
+            "campaign.log"
+        ].replace(b"  spool: 2 case(s) re-armed", b"  spool: 1 case(s) re-armed")
+        self.refused("unit-c/campaign.txt: rearmed=1, expected 2")
+
+    def test_unshrunk_receiver_rearming_three_refused(self):
+        self.unshrunk_receiver("unit-c", 3)
+        self.refused("unit-c/campaign.txt: rearmed=3, expected 1 or 2")
 
     def test_campaign_armed_cases_not_one(self):
         self.fleet.packs["unit-b"]["campaign.txt"] = campaign_of(

@@ -33,6 +33,8 @@ STUB
         run_stale_copy_trials run_queue_liveness_trials build_secpol_image build_antidote build_stack; do
         printf '#!/bin/bash\nexec outcome %s${1:+-$1}\n' "$s" > "$T/src/build/$s.sh"
     done
+    # the image runner also records the mode it was asked for
+    printf '#!/bin/bash\necho "$1 ${2:-}" >> "%s/modes"\nexec outcome build_secpol_image${1:+-$1}\n' "$T" > "$T/src/build/build_secpol_image.sh"
     cat > "$T/bin/ssh" <<STUB
 #!/bin/bash
 cmd=\${@: -1}
@@ -46,6 +48,7 @@ case "\$cmd" in
     *twoboot_trials.sh*) exec outcome "twoboot-\${cmd##* }" ;;
     *campaign_trials.sh*) outcome campaign-round > /dev/null || exit 1; cat "$T/campaign-round.out" 2>/dev/null ;;
     *ensure_stock_dumper*) exec outcome dumper-start ;;
+    *'fleet_capture_guest.sh'*' denials') exec outcome fleet-denials ;;
     *'fleet_capture_guest.sh'*' origin') exec outcome fleet-origin ;;
     *'fleet_capture_guest.sh'*' receive harmless') exec outcome fleet-receive-harmless ;;
     *'fleet_capture_guest.sh'*' receive ') exec outcome fleet-receive ;;
@@ -272,7 +275,7 @@ check "ledger route names no sender" 0 "$(rcons ledger unknown)"
 check "ledger route never names a sender" 1 "$(rcons ledger 0)"
 check "no route is not a sender classification" 0 "$(rcons none unknown)"
 
-echo "== run_campaign.sh: the summary host test (test_run_campaign.sh, NIT 9)"
+echo "== run_campaign.sh: the summary host test (test_run_campaign.sh)"
 OUT=$(bash "$SRC/build/test_run_campaign.sh" 2>&1); rc=$?
 printf '%s\n' "$OUT"
 check "test_run_campaign.sh: all its checks pass" 0 "$rc"
@@ -329,6 +332,47 @@ check "  and fails when startup fails" 1 "$RC"
 check "  before any arm" 0 "$(grep -c '^== arm ' "$D/out")"
 rm -rf "$D"
 
+echo "== campaign_trials.sh: the enforcing image runs only the armed arm and never touches the stock dumper"
+D=$(mktemp -d)
+cp "$SRC/build/campaign_trials.sh" "$D/"
+cat > "$D/runtime_types.sh" <<STUB
+#!/bin/sh
+REPRIEVE_TYPED=1
+REPRIEVE_SPOOL_ROOT=$D
+ensure_stock_dumper() { echo startup > "$D/checked"; return 0; }
+STUB
+sh "$D/campaign_trials.sh" "$D" 5 > "$D/out" 2>&1; RC=$?
+check "typed image, no armed arm: refused" "2 1" "$RC $(grep -c 'runs only its armed arm' "$D/out")"
+check "  without any dumper check" 0 "$(ls "$D" | grep -c '^checked$')"
+mkdir "$D/seed"
+(cd "$D" && timeout 60 sh "$D/campaign_trials.sh" "$D" 5 armed "$D/seed" > "$D/out2" 2>&1)
+check "typed image, armed arm: no dumper check either" 0 "$(ls "$D" | grep -c '^checked$')"
+rm -rf "$D"
+
+echo "== campaign_trials.sh: the re-armed count follows each armed case's request and minimised hashes"
+D=$(mktemp -d)
+rearm_count() { # $1 the spool; prints "armed_cases want_rearmed"
+    SPOOL=$1
+    eval "$(sed -n '/armed_cases=0; want_rearmed=0/,/^    done$/p' "$SRC/build/campaign_trials.sh")"
+    echo "$armed_cases $want_rearmed"
+}
+meta() { # $1 file, rest: lines
+    f=$1; shift; printf '%s\n' "$@" > "$f"
+}
+mkdir "$D/a" "$D/b" "$D/c" "$D/d" "$D/e"
+meta "$D/a/case-0.meta" 'armed: yes' 'request-sha256: aa' 'minimised-sha256: bb'
+meta "$D/b/case-0.meta" 'armed: yes' 'request-sha256: aa' 'minimised-sha256: aa'
+meta "$D/c/case-0.meta" 'armed: yes' 'request-sha256: aa'
+meta "$D/d/case-0.meta" 'armed: no' 'request-sha256: aa' 'minimised-sha256: bb'
+meta "$D/e/case-0.meta" 'armed: yes' 'request-sha256: aa' 'minimised-sha256: bb'
+meta "$D/e/case-1.meta" 'armed: no' 'request-sha256: cc'
+check "a minimised form that differs is a second entry" "1 2" "$(rearm_count "$D/a")"
+check "a minimised form equal to the request is not" "1 1" "$(rearm_count "$D/b")"
+check "no minimised form: one entry" "1 1" "$(rearm_count "$D/c")"
+check "an unarmed case counts for nothing" "0 0" "$(rearm_count "$D/d")"
+check "a declined case beside an armed one adds none" "1 2" "$(rearm_count "$D/e")"
+rm -rf "$D"
+
 echo "== stock dumper startup regressions"
 bash "$SRC/build/test_stock_dumper.sh"; RC=$?
 check "stock dumper startup tests pass" 0 "$RC"
@@ -345,8 +389,11 @@ ftree() {
     : > "$T/home/qnx800/qnxsdp-env.sh"
     : > "$T/src/tools/evidence_sign.c"
     printf '%040d\n' 0 > "$T/src/build/COMMIT"
+    FMODE=baseline
     echo '== campaign n=5: 0 failed' > "$T/campaign-round.out"
     printf '#!/bin/bash\nexec outcome qcc\n' > "$T/bin/qcc"
+    # the antidote build leaves the denial probe in the work directory
+    printf '#!/bin/bash\necho probe > "$REPRIEVE_WORK/secpol_probe"\nexec outcome build_antidote\n' > "$T/src/build/build_antidote.sh"
     chmod +x "$T/bin/qcc"
     cat > "$T/src/evidence/verify.py" <<STUB
 import sys
@@ -357,7 +404,8 @@ STUB
 }
 
 frunner() { # rest: run_fleet_capture.sh's arguments; sets OUT and RC
-    OUT=$(cd "$T" && PATH="$T/bin:$PATH" HOME="$T/home" REPRIEVE_WORK="$T/work" REPRIEVE_GUEST_PORT=2237 \
+    OUT=$(cd "$T" && env ${FMODE:+REPRIEVE_FLEET_MODE=$FMODE} PATH="$T/bin:$PATH" HOME="$T/home" \
+        REPRIEVE_WORK="$T/work" REPRIEVE_GUEST_PORT=2237 \
         bash "$T/src/build/run_fleet_capture.sh" "$@" 2>&1)
     RC=$?
 }
@@ -390,7 +438,7 @@ check "  the pins hold the operator key file's digest" \
 check "  the pins hold the commit the export was archived from" \
     "0000000000000000000000000000000000000000" "$(pin commit)"
 check "  the verifier is given the pins, the units and n" 1 \
-    "$(grep -c -- "--pins $T/src/evidence/runs/fleet/fleet-pins.json --units 3 --n 5$" "$T/verify-args")"
+    "$(grep -c -- "--pins $T/src/evidence/runs/fleet/fleet-pins.json --units 3 --n 5 --json " "$T/verify-args")"
 rm -rf "$T"
 
 ZERO=0000000000000000000000000000000000000000
@@ -458,6 +506,125 @@ check "the same export is refused for the run of record" 1 "$([ "$RC" -ne 0 ] &&
 check "  before any image is built" 0 "$(called build_secpol_image-build)"
 rm -rf "$T"
 
+echo "== run_fleet_capture.sh: the enforcing (secure) fleet is the default; baseline stays selectable"
+SECPOL='policy id:7c21e9a4 (immutable)'
+modes_all() { # $1 mode: how many image runs were asked for another mode
+    grep -vc " $1\$" "$T/modes"
+}
+ftree
+unset FMODE
+echo "$SECPOL" > "$T/policy"
+frunner 3 5
+check "no mode given, 3 units: the secure run passes" 0 "$RC"
+check "  every image is built, booted and stopped as secure (3 x 3 + the final stop)" "10 0" \
+    "$(wc -l < "$T/modes" | tr -d ' ') $(modes_all secure)"
+check "  the denial checks run once, on unit-a" 1 "$(called fleet-denials)"
+check "  their script and probe go to the guest once" "1 1" \
+    "$(grep -c 'scp-to-guest .*secpol_denials.sh$' "$T/calls") $(grep -c 'scp-to-guest secpol_probe$' "$T/calls")"
+check "  every unit is sealed under the secure policy" "3 3" \
+    "$(wc -l < "$T/seals") $(grep -c 'REPRIEVE_FLEET_POLICY=secure ' "$T/seals")"
+check "  the pins name the secure policy" secure "$(pin policy)"
+check "  the verifier also writes the offline report beside the packs" 1 \
+    "$(grep -c -- "--json $T/src/evidence/runs/fleet/packs/fleet-report.json --report-js $T/src/evidence/runs/fleet/packs/fleet-report.js\$" "$T/verify-args")"
+rm -rf "$T"
+
+for bad in 'policy id:0' 'policy id:0 (immutable)' 'policy id:00000000 (immutable)' 'policy id:7c21e9a4' '' \
+    "$(printf 'extra line\npolicy id:7c21e9a4 (immutable)')" "$(printf 'policy id:7c21e9a4 (immutable)\npolicy id:0')"; do
+    ftree
+    unset FMODE
+    echo "$bad" > "$T/policy"
+    frunner 3 5
+    check "secure with '$bad' active: the run fails closed" 1 "$([ "$RC" -ne 0 ] && echo 1 || echo 0)"
+    check "  it says the policy is not an enforcing one" 1 "$(said 'unit-a: the secure fleet capture requires an immutable enforcing policy')"
+    check "  before the denial checks or the origin run" "0 0" "$(called fleet-denials) $(called fleet-origin)"
+    check "  and only the one image is built, booted and stopped" "build boot stop" "$(images)"
+    rm -rf "$T"
+done
+
+ftree
+frunner 2 5
+check "baseline, 2 units: passes, on the plain image only (2 x 3 + the final stop)" "0 7 0" \
+    "$RC $(grep -c ' baseline$' "$T/modes" | tr -d ' ') $(modes_all baseline)"
+check "  no denial checks and no probe" "0 0" "$(called fleet-denials) $(grep -c 'secpol_probe' "$T/calls")"
+check "  the pins name the baseline policy" baseline "$(pin policy)"
+rm -rf "$T"
+
+ftree
+unset FMODE
+echo "$SECPOL" > "$T/policy"
+frunner 26 2
+check "26 units, secure: passes" 0 "$RC"
+check "  unit-a to unit-z are sealed and pinned, in order" "26 unit-z 26" \
+    "$(wc -l < "$T/seals") $(tail -1 "$T/src/evidence/runs/fleet/packs/roster" | cut -d' ' -f1) $(pin units | grep -o 'unit-' | wc -l)"
+check "  exposures 2 + 2 + 24 + 26n" 80 "$(pin exposures)"
+rm -rf "$T"
+
+for units in 1 27 100; do
+    ftree
+    frunner "$units" 5
+    check "$units units is refused" 2 "$RC"
+    check "  before any image is built" 0 "$(called build_secpol_image-build)"
+    rm -rf "$T"
+done
+
+ftree
+FMODE=maybe
+frunner 3 5
+check "a mode other than secure or baseline is refused" 2 "$RC"
+check "  before any image is built" 0 "$(called build_secpol_image-build)"
+rm -rf "$T"
+
+echo "== fleet_capture_guest.sh: the policy it is told must be the image it runs on"
+G=$(mktemp -d)
+cp "$SRC/build/fleet_capture_guest.sh" "$SRC/build/runtime_types.sh" "$G/"
+guestrun() { # $1 policy (empty for none); sets OUT and RC
+    OUT=$(cd "$G" && env ${1:+REPRIEVE_FLEET_POLICY=$1} sh fleet_capture_guest.sh "$G" origin 2>&1)
+    RC=$?
+}
+guestrun ""
+check "no policy named: refused" "2 1" "$RC $(said 'set REPRIEVE_FLEET_POLICY to secure or baseline')"
+guestrun maybe
+check "an unknown policy: refused" 2 "$RC"
+guestrun secure
+check "secure on an image without the marker: refused" "2 1" "$RC $(said 'secure fleet capture runs on the secure image')"
+: > "$G/.reprieve-typed"
+guestrun baseline
+check "baseline on an enforcing image: refused" "2 1" "$RC $(said 'baseline fleet capture runs on the baseline image')"
+guestrun secure
+check "secure on an enforcing image passes the policy gate" 0 "$(said 'fleet capture runs on the')"
+rm -rf "$G"
+
+echo "== fleet_capture_guest.sh: direct invocation fails closed"
+G=$(mktemp -d)
+mkdir "$G/bin"
+cp "$SRC/build/fleet_capture_guest.sh" "$SRC/build/runtime_types.sh" "$G/"
+printf '#!/bin/sh\ncat "%s/secpol.out"\n' "$G" > "$G/bin/secpol"
+chmod +x "$G/bin/secpol"
+: > "$G/.reprieve-typed"
+gstep() { # $1 policy line(s) secpol -Q prints, rest: the step and its arguments; sets OUT and RC
+    printf '%s\n' "$1" > "$G/secpol.out"
+    shift
+    OUT=$(cd "$G" && env REPRIEVE_FLEET_POLICY=secure PATH="$G/bin:$PATH" sh fleet_capture_guest.sh "$G" "$@" 2>&1)
+    RC=$?
+}
+for bad in 'policy id:0 (immutable)' 'policy id:7c21e9a4' "$(printf 'noise\npolicy id:7c21e9a4 (immutable)')"; do
+    for step in "denials" "origin" "receive" "seal unit-a 1 none no"; do
+        gstep "$bad" $step
+        check "a secure $step on '$(echo "$bad" | tr '\n' '|')': stops" "1 1" \
+            "$RC $(said 'needs an immutable enforcing policy with a non-zero id')"
+        check "  before it wrote anything" 0 "$(ls "$G" | grep -c '^fleet-')"
+    done
+done
+gstep 'policy id:7c21e9a4 (immutable)' denials
+check "an immutable non-zero policy passes the check" 1 "$(said 'an immutable enforcing policy is active')"
+cat > "$G/runtime_types.sh" <<STUB
+REPRIEVE_TYPED=1
+REPRIEVE_TEST_POLICY=1
+STUB
+gstep 'policy id:7c21e9a4 (immutable)' origin
+check "the image with the trial-only test policy is refused" "2 1" \
+    "$RC $(said 'refuses the image with the trial-only test policy')"
+rm -rf "$G"
 echo "== ci_commit_check.sh: the pinned commit is checked only for the run of record"
 cigit() { git -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false "$@"; }
 cipins() { # $1 record (true|false), $2 commit; writes the pins the check reads

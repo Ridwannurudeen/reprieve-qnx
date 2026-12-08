@@ -24,10 +24,19 @@ kinds:
 > resolve in the published history; CI does not look it up unless the pins say
 > `"record": true`.
 
-`build/run_fleet_capture.sh` records 3 units, one after another. Each unit is a
-fresh image of the plain QEMU guest (no security policy), built, booted alone,
-run, sealed and stopped before the next unit's image is built. No two units
-ever run at the same time.
+`build/run_fleet_capture.sh` records 2 to 26 units (`unit-a` to `unit-z`), one
+after another; the steps below are written for 3. Each unit is a fresh QEMU
+image, built, booted alone, run, sealed and stopped before the next unit's image
+is built. No two units ever run at the same time. The image is the enforcing
+`secure` one by default (`REPRIEVE_FLEET_MODE=secure`): the supervisor, the case
+manager, the services, the antidote receiver and the re-proof's engine and
+copies each run in their own type and uid. The fixture sender runs under its own
+uid (1009) but in the operator's administrative login type, which it needs to
+read the fixture tags; no type of its own confines it. unit-a also runs
+`build/secpol_denials.sh` and seals its result. `REPRIEVE_FLEET_MODE=baseline` records the plain image instead, with
+no policy. Each unit's image is checked before it runs: a secure run stops if
+the policy is not immutable or has id 0. The pins and every unit's `unit.meta`
+name the policy; see [Optional security policy](#optional-security-policy).
 
 1. **unit-a, the origin.** A good tag is served; the poison (`poison.id3`)
    kills `/dev/radio` once; `reprieved` records the case; the restarted service
@@ -69,7 +78,7 @@ holds the pins (see [The pins](#the-pins)).
 
 | File | Units | What it is |
 |---|---|---|
-| `unit.meta` | all | the unit's name, its place in the order (1 is first), its role, whether it was offered the harmless case, and whether this is the run of record |
+| `unit.meta` | all | the unit's name, its place in the order (1 is first), its role, whether it was offered the harmless case, whether this is the run of record, and (secure or baseline) the policy it ran under; the placeholder packs predate that line |
 | `unit.txt` | all | what the unit did, in order. Every line is one the capture writes: the role line, a send `send <tag>: ok\|refused\|lost: <the writer's own line>`, or a fixed line of the origin or of a receiver. The writer's own line is one of exactly three: `radio_rm_write: wrote 47 bytes` (ok), `radio_rm_write: write failed: Bad message` (refused), `radio_rm_write: write failed: No such process` (lost) |
 | `reprieved.log` | all | the unit's supervisor log |
 | `campaign.txt` | all | the campaign's every send, as a `send` line like those in `unit.txt`, then its `CAMPAIGN` line of counts and the suite's last line |
@@ -77,6 +86,7 @@ holds the pins (see [The pins](#the-pins)).
 | `antidote.ad` | all | the antidote, byte for byte as the operator signed it |
 | `case.meta`, `request.bin`, `export.case` | unit-a | its case record, the recovered request, and the case as exported |
 | `harmless.ad` | unit-a, unit-b | the signed harmless case |
+| `secpol_denials.log` | unit-a, secure runs only | the one summary line of `build/secpol_denials.sh`, `secpol denials: 20 passed, 0 failed` |
 | `operators` | receivers | the operator key the unit pinned before it took the antidote |
 | `received.meta`, `minimised.bin` | receivers | the unit's record of the antidote it re-proved and armed, and the minimised bytes it armed on |
 | `declined.meta` | unit-b | its record of the harmless case it re-proved and declined |
@@ -297,9 +307,15 @@ Every check fails closed: a missing, extra, changed or swapped file fails.
   from it, and `cases` / `cases_before` count crash records (fault lines) in
   the log after and before the campaign. unit-a: `rearmed=1` (its own case,
   armed on the request), `cases_before=1` (its one crash). A receiver:
-  `rearmed=2` (the antidote it re-proved, armed on the request and on its
-  minimised form; the declined case adds none), `cases_before=0`: it never
-  crashed, and its one armed case is the imported antidote. The log's own
+  `rearmed=2` when its minimised form differs from the request (the antidote
+  it re-proved is armed on both), `rearmed=1` when the minimised form is the
+  request itself (one entry, not two); the declined case adds none.
+  `cases_before=0`: it never crashed, and its one armed case is the imported
+  antidote. The verifier derives each receiver's expected count from that
+  receiver's own `received.meta` (request and minimised hashes) and requires
+  receivers in the same situation to report the same count. The committed
+  placeholder packs show `rearmed=2` for an unshrunk request; only packs that
+  pin no `policy` and are not the run of record may do so. The log's own
   `spool:` line must give the same `rearmed`.
 
 The fleet's counts are printed as "N units, M exposures to the poison, one
@@ -334,8 +350,9 @@ REPRIEVE_GUEST_PORT=<port> bash build/run_fleet_capture.sh [units] [n] [name] [r
                                     # default 3 100 fleet, not the run of record
 ```
 
-`REPRIEVE_SECPOL_VM` (default `~/vm-fleet-capture`) and `REPRIEVE_SECPOL_MEM`
-move the guest image. A fourth argument, `record`, marks every pack and the pins
+`REPRIEVE_FLEET_MODE` is `secure` (the default) or `baseline`. `REPRIEVE_SECPOL_VM`
+(default `~/vm-fleet-capture`) and `REPRIEVE_SECPOL_MEM` move the guest image. A
+fourth argument, `record`, marks every pack and the pins
 as the run of record; anything else is refused, and without it they are marked
 not the run of record. The fifth argument is the full commit ID the export was
 archived from. The run of record requires it, and a given value must equal
@@ -345,7 +362,11 @@ plain checkout, or an archive of a tree) is refused the same way. The
 packs, `roster` and `operators` come back to `evidence/runs/<name>/packs/` and
 the pins to `evidence/runs/<name>/fleet-pins.json`, and the runner verifies them
 as a fleet in an emptied environment with the system's Python. It exits
-non-zero on any failed check or unexpected count.
+non-zero on any failed check or unexpected count. It also saves
+`fleet-report.json` and `fleet-report.js` beside the packs, for
+[the offline replay page](#save-a-report-and-replay-it-offline). The published
+film URL is added to this file in the evidence commit E, which CI does not
+compare with the run's code commit.
 
 ## One demonstration run
 
@@ -461,8 +482,8 @@ What they contain:
 
 - Reprieve's own records, logs and counts: `unit.meta`, `unit.txt`,
   `reprieved.log`, `campaign.txt`, `campaign.log`, `case.meta`,
-  `received.meta`, `declined.meta`, `export.case`, and the signed
-  `antidote.ad` and `harmless.ad`.
+  `received.meta`, `declined.meta`, `export.case`, `secpol_denials.log` (secure
+  runs), and the signed `antidote.ad` and `harmless.ad`.
 - Request bytes from Reprieve's test fixtures: `request.bin` and
   `minimised.bin` are `poison.id3` from `tools/make_tags.py`; `harmless.ad`
   carries Reprieve's `good.case` fixture.

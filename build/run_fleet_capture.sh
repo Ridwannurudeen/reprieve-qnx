@@ -1,9 +1,15 @@
 #!/bin/bash
 # The sequential fleet capture: units recorded one at a time, never
-# together. Plain image only. Run inside WSL from a clean export:
+# together, 2 to 26 of them (unit-a to unit-z). Run inside WSL from a clean export:
 #   REPRIEVE_GUEST_PORT=<port> bash build/run_fleet_capture.sh [units] [n] [name] [record] [commit]
 #                                                  (default 3 100 fleet)
-# Each unit is a fresh image (build_secpol_image.sh build baseline, so its disk
+# REPRIEVE_FLEET_MODE is secure (the default) or baseline. Secure runs every
+# unit on the enforcing image: the typed launchers of build/runtime_types.sh,
+# the re-proof in its own types and uids, and unit-a's secpol_denials.sh result
+# sealed in its pack. Baseline runs the plain image, with no policy. Each unit
+# fails closed if its image's policy is not the one the mode names (secure: an
+# immutable policy with a non-zero id). The pins and every unit.meta name the policy.
+# Each unit is a fresh image (build_secpol_image.sh build <mode>, so its disk
 # holds no earlier unit's state), booted alone, run, sealed and stopped before
 # the next unit's image is built:
 #   unit-a  (origin) dies once under the poison; its supervisor records the
@@ -24,8 +30,9 @@
 # the units and their keys, the digest of the operator's key file, and the
 # counts this design must give (units, n, exposures, crashes), from what the
 # runner itself ran, never from the packs. evidence/verify.py checks the packs as
-# a fleet against those pins with no QNX SDK. Exits non-zero on any failed
-# check or unexpected count.
+# a fleet against those pins with no QNX SDK, and writes the offline report
+# evidence/replay.html reads (fleet-report.json and fleet-report.js, beside the
+# packs). Exits non-zero on any failed check or unexpected count.
 # A fourth argument, "record", marks every pack, and the pins, as the run of
 # record; anything else (the default) marks them not the run of record. The
 # fifth argument is the full commit id (40 or 64 lower-case hex digits) the
@@ -42,9 +49,11 @@ set -euo pipefail
 UNITS=${1:-3}
 N=${2:-100}
 NAME=${3:-fleet}
-USAGE='usage: run_fleet_capture.sh [units 2-9] [n] [name] [record [commit]]; the run of record needs its commit'
-[ "$#" -le 5 ] && [[ "$UNITS" =~ ^[2-9]$ && "$N" =~ ^[1-9][0-9]*$ && "$NAME" =~ ^[a-z0-9-]+$ ]] ||
+USAGE='usage: run_fleet_capture.sh [units 2-26] [n] [name] [record [commit]]; the run of record needs its commit'
+[ "$#" -le 5 ] && [[ "$UNITS" =~ ^([2-9]|1[0-9]|2[0-6])$ && "$N" =~ ^[1-9][0-9]*$ && "$NAME" =~ ^[a-z0-9-]+$ ]] ||
     { echo "$USAGE" >&2; exit 2; }
+MODE=${REPRIEVE_FLEET_MODE:-secure}
+case "$MODE" in secure|baseline) ;; *) echo 'REPRIEVE_FLEET_MODE is secure or baseline' >&2; exit 2 ;; esac
 [ -n "${REPRIEVE_GUEST_PORT:-}" ] || { echo 'set REPRIEVE_GUEST_PORT to the guest ssh port' >&2; exit 2; }
 # The run of record is an explicit argument: a stray value in the caller's
 # environment must never mark a development run as the run of record.
@@ -83,9 +92,13 @@ LOGDIR=$REPRIEVE_WORK.fleet-runs/$NAME
 rm -rf "$LOGDIR"
 mkdir -p "$LOGDIR"
 CARRY=$(mktemp -d "$REPRIEVE_WORK.carry.XXXXXX")
+# Where each unit's supervisor keeps its spool: the enforcing image's own
+# spool filesystem, or the guest directory on the plain image.
+if [ "$MODE" = secure ]; then SPOOLDIR=/var/reprieve/fleet-spool; else SPOOLDIR=$GDIR/fleet-spool; fi
+GUESTENV="REPRIEVE_FLEET_POLICY=$MODE"
 SSHOPT=(-o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR)
 guest() { ssh "${SSHOPT[@]}" -p "$REPRIEVE_GUEST_PORT" root@127.0.0.1 "$@"; }
-image() { bash "$SRC/build/build_secpol_image.sh" "$1" baseline; }
+image() { bash "$SRC/build/build_secpol_image.sh" "$1" "$MODE"; }
 
 # Whatever happens, the guest is stopped and the carried files are removed.
 finish() {
@@ -102,9 +115,12 @@ run_log() { # $1 log name, rest: command; its output also goes to the log
 
 # The same build on every unit: what the steps and the campaign run.
 BINS="reprieved reprieve-cases reprieve-repro radio_rm radio_rm_write headunit reprieve-antidote evidence_sign"
-deploy() {
+deploy() { # $1 order
+    local extra=
+    # the denial checks and their probe go to the first unit of a secure run only
+    if [ "$MODE" = secure ] && [ "$1" = 1 ]; then extra="secpol_probe $SRC/build/secpol_denials.sh"; fi
     guest "mkdir -p $GDIR/.fleet-deploy"
-    (cd "$REPRIEVE_WORK" && scp "${SSHOPT[@]}" -P "$REPRIEVE_GUEST_PORT" $BINS good.id3 poison.id3 good.case \
+    (cd "$REPRIEVE_WORK" && scp "${SSHOPT[@]}" -P "$REPRIEVE_GUEST_PORT" $BINS good.id3 poison.id3 good.case $extra \
         "$SRC/build/runtime_types.sh" "$SRC/build/campaign_trials.sh" "$SRC/build/fleet_capture_guest.sh" \
         root@127.0.0.1:"$GDIR"/.fleet-deploy/ >/dev/null)
     guest "cd $GDIR && for f in .fleet-deploy/*; do mv -f \"\$f\" . || exit 1; done && rmdir .fleet-deploy"
@@ -116,8 +132,17 @@ unit() { # $1 order
     echo "=== $u: unit $order of $UNITS, a fresh image booted alone"
     run_log "$u-image" image build
     run_log "$u-boot" image boot
-    guest 'test ! -e /proc/boot/reprieve-policy && secpol -Q' > "$LOGDIR/$u-policy.log"
-    grep -qx 'policy id:0' "$LOGDIR/$u-policy.log" || { echo "$u: the fleet capture requires no active policy" >&2; exit 1; }
+    if [ "$MODE" = secure ]; then
+        guest 'test -e /proc/boot/reprieve-policy && test ! -e /proc/boot/reprieve-test-policy && secpol -Q' \
+            > "$LOGDIR/$u-policy.log" || { echo "$u: the image is not the secure image" >&2; exit 1; }
+        # fail closed: an immutable policy whose id is not zero
+        [ "$(wc -l < "$LOGDIR/$u-policy.log" | tr -d ' ')" = 1 ] &&
+            grep -Eq '^policy id:[0-9a-fA-F]*[1-9a-fA-F][0-9a-fA-F]* \(immutable\)$' "$LOGDIR/$u-policy.log" ||
+            { echo "$u: the secure fleet capture requires an immutable enforcing policy, not policy id:0" >&2; exit 1; }
+    else
+        guest 'test ! -e /proc/boot/reprieve-policy && secpol -Q' > "$LOGDIR/$u-policy.log"
+        grep -qx 'policy id:0' "$LOGDIR/$u-policy.log" || { echo "$u: the baseline fleet capture requires no active policy" >&2; exit 1; }
+    fi
     guest "test ! -e $GDIR" || { echo "$u: $GDIR already exists on a fresh image" >&2; exit 1; }
     if [ "$order" = 1 ]; then
         run_log build bash "$SRC/build/build_antidote.sh"
@@ -128,12 +153,18 @@ unit() { # $1 order
             cd "$REPRIEVE_WORK"
             cp "$SRC/tools/evidence_sign.c" .
             qcc -Vgcc_ntox86_64 -Wall -O0 -g -I. -o evidence_sign evidence_sign.c herd.o -lsocket -lcrypto
+            # build_antidote.sh has built secpol_probe beside the other binaries
+            [ "$MODE" != secure ] || [ -s secpol_probe ] || { echo 'secpol_probe was not built' >&2; exit 1; }
         )
     fi
-    deploy
+    deploy "$order"
     if [ "$order" = 1 ]; then
+        if [ "$MODE" = secure ]; then
+            run_log "$u-denials" timeout 600 ssh "${SSHOPT[@]}" -p "$REPRIEVE_GUEST_PORT" root@127.0.0.1 \
+                "$GUESTENV sh $GDIR/fleet_capture_guest.sh $GDIR denials"
+        fi
         run_log "$u-origin" timeout 300 ssh "${SSHOPT[@]}" -p "$REPRIEVE_GUEST_PORT" root@127.0.0.1 \
-            "sh $GDIR/fleet_capture_guest.sh $GDIR origin"
+            "$GUESTENV sh $GDIR/fleet_capture_guest.sh $GDIR origin"
         scp "${SSHOPT[@]}" -P "$REPRIEVE_GUEST_PORT" root@127.0.0.1:"$GDIR/fleet-carry/antidote.ad" \
             root@127.0.0.1:"$GDIR/fleet-carry/harmless.ad" root@127.0.0.1:"$GDIR/fleet-carry/operator.pub" \
             "$CARRY"/ >/dev/null
@@ -143,12 +174,12 @@ unit() { # $1 order
         guest "mkdir -p $GDIR/fleet-carry"
         scp "${SSHOPT[@]}" -P "$REPRIEVE_GUEST_PORT" $files root@127.0.0.1:"$GDIR/fleet-carry"/ >/dev/null
         run_log "$u-receive" timeout 600 ssh "${SSHOPT[@]}" -p "$REPRIEVE_GUEST_PORT" root@127.0.0.1 \
-            "sh $GDIR/fleet_capture_guest.sh $GDIR receive $offer"
+            "$GUESTENV sh $GDIR/fleet_capture_guest.sh $GDIR receive $offer"
     fi
     run_log "$u-campaign" timeout $((600 + 3 * N)) ssh "${SSHOPT[@]}" -p "$REPRIEVE_GUEST_PORT" root@127.0.0.1 \
-        "cd $GDIR; sh campaign_trials.sh $GDIR $N armed $GDIR/fleet-spool > fleet-campaign.log 2>&1; s=\$?; cat fleet-campaign.log; exit \$s"
+        "cd $GDIR; sh campaign_trials.sh $GDIR $N armed $SPOOLDIR > fleet-campaign.log 2>&1; s=\$?; cat fleet-campaign.log; exit \$s"
     run_log "$u-seal" timeout 120 ssh "${SSHOPT[@]}" -p "$REPRIEVE_GUEST_PORT" root@127.0.0.1 \
-        "sh $GDIR/fleet_capture_guest.sh $GDIR seal $u $order $GDIR/fleet-campaign.log $RECORD"
+        "$GUESTENV sh $GDIR/fleet_capture_guest.sh $GDIR seal $u $order $GDIR/fleet-campaign.log $RECORD"
     local key
     key=$(sed -n "s/^UNIT-KEY $u \([0-9a-f]\{64\}\)$/\1/p" "$LOGDIR/$u-seal.log")
     [ -n "$key" ] || { echo "$u: the seal printed no public key" >&2; exit 1; }
@@ -176,7 +207,7 @@ printf 'ops %s active\n' "$(cat "$CARRY/operator.pub")" > "$OUT/operators"
 EXPOSURES=$((2 + 2 + (UNITS - 2) + UNITS * N))
 if [ "$RECORD" = yes ]; then REC=true; else REC=false; fi
 {
-    printf '{\n  "reprieve-fleet-pins": 1,\n  "run": "%s",\n  "record": %s,\n  "commit": "%s",\n' "$NAME" "$REC" "$COMMIT"
+    printf '{\n  "reprieve-fleet-pins": 1,\n  "run": "%s",\n  "record": %s,\n  "commit": "%s",\n  "policy": "%s",\n' "$NAME" "$REC" "$COMMIT" "$MODE"
     printf '  "units": {%s},\n' "$(IFS=,; echo "${PINNED[*]}" | sed 's/,/, /g')"
     printf '  "operators-sha256": "%s",\n' "$(sha256sum "$OUT/operators" | cut -c1-64)"
     printf '  "n": %s,\n  "exposures": %s,\n  "crashes": 1\n}\n' "$N" "$EXPOSURES"
@@ -186,5 +217,5 @@ if [ "$RECORD" = yes ]; then REC=true; else REC=false; fi
 echo "=== the fleet, verified on this host"
 env -i PATH=/usr/bin:/bin python3 -B "$SRC/evidence/verify.py" --fleet "$OUT" \
     --roster "$OUT/roster" --operators "$OUT/operators" --pins "$RUN/fleet-pins.json" \
-    --units "$UNITS" --n "$N" | tee "$LOGDIR/verify.log"
+    --units "$UNITS" --n "$N" --json "$OUT/fleet-report.json" --report-js "$OUT/fleet-report.js" | tee "$LOGDIR/verify.log"
 echo "fleet capture passed: $UNITS units, one at a time; packs: $OUT; pins: $RUN/fleet-pins.json; logs: $LOGDIR"

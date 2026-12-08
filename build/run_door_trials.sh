@@ -1,6 +1,6 @@
 #!/bin/bash
 #
-# Build Reprieve and run the door and case-file trials (items 4 and 5) on the QEMU
+# Build Reprieve and run the door and case-file trials on the QEMU
 # guest. Run inside WSL:
 #   bash build/run_door_trials.sh door     # door end to end, export, forged and
 #                                          # malformed imports (one boot)
