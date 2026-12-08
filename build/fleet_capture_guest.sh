@@ -174,24 +174,41 @@ svc_wait() {
 
 note() { echo "$*" >> "$NOTES"; }
 
-# On the enforcing image the policy in force is immutable and not the empty
-# one: exactly one such line from secpol -Q, or the step stops before it does
-# anything.
+# What secpol -Q prints is taken whole, trailing blank lines included. On the
+# enforcing image the policy in force is immutable and not the empty one:
+# exactly one such line. On the plain image there is no policy: exactly the line
+# "policy id:0", and no policy in the boot image. Otherwise the step stops
+# before it does anything.
 policy_check() {
-    [ "$POLICY" = secure ] || return 0
-    q=$(secpol -Q 2>&1) || die "secpol -Q failed: $q"
-    if [ "$(printf '%s\n' "$q" | wc -l | tr -d ' ')" = 1 ] &&
-        printf '%s\n' "$q" | grep -Eq '^policy id:[0-9a-fA-F]*[1-9a-fA-F][0-9a-fA-F]* \(immutable\)$'; then
-        check "an immutable enforcing policy is active" yes yes
+    q=$(secpol -Q 2>&1 && echo x) || die "secpol -Q failed: ${q%x}"
+    q=${q%x}
+    pn=$(printf '%s' "$q" | wc -l | tr -d ' ')
+    if [ "$POLICY" = secure ]; then
+        if [ "$pn" = 1 ] &&
+            printf '%s' "$q" | grep -Eq '^policy id:[0-9a-fA-F]*[1-9a-fA-F][0-9a-fA-F]* \(immutable\)$'; then
+            check "an immutable enforcing policy is active" yes yes
+        else
+            die "the secure fleet capture needs an immutable enforcing policy with a non-zero id; secpol -Q says: $q"
+        fi
     else
-        die "the secure fleet capture needs an immutable enforcing policy with a non-zero id; secpol -Q says: $q"
+        if [ ! -e /proc/boot/reprieve-policy ] && [ "$pn" = 1 ] &&
+            printf '%s' "$q" | grep -qx 'policy id:0'; then
+            check "no policy is active" yes yes
+        else
+            die "the baseline fleet capture needs no active policy; secpol -Q says: $q"
+        fi
     fi
 }
 
 # What the re-proof could not do for want of a type or uid: its engine (1017)
 # logs to the supervisor's log, its copies (1020-1051) to the engine's own log.
+# Prints "unreadable" instead of a count when either log is missing or cannot
+# be read, so a check against 0 fails.
 reprove_refusals() {
-    cat "$SPOOL/reprieved.log" "$SPOOL/repro.log" 2>/dev/null | grep -c 'type/uid not set'
+    [ -r "$SPOOL/reprieved.log" ] && [ -r "$SPOOL/repro.log" ] || { echo unreadable; return 1; }
+    rl=$(cat "$SPOOL/reprieved.log" "$SPOOL/repro.log") || { echo unreadable; return 1; }
+    printf '%s\n' "$rl" | grep -c 'type/uid not set'
+    return 0
 }
 
 # Take one antidote file with --from; prints the receiver's line for it.

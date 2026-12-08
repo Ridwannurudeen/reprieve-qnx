@@ -346,7 +346,13 @@ check "typed image, no armed arm: refused" "2 1" "$RC $(grep -c 'runs only its a
 check "  without any dumper check" 0 "$(ls "$D" | grep -c '^checked$')"
 mkdir "$D/seed"
 (cd "$D" && timeout 60 sh "$D/campaign_trials.sh" "$D" 5 armed "$D/seed" > "$D/out2" 2>&1)
+RC=$?
 check "typed image, armed arm: no dumper check either" 0 "$(ls "$D" | grep -c '^checked$')"
+# the stub guest cannot run the arm to its end, so it exits non-zero; it is
+# neither the refusal (2) nor a hang killed by the timeout (124), and the arm
+# did start
+check "  the stub run's exit status: started the arm, not refused (2), not timed out (124)" "1 1" \
+    "$([ "$RC" -ne 0 ] && [ "$RC" -ne 2 ] && [ "$RC" -ne 124 ] && echo 1 || echo "$RC") $(grep -c '^== arm armed' "$D/out2")"
 rm -rf "$D"
 
 echo "== campaign_trials.sh: the re-armed count follows each armed case's request and minimised hashes"
@@ -541,6 +547,27 @@ for bad in 'policy id:0' 'policy id:0 (immutable)' 'policy id:00000000 (immutabl
     rm -rf "$T"
 done
 
+for bad in 'policy id:7c21e9a4 (immutable)' 'policy id:7c21e9a4' '' "$(printf 'extra line\npolicy id:0')" \
+    "$(printf 'policy id:0\npolicy id:0')" "$(printf 'policy id:0\n')"; do
+    ftree
+    # the last one prints a blank line after the policy line
+    case "$bad" in 'policy id:0') printf 'policy id:0\n\n' > "$T/policy"; bad='policy id:0 and a blank line' ;; *) echo "$bad" > "$T/policy" ;; esac
+    frunner 3 5
+    check "baseline with '$(echo "$bad" | tr '\n' '|')' active: the run fails closed" 1 "$([ "$RC" -ne 0 ] && echo 1 || echo 0)"
+    check "  it says the baseline needs no active policy" 1 "$(said 'unit-a: the baseline fleet capture requires no active policy')"
+    check "  before the origin run, with only the one image built, booted and stopped" "0 build boot stop" \
+        "$(called fleet-origin) $(images)"
+    rm -rf "$T"
+done
+
+ftree
+echo policy > "$T/fail"
+frunner 3 5
+check "baseline with a guest that cannot report its policy: the run fails closed" 1 "$([ "$RC" -ne 0 ] && echo 1 || echo 0)"
+check "  it says the image is not the baseline image" 1 "$(said 'unit-a: the image is not the baseline image')"
+check "  before the origin run" 0 "$(called fleet-origin)"
+rm -rf "$T"
+
 ftree
 frunner 2 5
 check "baseline, 2 units: passes, on the plain image only (2 x 3 + the final stop)" "0 7 0" \
@@ -617,6 +644,14 @@ for bad in 'policy id:0 (immutable)' 'policy id:7c21e9a4' "$(printf 'noise\npoli
 done
 gstep 'policy id:7c21e9a4 (immutable)' denials
 check "an immutable non-zero policy passes the check" 1 "$(said 'an immutable enforcing policy is active')"
+printf '%s\n' 'policy id:7c21e9a4 (immutable)' '' > "$G/secpol.out"
+OUT=$(cd "$G" && env REPRIEVE_FLEET_POLICY=secure PATH="$G/bin:$PATH" sh fleet_capture_guest.sh "$G" origin 2>&1); RC=$?
+check "a trailing blank line after the policy line is not dropped" "1 1" \
+    "$RC $(said 'needs an immutable enforcing policy with a non-zero id')"
+printf '#!/bin/sh\necho "policy id:7c21e9a4 (immutable)"\nexit 3\n' > "$G/bin/secpol"
+OUT=$(cd "$G" && env REPRIEVE_FLEET_POLICY=secure PATH="$G/bin:$PATH" sh fleet_capture_guest.sh "$G" origin 2>&1); RC=$?
+check "a secpol -Q that fails stops the step, whatever it printed" "1 1" "$RC $(said 'secpol -Q failed')"
+printf '#!/bin/sh\ncat "%s/secpol.out"\n' "$G" > "$G/bin/secpol"
 cat > "$G/runtime_types.sh" <<STUB
 REPRIEVE_TYPED=1
 REPRIEVE_TEST_POLICY=1
@@ -625,6 +660,61 @@ gstep 'policy id:7c21e9a4 (immutable)' origin
 check "the image with the trial-only test policy is refused" "2 1" \
     "$RC $(said 'refuses the image with the trial-only test policy')"
 rm -rf "$G"
+
+echo "== fleet_capture_guest.sh: the baseline path checks secpol -Q as the runner does"
+G=$(mktemp -d)
+mkdir "$G/bin"
+cp "$SRC/build/fleet_capture_guest.sh" "$SRC/build/runtime_types.sh" "$G/"
+printf '#!/bin/sh\ncat "%s/secpol.out"\n' "$G" > "$G/bin/secpol"
+chmod +x "$G/bin/secpol"
+bstep() { # $1 what secpol -Q prints (printf format), rest: the step and its arguments; sets OUT and RC
+    printf "$1" > "$G/secpol.out"
+    shift
+    OUT=$(cd "$G" && env REPRIEVE_FLEET_POLICY=baseline PATH="$G/bin:$PATH" sh fleet_capture_guest.sh "$G" "$@" 2>&1)
+    RC=$?
+}
+for bad in 'policy id:7c21e9a4 (immutable)\n' 'policy id:7c21e9a4\n' 'policy id:0\n\n' 'noise\npolicy id:0\n' \
+    'policy id:0\npolicy id:0\n' 'policy id:0' ''; do
+    for step in origin receive "seal unit-a 1 none no"; do
+        bstep "$bad" $step
+        check "a baseline $step on '$(printf "$bad" | tr '\n' '|')': stops" "1 1" \
+            "$RC $(said 'the baseline fleet capture needs no active policy')"
+        check "  before it wrote anything" 0 "$(ls "$G" | grep -c '^fleet-')"
+    done
+done
+bstep 'policy id:0\n' receive
+check "the empty policy on the plain image passes the check" "1 0" \
+    "$(said 'no policy is active') $(said 'needs no active policy')"
+printf '#!/bin/sh\necho "policy id:0"\nexit 3\n' > "$G/bin/secpol"
+bstep 'policy id:0\n' origin
+check "a secpol -Q that fails stops the baseline step too" "1 1" "$RC $(said 'secpol -Q failed')"
+rm -rf "$G"
+
+echo "== fleet_capture_guest.sh: the re-proof refusal count fails closed on a missing or unreadable log"
+G=$(mktemp -d)
+sed -n '/^reprove_refusals() {$/,/^}$/p' "$SRC/build/fleet_capture_guest.sh" > "$G/fn.sh"
+refusals() { # $1 reprieved.log text or '-' for none, $2 repro.log text or '-'; prints "<status> <output>"
+    rm -f "$G/reprieved.log" "$G/repro.log"
+    [ "$1" = - ] || printf '%b' "$1" > "$G/reprieved.log"
+    [ "$2" = - ] || printf '%b' "$2" > "$G/repro.log"
+    echo "$(SPOOL=$G; . "$G/fn.sh"; reprove_refusals; echo "status $?")" | tr '\n' ' ' | sed 's/ $//'
+}
+check "both logs readable, no refusal: a count of 0" "0 status 0" "$(refusals 'a\n' 'b\n')"
+check "  a refusal in the supervisor's log counts" "1 status 0" "$(refusals 'type/uid not set\n' 'b\n')"
+check "  a refusal in the engine's log counts" "1 status 0" "$(refusals 'a\n' 'type/uid not set\n')"
+check "reprieved.log missing: not a count" "unreadable status 1" "$(refusals - 'b\n')"
+check "repro.log missing: not a count" "unreadable status 1" "$(refusals 'a\n' -)"
+check "both missing: not a count" "unreadable status 1" "$(refusals - -)"
+printf 'a\n' > "$G/reprieved.log"; printf 'b\n' > "$G/repro.log"; chmod 000 "$G/repro.log"
+if [ -r "$G/repro.log" ]; then
+    echo "  (running as a user that reads any file: the unreadable-file check is skipped)"
+else
+    check "repro.log present but unreadable: not a count" "unreadable status 1" \
+        "$(echo "$(SPOOL=$G; . "$G/fn.sh"; reprove_refusals; echo "status $?")" | tr '\n' ' ' | sed 's/ $//')"
+fi
+chmod 600 "$G/repro.log"
+rm -rf "$G"
+
 echo "== ci_commit_check.sh: the pinned commit is checked only for the run of record"
 cigit() { git -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false "$@"; }
 cipins() { # $1 record (true|false), $2 commit; writes the pins the check reads
@@ -947,6 +1037,11 @@ PY
 ); rc=$?
 [ "$rc" -eq 0 ] || printf '%s\n' "$OUT"
 check "offline replay rendering, validation and file selection" 0 "$rc"
+
+echo "== the supervisor's log prints a plain pid, the one the door line prints"
+check "no 64-bit pid is printed (%lld) in reprieved.c" 0 "$(grep -c '%lld' "$SRC/src/reprieved.c")"
+check "  the fault line and the client line print the plain pid" "1 1" \
+    "$(grep -c 'dprintf(fd, "case %d: pid %d (%s) faulted\\n", c, rec.pid, rec.service);' "$SRC/src/reprieved.c") $(grep -c 'client pid %d tid %d REPLY-blocked' "$SRC/src/reprieved.c")"
 
 echo "== host tests: $passes passed, $fails failed"
 [ "$fails" -eq 0 ]

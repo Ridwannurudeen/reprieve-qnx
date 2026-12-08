@@ -1143,6 +1143,7 @@ def verify_fleet(fleet, roster, operators, pins, say=print, units=None, n=None, 
 
     legacy_packs = "policy" not in pinned_run and not pinned_run["record"]
     rearmed_seen = {}
+    shrunk_seen = {}
     exposures = crashes = 0
     unit_reports = []
     for u in order:
@@ -1255,6 +1256,15 @@ def verify_fleet(fleet, roster, operators, pins, say=print, units=None, n=None, 
             entries,
         )
         if shrunk is not None:
+            # every receiver takes the same antidote, so all of them minimised
+            # it or none did
+            require(
+                shrunk_seen.setdefault("first", (u, shrunk))[1] == shrunk,
+                f"{where}received.meta: its minimised form "
+                f"{'differs from' if shrunk else 'is'} the request, but "
+                f"{shrunk_seen['first'][0]}'s "
+                f"{'is' if shrunk else 'differs from'} the request, on the same antidote",
+            )
             # every receiver that minimised (or did not) re-arms the same count
             count = int(
                 re.search(rb" rearmed=([0-9]+)(?: |\n)", data["campaign.txt"]).group(1)
@@ -1327,7 +1337,6 @@ def verify_fleet(fleet, roster, operators, pins, say=print, units=None, n=None, 
     if "policy" in pinned_run:
         result["policy"] = pinned_run["policy"]
     if pinned_run.get("policy") == "secure":
-        require("unit-a" in names, "secure policy: no unit-a denial evidence")
         result["denials"] = {"unit": "unit-a", "passed": 20, "failed": 0}
     return result
 

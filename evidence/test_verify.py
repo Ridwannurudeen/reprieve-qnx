@@ -2268,20 +2268,25 @@ class FleetTests(unittest.TestCase):
             b"  spool: 2 case(s) re-armed", f"  spool: {rearmed} case(s) re-armed".encode()
         )
 
+    def unshrunk_receivers(self, rearmed):
+        """every receiver of the antidote minimised nothing."""
+        self.unshrunk_receiver("unit-b", rearmed)
+        self.unshrunk_receiver("unit-c", rearmed)
+
     def test_legacy_unshrunk_receiver_may_rearm_one_entry_or_two(self):
         # no policy pinned and not the run of record: the placeholder packs'
         # older supervisor counted the request twice when nothing shrank
         for rearmed in (1, 2):
             with self.subTest(rearmed=rearmed):
                 self.setUp()
-                self.unshrunk_receiver("unit-c", rearmed)
+                self.unshrunk_receivers(rearmed)
                 self.verdict()
 
     def test_pinned_policy_unshrunk_receiver_must_rearm_one_entry(self):
         for policy in ("baseline", "secure"):
             with self.subTest(policy=policy):
                 self.fleet_of(policy=policy)
-                self.unshrunk_receiver("unit-c", 1)
+                self.unshrunk_receivers(1)
                 self.verdict()
                 self.fleet_of(policy=policy)
                 self.unshrunk_receiver("unit-c", 2)
@@ -2298,6 +2303,7 @@ class FleetTests(unittest.TestCase):
             self.unshrunk_receiver("unit-c", rearmed)
 
         of_record(1)
+        self.unshrunk_receiver("unit-b", 1)
         self.verdict()
         of_record(2)
         self.refused("unit-c/campaign.txt: rearmed=2, expected 1")
@@ -2306,13 +2312,36 @@ class FleetTests(unittest.TestCase):
         # legacy packs allow either count for an unshrunk receiver, but the same
         # one for every unshrunk receiver of the fleet
         self.fleet_of(units=4)
+        self.unshrunk_receiver("unit-b", 1)
         self.unshrunk_receiver("unit-c", 1)
         self.unshrunk_receiver("unit-d", 2)
-        self.refused("unit-d/campaign.txt: rearmed=2, but unit-c's is 1")
+        self.refused("unit-d/campaign.txt: rearmed=2, but unit-b's is 1")
         self.fleet_of(units=4)
-        self.unshrunk_receiver("unit-c", 2)
-        self.unshrunk_receiver("unit-d", 2)
+        for unit in ("unit-b", "unit-c", "unit-d"):
+            self.unshrunk_receiver(unit, 2)
         self.verdict()
+
+    def test_receivers_of_one_antidote_must_all_shrink_it_or_none(self):
+        # a shrunk and an unshrunk receiver each have a self-consistent count,
+        # but they cannot both have taken the same antidote
+        for options in ({}, {"policy": "baseline"}, {"policy": "secure"}):
+            with self.subTest(**options):
+                self.fleet_of(**options)
+                self.unshrunk_receiver("unit-c", 1)
+                self.refused(
+                    "unit-c/received.meta: its minimised form is the request, but "
+                    "unit-b's differs from the request, on the same antidote"
+                )
+                self.fleet_of(**options)
+                self.unshrunk_receiver("unit-b", 1)
+                self.refused(
+                    "unit-c/received.meta: its minimised form differs from the request, "
+                    "but unit-b's is the request, on the same antidote"
+                )
+
+    def test_the_unit_a_check_is_made_once(self):
+        source = Path(verify.__file__).read_text()
+        self.assertEqual(source.count("secure policy: no unit-a denial evidence"), 1)
 
     def test_secure_policy_without_unit_a_refused_and_no_pass_line(self):
         self.fleet_of(policy="secure")
@@ -2404,7 +2433,7 @@ class FleetTests(unittest.TestCase):
     def test_campaign_log_with_a_crash(self):
         log = self.fleet.packs["unit-c"]["reprieved.log"]
         self.fleet.packs["unit-c"]["campaign.log"] = campaign_log_of(
-            log, 2, faults="case 1: pid 4294967386 (./radio_rm) faulted\n"
+            log, 2, faults="case 1: pid 90 (./radio_rm) faulted\n"
         )
         self.refused("unit-c/campaign.log: 1 fault line(s) in the campaign")
 

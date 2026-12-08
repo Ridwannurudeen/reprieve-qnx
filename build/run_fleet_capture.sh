@@ -140,8 +140,12 @@ unit() { # $1 order
             grep -Eq '^policy id:[0-9a-fA-F]*[1-9a-fA-F][0-9a-fA-F]* \(immutable\)$' "$LOGDIR/$u-policy.log" ||
             { echo "$u: the secure fleet capture requires an immutable enforcing policy, not policy id:0" >&2; exit 1; }
     else
-        guest 'test ! -e /proc/boot/reprieve-policy && secpol -Q' > "$LOGDIR/$u-policy.log"
-        grep -qx 'policy id:0' "$LOGDIR/$u-policy.log" || { echo "$u: the baseline fleet capture requires no active policy" >&2; exit 1; }
+        guest 'test ! -e /proc/boot/reprieve-policy && secpol -Q' \
+            > "$LOGDIR/$u-policy.log" || { echo "$u: the image is not the baseline image" >&2; exit 1; }
+        # fail closed: exactly one line, no active policy
+        [ "$(wc -l < "$LOGDIR/$u-policy.log" | tr -d ' ')" = 1 ] &&
+            grep -qx 'policy id:0' "$LOGDIR/$u-policy.log" ||
+            { echo "$u: the baseline fleet capture requires no active policy" >&2; exit 1; }
     fi
     guest "test ! -e $GDIR" || { echo "$u: $GDIR already exists on a fresh image" >&2; exit 1; }
     if [ "$order" = 1 ]; then

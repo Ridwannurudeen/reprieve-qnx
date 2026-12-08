@@ -1677,7 +1677,7 @@ static void handle_case(int c, pid64_t dead) {
     rec.pid = (pid_t)(dead & 0xffffffff);
     introspection_get_process_name(dead, rec.service, sizeof(rec.service));
     int fd = log_fd;
-    dprintf(fd, "case %d: pid %lld (%s) faulted\n", c, (long long)dead, rec.service);
+    dprintf(fd, "case %d: pid %d (%s) faulted\n", c, rec.pid, rec.service);
     unsigned ftid = faulting_thread(dead, fd, &rec.signo);
     dprintf(fd, "  faulting thread %u\n", ftid);
     log_fault_site(dead, ftid, fd, &rec);
@@ -1721,8 +1721,8 @@ static void handle_case(int c, pid64_t dead) {
                     rec.sender_known = introspection_get_proc_info(pids[i], &rec.sender) == 0;
                     memset(req, 0, sizeof(req));
                     n = read_from_client(pids[i], (unsigned)st.tid, req, sizeof(req));
-                    dprintf(fd, "  client pid %lld tid %d REPLY-blocked; read %ld bytes\n",
-                            (long long)pids[i], st.tid, n);
+                    dprintf(fd, "  client pid %d tid %d REPLY-blocked; read %ld bytes\n",
+                            (int)rec.sender_pid, st.tid, n);
                     rec.truncated = n == (long)sizeof(req);
                     if (n > 0) {
                         const char *kind;
