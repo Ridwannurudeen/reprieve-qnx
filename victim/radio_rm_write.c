@@ -3,7 +3,10 @@
  * /dev/radio with plain POSIX open()/write(). libc turns the write into an
  * _IO_WRITE message. With a delay >= 0 a second thread does the write and the
  * process _exits that many microseconds later (hit and run); a negative delay
- * waits for the result. With "devctl" as argv[3], the tag goes through
+ * waits for the result, for at most RADIO_WRITE_TIMEOUT_S seconds (default 30):
+ * a service that does not answer in that time gets one line, "no reply within
+ * N s", and exit status 3, so the caller never waits for ever. With "devctl" as
+ * argv[3], the tag goes through
  * devctl(RADIO_DCMD_PARSE_TAG) instead.
  * Usage: radio_rm_write <tagfile> <delay_us> [devctl]
  */
@@ -11,9 +14,11 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/neutrino.h>
 #include <unistd.h>
 #include "radio.h"
 #include "reprieve.h"
@@ -22,6 +27,14 @@ static unsigned char buf[REPRIEVE_REQUEST_MAX + 1]; /* one byte over the service
 static size_t n;
 static int fd;
 static int use_devctl;
+
+/* Seconds to wait for the answer: RADIO_WRITE_TIMEOUT_S when it is a positive
+ * number, else 30. */
+static long reply_timeout_s(void) {
+    const char *v = getenv("RADIO_WRITE_TIMEOUT_S");
+    long s = v != NULL ? atol(v) : 0;
+    return s > 0 ? s : 30;
+}
 
 static void *writer(void *arg) {
     (void)arg;
@@ -66,7 +79,18 @@ int main(int argc, char **argv) {
     pthread_t t;
     pthread_create(&t, NULL, writer, NULL);
     if (delay_us < 0) {
-        pthread_join(t, NULL);
+        /* Bounded: the join gives up after the timeout and the process leaves
+         * without the answer. A process cannot finish leaving while its
+         * request is still with a service that never takes it back, so the
+         * caller's own bound (build/campaign_trials.sh's watchdog) is the last
+         * one; this line says why the wait ended. */
+        uint64_t limit_ns = (uint64_t)reply_timeout_s() * 1000000000ULL;
+        TimerTimeout(CLOCK_MONOTONIC, _NTO_TIMEOUT_JOIN, NULL, &limit_ns, NULL);
+        if (pthread_join(t, NULL) == ETIMEDOUT) {
+            printf("radio_rm_write: no reply within %ld s\n", reply_timeout_s());
+            fflush(stdout);
+            _exit(3);
+        }
         return 0;
     }
     if (delay_us > 0) {

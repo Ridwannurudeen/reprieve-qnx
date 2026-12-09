@@ -35,6 +35,14 @@
 # that does not grow with n.
 # The suite ensures the stock dumper at startup, then stops it for its arms.
 # It removes its own files when it ends.
+# The suite never waits on a pipe's end of file in its send loop: a send's
+# output goes to a file in RAM and is read back from it, with no command
+# substitution and no pipeline. A guest run once stopped for good between two
+# sends, the sender gone, the service idle and its shell reading a pipe that
+# never ended. As a bound whatever the cause, a watchdog (stall_watchdog)
+# counts the suite's steps; when none finishes in CAMPAIGN_STALL_S seconds
+# (default 60) it prints "campaign: no step finished ..." to stderr, stops the
+# suite's processes and ends it with a failure.
 # Each arm prints one line, "CAMPAIGN arm=... n=... key=value ...", which
 # build/run_campaign.sh parses.
 DIR=$1
@@ -64,7 +72,18 @@ DISK_MAX_KB=1024
 # one line per service run, which grows with n in the restart arm.
 HOLDLOG=/dev/shmem/campaign-holder.log
 SENDS=/dev/shmem/campaign-sends.txt
+# Files of the send loop and the watchdog, in RAM like the two above.
+BEAT=/dev/shmem/campaign-beat
+SENDOUT=/dev/shmem/campaign-send.out
+SENDTMP=/dev/shmem/campaign-send.tmp
+SENDTMP2=/dev/shmem/campaign-send.tmp2
+RUNSTMP=/dev/shmem/campaign-runs.tmp
+STALL_S=${CAMPAIGN_STALL_S:-60}
 fails=0
+beats=0
+RUNS=0
+SEND_R=lost
+WD=
 
 check() { # $1 label, $2 expected, $3 got
   if [ "$2" = "$3" ]; then r=PASS; else r=FAIL; fails=$((fails+1)); fi
@@ -78,6 +97,8 @@ running() { pidin -p $1 -f a | grep -c '[0-9]'; }
 # works when the ssh session is gone and a write would raise SIGPIPE.
 cleanup() {
   {
+    # the watchdog first, so the wait below does not wait for it
+    if [ -n "${WD:-}" ]; then kill "$WD" 2>/dev/null; fi
     touch stop
     # Slay the children first so a
     # relaunch loop blocked inside one run can see 'stop' and exit.
@@ -87,12 +108,40 @@ cleanup() {
       while kill -0 "$LOOP" 2>/dev/null && [ $k -lt 50 ]; do sleep 0.04; k=$((k+1)); done
     fi
     wait 2>/dev/null
-    rm -rf "$SPOOL" stop exits.log radio_rm.out reprieved.out "$HOLDLOG" "$SENDS"
+    rm -rf "$SPOOL" stop exits.log radio_rm.out reprieved.out "$HOLDLOG" "$SENDS" "$BEAT" "$SENDOUT" "$SENDTMP" "$SENDTMP2" "$RUNSTMP"
   } > /dev/null 2>&1
 }
 # A signal ends the suite through EXIT so cleanup runs only as it ends.
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM PIPE
+
+# One more step finished: the watchdog sees the counter change.
+beat() { beats=$((beats+1)); echo $beats > "$BEAT"; }
+
+# The suite's bound on its own waits ($1 is the suite's pid). It runs beside the
+# suite and checks the beat counter once a second. When the counter has not
+# moved for STALL_S seconds it says so on stderr, ends the suite (TERM, then
+# KILL two seconds later) and calls stall_release to stop what the suite
+# started. The suite's own exit status is then non-zero, so no arm passes.
+stall_watchdog() {
+  seen=; idle=0
+  while kill -0 "$1" 2>/dev/null; do
+    sleep 1
+    cur=
+    read cur 2>/dev/null < "$BEAT"
+    if [ "$cur" = "$seen" ]; then idle=$((idle+1)); else seen=$cur; idle=0; fi
+    if [ "$idle" -ge "$STALL_S" ]; then
+      echo "campaign: no step finished in ${STALL_S}s (last step ${seen:-none}); the suite fails closed" >&2
+      kill -TERM "$1" 2>/dev/null
+      sleep 2
+      kill -KILL "$1" 2>/dev/null
+      stall_release
+      return 1
+    fi
+  done
+  return 0
+}
+stall_release() { cleanup; }
 
 # Free KB on /data, after a sync so the count is current.
 free_kb() { sync; df -k /data | tail -1 | awk '{print $4}'; }
@@ -111,25 +160,45 @@ stop_sup() {
   wait "$SUP" 2>/dev/null
 }
 
-# Send one tag; prints ok, refused or lost (the service died under it).
+# Send one tag; sets SEND_R to ok, refused or lost (the service died under it).
+# The shell does not wait on a pipe's end of file here: no command
+# substitution and no pipeline, so the sender's output goes through files in
+# RAM, and grep, tr and read take it from there.
 send() { # $1 tag
-  out=$($R_SEND ./radio_rm_write $1 -1 2>&1)
-  case "$out" in
-    *"Bad message"*) r=refused ;;
-    *"wrote"*) r=ok ;;
-    *) r=lost ;;
-  esac
-  if [ -n "$SEED" ]; then
-    echo "send $1: $r: $(echo "$out" | tr -c ' -~\n' '?' | tr '\n' ' ' | sed 's/ *$//')" >> "$SENDS"
+  $R_SEND ./radio_rm_write $1 -1 > "$SENDOUT" 2>&1
+  if grep -q "Bad message" "$SENDOUT"; then
+    SEND_R=refused
+  elif grep -q "wrote" "$SENDOUT"; then
+    SEND_R=ok
+  else
+    SEND_R=lost
   fi
-  echo $r
+  if [ -n "$SEED" ]; then
+    # the writer's own text, as one line of printable characters
+    tr -c ' -~\n' '?' < "$SENDOUT" > "$SENDTMP"
+    tr '\n' ' ' < "$SENDTMP" > "$SENDTMP2"
+    line=
+    IFS= read -r line < "$SENDTMP2"
+    line=${line%"${line##*[! ]}"}
+    echo "send $1: $SEND_R: $line" >> "$SENDS"
+  fi
 }
 
 runs() { if [ -f exits.log ]; then wc -l < exits.log | tr -d ' '; else echo 0; fi; }
 
+# The same count as runs, left in RUNS, for the send loop's use.
+count_runs() {
+  RUNS=0
+  if [ -f exits.log ]; then
+    wc -l < exits.log > "$RUNSTMP"
+    read RUNS < "$RUNSTMP"
+  fi
+}
+
 # After a lost send: wait for the loop to log the exit, then for the new service.
 relaunched() { # $1 runs before the send
-  k=0; while [ "$(runs)" -le $1 ] && [ $k -lt 250 ]; do sleep 0.04; k=$((k+1)); done
+  k=0; count_runs
+  while [ "$RUNS" -le $1 ] && [ $k -lt 250 ]; do sleep 0.04; k=$((k+1)); count_runs; done
   k=0; while [ ! -e /dev/radio ] && [ $k -lt 250 ]; do sleep 0.04; k=$((k+1)); done
 }
 
@@ -164,8 +233,11 @@ arm() { # $1 name, $2 sup/nosup, rest: radio_rm arguments
     done
   fi
   cores0=$(ls $DUMPS | wc -l | tr -d ' ')
+  beat
   free0=$(free_kb)
+  beat
   [ $sup = sup ] && start_sup
+  beat
   check "$name: reprieved running" $([ $sup = sup ] && echo 1 || echo 0) $(running reprieved)
   check "$name: no dumper running" 0 $(running dumper)
   cases0=$(cases)
@@ -194,15 +266,18 @@ arm() { # $1 name, $2 sup/nosup, rest: radio_rm arguments
       echo 'armed: the service never logged its subscription before the first send; it fails closed' >&2
     check "$name: the service subscribed to the door before the first send" 1 "$([ "$(doorsubs)" -gt "$door0" ] && echo 1 || echo 0)"
   fi
+  beat
   first=$(pidin -p radio_rm -f a | grep '[0-9]' | tr -d ' ')
   $R_HEAD ./headunit 50 > "$HOLDLOG" 2>&1 & HU=$!
   sleep 0.3
+  beat
 
   good_ok=0; good_sent=0; p_ok=0; p_refused=0; p_lost=0; i=0
   while [ $i -lt $N ]; do
     for t in good poison good; do
-      before=$(runs)
-      r=$(send $t.id3)
+      count_runs; before=$RUNS
+      send $t.id3; r=$SEND_R
+      beat
       [ $r = lost ] && relaunched $before
       if [ $t = good ]; then
         good_sent=$((good_sent+1)); [ $r = ok ] && good_ok=$((good_ok+1))
@@ -219,10 +294,12 @@ arm() { # $1 name, $2 sup/nosup, rest: radio_rm arguments
   # service restarts itself cleanly once its last client has gone.
   touch stop
   kill -TERM $HU; wait $HU
+  beat
   HOLD=$(grep '^HEADUNIT' "$HOLDLOG" | tail -1)
   k=0; while kill -0 $LOOP 2>/dev/null && [ $k -lt 50 ]; do sleep 0.04; k=$((k+1)); done
   slay -f radio_rm 2>/dev/null
   wait $LOOP
+  beat
   if [ $name = armed ]; then
     # the supervisor logs the service's death; let it finish that line before
     # it is stopped, so the log kept for the seal ends on a whole line
@@ -234,7 +311,9 @@ arm() { # $1 name, $2 sup/nosup, rest: radio_rm arguments
       echo 'armed: the service death was not logged within 5s; the seal will likely fail closed' >&2
   fi
   [ $sup = sup ] && stop_sup
+  beat
   free1=$(free_kb)
+  beat
   cores1=$(ls $DUMPS | wc -l | tr -d ' ')
   if [ $name = armed ]; then
     cp "$SENDS" campaign-sends.txt && cp "$LOG" campaign-reprieved.log || exit 1
@@ -302,6 +381,10 @@ check "guest dir is on /data (the disk check measures it)" "$(mnt /data)" "$(mnt
 # With no dumper running nothing can write a core file, so the core count below
 # guards the setup (an existing dumper directory, no dumper), not an observation.
 check "dumper directory exists" yes $([ -d $DUMPS ] && echo yes || echo no)
+
+beat
+( trap - EXIT HUP INT TERM PIPE; stall_watchdog $$ ) &
+WD=$!
 
 if [ -n "$SEED" ]; then
   arm armed sup ledger

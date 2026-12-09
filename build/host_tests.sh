@@ -379,6 +379,77 @@ check "an unarmed case counts for nothing" "0 0" "$(rearm_count "$D/d")"
 check "a declined case beside an armed one adds none" "1 2" "$(rearm_count "$D/e")"
 rm -rf "$D"
 
+echo "== campaign_trials.sh: the send loop never waits on a pipe, and a stalled suite fails closed"
+# The functions as the guest script defines them, run here by sh with stub
+# senders: no QNX.
+D=$(mktemp -d)
+send_body=$(sed -n '/^send() {/,/^}/p' "$SRC/build/campaign_trials.sh" | grep -v '^ *#')
+loop_body=$(sed -n '/^  while \[ \$i -lt \$N \]; do$/,/^  done$/p' "$SRC/build/campaign_trials.sh" | grep -v '^ *#')
+check "the send function was found" 1 "$(echo "$send_body" | grep -c '^send() {')"
+check "the send loop was found" 1 "$(echo "$loop_body" | grep -c 'send \$t.id3')"
+check "  send has no command substitution" 0 "$(echo "$send_body" | grep -c '\$([^(]')"
+check "  and no pipeline" 0 "$(echo "$send_body" | grep -c '|')"
+check "  the loop has no command substitution" 0 "$(echo "$loop_body" | grep -c '\$([^(]')"
+check "  and no pipeline" 0 "$(echo "$loop_body" | grep -c '|')"
+count_body=$(sed -n '/^count_runs() {/,/^}/p' "$SRC/build/campaign_trials.sh" | grep -v '^ *#')
+check "  nor has the run count it uses" 0 "$(echo "$count_body" | grep -c '\$([^(]\||')"
+{
+    printf 'R_SEND=; SEED=x\nSENDOUT="%s/out"; SENDTMP="%s/t1"; SENDTMP2="%s/t2"; SENDS="%s/sends"\ncd "%s"\n' "$D" "$D" "$D" "$D" "$D"
+    printf '%s\n' "$send_body"
+    printf 'send good.id3\necho "$SEND_R"\n'
+} > "$D/send.sh"
+for w in ok refused lost; do
+    case $w in
+        ok) text='radio_rm_write: wrote 47 bytes' ;;
+        refused) text='radio_rm_write: write failed: Bad message' ;;
+        lost) text='radio_rm_write: write failed: No such process' ;;
+    esac
+    printf '#!/bin/sh\necho "%s"\n' "$text" > "$D/radio_rm_write"
+    chmod +x "$D/radio_rm_write"
+    got=$(sh "$D/send.sh" 2>&1)
+    check "send classifies the writer's line: $w" "$w" "$got"
+    check "  and keeps its line, as the capture reads it" "send good.id3: $w: $text" "$(tail -1 "$D/sends")"
+    rm -f "$D/sends"
+done
+# bytes outside the printable range become ?, blank ends are dropped
+printf '#!/bin/sh\nprintf "a\\001b\\n  \\n"\n' > "$D/radio_rm_write"
+chmod +x "$D/radio_rm_write"
+sh "$D/send.sh" > /dev/null 2>&1
+check "unprintable bytes become ?, blank ends are dropped" "send good.id3: lost: a?b" "$(tail -1 "$D/sends")"
+# the watchdog: the suite is a sleeping process, the beat a file
+wd_run() { # $1 stall seconds, $2 beats to make (one a second), $3 the suite's life in seconds
+    rm -f "$D/released"
+    sleep "$3" &
+    suite=$!
+    echo 0 > "$D/beat"
+    (
+        BEAT="$D/beat"; STALL_S=$1
+        eval "$(sed -n '/^stall_watchdog() {/,/^}/p' "$SRC/build/campaign_trials.sh")"
+        stall_release() { echo released > "$D/released"; }
+        stall_watchdog "$suite"
+    ) > "$D/wd.out" 2>&1 &
+    wd=$!
+    b=1
+    while [ "$b" -le "$2" ]; do sleep 1; echo "$b" > "$D/beat"; b=$((b+1)); done
+    wait "$wd"; WRC=$?
+    kill -0 "$suite" 2>/dev/null && SUITE_ALIVE=yes || SUITE_ALIVE=no
+    kill -KILL "$suite" 2>/dev/null
+    wait "$suite" 2>/dev/null
+}
+wd_run 3 0 30
+check "no step finished in the bound: the watchdog fails closed" "1 no yes" "$WRC $SUITE_ALIVE $([ -e "$D/released" ] && echo yes || echo no)"
+check "  and says so" 1 "$(grep -c '^campaign: no step finished in 3s (last step 0); the suite fails closed$' "$D/wd.out")"
+wd_run 3 5 6
+check "steps keep finishing: the watchdog stays quiet" "0 no" "$WRC $([ -e "$D/released" ] && echo yes || echo no)"
+check "  and writes nothing" 0 "$(wc -c < "$D/wd.out" | tr -d ' ')"
+rm -rf "$D"
+
+echo "== radio_rm_write.c: a wait for the answer is bounded"
+check "the join waits at most RADIO_WRITE_TIMEOUT_S seconds, default 30" "1 1" \
+    "$(grep -c '_NTO_TIMEOUT_JOIN' "$SRC/victim/radio_rm_write.c") $(grep -c 'return s > 0 ? s : 30;' "$SRC/victim/radio_rm_write.c")"
+check "  and on a timeout names it and exits 3" "1 1" \
+    "$(grep -c 'radio_rm_write: no reply within %ld s' "$SRC/victim/radio_rm_write.c") $(grep -c '_exit(3);' "$SRC/victim/radio_rm_write.c")"
+
 echo "== stock dumper startup regressions"
 bash "$SRC/build/test_stock_dumper.sh"; RC=$?
 check "stock dumper startup tests pass" 0 "$RC"
