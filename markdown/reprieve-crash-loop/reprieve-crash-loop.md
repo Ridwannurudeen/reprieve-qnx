@@ -41,10 +41,10 @@ Reprieve can keep the next copy of that request off the service.
 - A QEMU guest booted from an image the Reprieve scripts build, reachable over SSH
   at `root@127.0.0.1:2227`.
 
-Run host commands from a Reprieve checkout at commit 5187485 inside WSL Ubuntu-24.04,
+Run host commands from a Reprieve checkout at commit 862a822 inside WSL Ubuntu-24.04,
 with QEMU, working `/dev/kvm`, and `~/.ssh/id_ed25519` plus its public key.
 Get it with `git clone https://github.com/Ridwannurudeen/reprieve-qnx.git`, then
-`cd reprieve-qnx && git checkout 5187485`, before running the setup commands; the
+`cd reprieve-qnx && git checkout 862a822`, before running the setup commands; the
 codelabs repository is not the source checkout.
 
 ## Set up the toolchain and guest
