@@ -40,9 +40,9 @@ def minimised_lines():
     )
 
 
-def case_lines(origin, status, armed, request, extra=()):
+def case_lines(origin, status, armed, request, extra=(), case=0):
     lines = [
-        "case: 0",
+        f"case: {case}",
         f"origin: {origin}",
         f"status: {status}",
         f"armed: {armed}",
@@ -273,6 +273,15 @@ class VerifyTests(unittest.TestCase):
         self.pack.write()
         self.refused("revoked key")
 
+    def test_revoked_after_an_active_line_for_the_same_key(self):
+        a = public_hex(self.pack.a)
+        self.pack.roster_text = (
+            f"unit-a {a} active\nunit-a {a} revoked\n"
+            f"unit-b {public_hex(self.pack.b)} active\n"
+        )
+        self.pack.write()
+        self.refused("revoked key")
+
     def test_mistyped_status_is_no_entry(self):
         self.pack.roster_text = f"unit-a {public_hex(self.pack.a)} actve\nunit-b {public_hex(self.pack.b)} active\n"
         self.pack.write()
@@ -298,6 +307,24 @@ class VerifyTests(unittest.TestCase):
         self.pack.herd()
         self.pack.write()
         self.refused("request-sha256 disagrees")
+
+    def test_local_case_not_armed(self):
+        local = case_lines("local", "LOCAL, UNPROVEN", "no", REQUEST, FAULT)
+        self.pack.files["case.meta"] = ("reprieve-meta: 1\n" + "\n".join(local) + "\n").encode()
+        self.pack.files["export.case"] = export_of(local, REQUEST)
+        self.pack.files["reprieved.log"] = self.pack.files["reprieved.log"].replace(
+            b"armed yes", b"armed no"
+        )
+        self.pack.herd()
+        self.pack.write()
+        self.refused("the local case is not armed")
+
+    def test_received_undriven_not_zero(self):
+        self.pack.files["received.meta"] = self.pack.files["received.meta"].replace(
+            b"crashes: 3/3\n", b"crashes: 3/3\nundriven: 1\n"
+        )
+        self.pack.write()
+        self.refused("received.meta: undriven is 1, not 0")
 
     def log_with(self, old, new):
         log = self.pack.files["reprieved.log"]
@@ -710,7 +737,8 @@ class Fleet:
                 "IMPORTED, PROVEN",
                 "yes",
                 REQUEST,
-                ("verdict: FATAL ALONE", "crashes: 3/3") + minimised_lines(),
+                ("verdict: FATAL ALONE", "crashes: 3/3", "undriven: 0")
+                + minimised_lines(),
             )
         )
         receiver_log = (
@@ -767,7 +795,8 @@ class Fleet:
                         "IMPORTED, NOT REPRODUCED",
                         "no",
                         GOOD,
-                        ("verdict: NOT REPRODUCED", "crashes: 0/3"),
+                        ("verdict: NOT REPRODUCED", "crashes: 0/3", "undriven: 0"),
+                        case=1,
                     )
                 )
             files["unit.txt"] = "\n".join([ROLE_RECEIVER] + sends).encode() + b"\n"
@@ -1797,6 +1826,11 @@ class FleetTests(unittest.TestCase):
         self.fleet.operators_text = f"ops {public_hex(self.fleet.op)} revoked\n"
         self.refused("antidote.ad: signed by ops's revoked key")
 
+    def test_operator_revoked_after_an_active_line(self):
+        op = public_hex(self.fleet.op)
+        self.fleet.operators_text = f"ops {op} active\nops {op} revoked\n"
+        self.refused("antidote.ad: signed by ops's revoked key")
+
     def test_antidote_malformed(self):
         for files in self.fleet.packs.values():
             files["antidote.ad"] = files["antidote.ad"] + b"x"
@@ -1867,7 +1901,7 @@ class FleetTests(unittest.TestCase):
             b"",
         )
         self.refused(
-            "unit-c/reprieved.log: no re-proof of case 0 FATAL ALONE 3/3, armed"
+            "unit-c/reprieved.log: not exactly one case-0 verdict line"
         )
 
     def test_receiver_log_with_a_crash(self):
@@ -2010,7 +2044,7 @@ class FleetTests(unittest.TestCase):
             b"",
         )
         self.refused(
-            "unit-b/reprieved.log: no re-proof of case 1 NOT REPRODUCED 0/3, not armed"
+            "unit-b/reprieved.log: not exactly one case-1 verdict line"
         )
 
     def test_harmless_case_differs_from_the_origins(self):
@@ -2130,7 +2164,64 @@ class FleetTests(unittest.TestCase):
             b"  import: stored as case-0, IMPORTED, UNPROVEN, not armed\n",
             b"",
         )
-        self.refused("unit-c/reprieved.log: no import of case 0 stored unproven")
+        self.refused("unit-c/reprieved.log: not exactly one case-0 stored line")
+
+    def test_receiver_log_lines_out_of_order(self):
+        stored = b"  import: stored as case-0, IMPORTED, UNPROVEN, not armed\n"
+        started = b"  import case-0: re-proof in flight (pid 81)\n"
+        self.edit("unit-c", "reprieved.log", stored + started, started + stored)
+        self.refused("unit-c/reprieved.log: case-0's lines are out of order")
+
+    def test_receiver_log_line_twice(self):
+        stored = b"  import: stored as case-0, IMPORTED, UNPROVEN, not armed\n"
+        self.edit("unit-c", "reprieved.log", stored, stored + stored)
+        self.refused("unit-c/reprieved.log: not exactly one case-0 stored line")
+
+    def test_declined_stored_before_the_armed_verdict(self):
+        log = self.fleet.packs["unit-b"]["reprieved.log"].decode().split("\n")
+        first = [i for i, x in enumerate(log) if "case-1" in x and "stored" in x][0]
+        line = log.pop(first)
+        verdict = [i for i, x in enumerate(log) if x.startswith("  re-proof case-0")][0]
+        log.insert(verdict, line)
+        self.fleet.packs["unit-b"]["reprieved.log"] = "\n".join(log).encode()
+        self.refused("case 1 is stored before case 0 has its verdict")
+
+    def test_received_case_number(self):
+        self.edit("unit-c", "received.meta", b"case: 0\n", b"case: 2\n")
+        self.refused("unit-c: received.meta: not case 0")
+
+    def test_declined_case_number(self):
+        self.edit("unit-b", "declined.meta", b"case: 1\n", b"case: 0\n")
+        self.refused("unit-b/declined.meta: not case 1")
+
+    def test_receiver_undriven_not_zero(self):
+        self.edit("unit-c", "received.meta", b"undriven: 0\n", b"undriven: 1\n")
+        self.refused("unit-c: received.meta: undriven is 1, not 0")
+
+    def test_declined_undriven_not_zero(self):
+        self.edit("unit-b", "declined.meta", b"undriven: 0\n", b"undriven: 2\n")
+        self.refused("unit-b/declined.meta: undriven is 2, not 0")
+
+    def test_secure_pack_without_an_undriven_count(self):
+        self.fleet_of(policy="secure")
+        self.edit("unit-c", "received.meta", b"undriven: 0\n", b"")
+        self.refused("unit-c: received.meta: undriven is None, not 0")
+
+    def test_unit_directory_that_is_a_symlink(self):
+        self.fleet.write()
+        unit = self.fleet.dir / "unit-c"
+        elsewhere = self.fleet.root / "elsewhere"
+        unit.rename(elsewhere)
+        unit.symlink_to(elsewhere, target_is_directory=True)
+        with self.assertRaises(verify.Refused) as caught:
+            verify.verify_fleet(
+                self.fleet.dir,
+                self.fleet.roster,
+                self.fleet.operators,
+                self.fleet.pins_path,
+                say=lambda line: None,
+            )
+        self.assertIn("unit-c: a symlinked directory", str(caught.exception))
 
     def refused_as_written(self, fragment):
         with self.assertRaises(verify.Refused) as caught:

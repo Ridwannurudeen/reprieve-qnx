@@ -37,6 +37,19 @@ file or a design decision in this repository.
   boot-loop demonstration requires the image without a security policy: on the
   enforcing image the victim has no filesystem write, so it cannot persist its
   store, and the trial refuses the typed image.
+- **A re-proof runs the file at a path, and checks what it started.** The
+  supervisor records the path of a service's executable (`/proc/<pid>/exefile`)
+  when the service subscribes, and the re-proof starts its clean copies from that
+  path. Before a copy counts, the supervisor digests the copy's mapped code and
+  compares it with the case's `binary-sha256`. If the file at the path was
+  replaced, the copies do not match, the re-proof ends UNPROVEN and the case is not
+  armed (`build/door_trials.sh`, `src/reprieved.c` `copy_matches_binary`). The
+  check is made when each copy starts, not continuously.
+- **The executable digest covers executable segments only.** `exec_digest`
+  hashes the ELF header and the executable `PT_LOAD` segments. A replacement with
+  the same code and different read-only data digests the same, so it passes the
+  re-proof copy check and binds the door as the original does (`docs/BUILD.md`
+  "What the executable digest is").
 - **Units are not shown running together.** The capture records units one at a
   time, each a fresh image booted alone, and the packs carry no clock to prove
   the order (`evidence/README.md` "What it does not prove").

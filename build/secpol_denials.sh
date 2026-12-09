@@ -1,5 +1,5 @@
 #!/bin/sh
-# Run in the enforcing guest; retain each exact probe and audit record for review.
+# Run in the enforcing guest; retain each exact probe and audit record for inspection.
 [ "$#" = 1 ] || { echo 'usage: sh secpol_denials.sh <guest-dir>'; exit 2; }
 DIR=$1
 cd "$DIR" || exit 1

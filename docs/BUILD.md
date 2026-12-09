@@ -132,7 +132,7 @@ rejects an image whose policy marking does not match the requested mode.
 The platform policy starts from the SDP generator's QEMU boot policy. To examine
 new workload requirements, build and boot mode `develop` instead of `secure`;
 this uses the SDP's `open` mode with the same initial policy and component
-launches. Read `/dev/secpolgenerate/policy`, `unused` and `errors`, then review
+launches. Read `/dev/secpolgenerate/policy`, `unused` and `errors`, then inspect
 each proposed rule. Open mode permits policy generation and is not an enforcing
 deployment. In secure mode, the monitor starts after `secpolpush`, as UID 40,
 without the generator's `-u` or `-t` options, and only observes errors.
@@ -345,8 +345,8 @@ reprieve_rewind_dispatch(ctp);                 /* instead of dispatch_handler() 
   memory high-water mark rises by that arena.
 
 ```sh
-bash build/run_rewind_trials.sh         # one round, both ways out of the handler
-bash build/run_rewind_trials.sh 3       # three rounds
+bash build/run_rewind_trials.sh         # one pass, both ways out of the handler
+bash build/run_rewind_trials.sh 3       # three passes
 ```
 
 The trials drive the victim with good tags, poisons by `write()` and `devctl()`,
@@ -423,7 +423,7 @@ exits non-zero when a check fails:
 ## Thread-pool trials: which requests in flight become cases
 
 ```sh
-REPRIEVE_GUEST_PORT=<port> bash build/run_pool_trials.sh [rounds]   # default 1
+REPRIEVE_GUEST_PORT=<port> bash build/run_pool_trials.sh [passes]   # default 1
 ```
 
 The new runners (`run_pool_trials.sh`, `run_case_test_trials.sh`,
@@ -498,7 +498,7 @@ supervisor (an armed door would refuse the request rather than test the
 build), and a path that is already served.
 
 ```sh
-REPRIEVE_GUEST_PORT=<port> bash build/run_case_test_trials.sh [rounds]   # default 1
+REPRIEVE_GUEST_PORT=<port> bash build/run_case_test_trials.sh [passes]   # default 1
 ```
 
 This makes one real case per service on the guest: `/dev/radio` by `write()`,
@@ -769,7 +769,7 @@ reprieve-antidote receive -o <operators> -s <state> --from <path>
 
 The antidote trials run on one guest, on the plain image and on the enforcing
 ones (`build/build_secpol_image.sh`'s images, moved with `REPRIEVE_SECPOL_VM`,
-`REPRIEVE_SECPOL_PORT` and `REPRIEVE_SECPOL_MEM`). Each round runs every case in
+`REPRIEVE_SECPOL_PORT` and `REPRIEVE_SECPOL_MEM`). Each pass runs every case in
 `build/antidote_trials.sh`; the enforcing images also run its denials. Then the
 guest reboots and the unit's state is checked again:
 
@@ -793,7 +793,7 @@ request against clean starts of the binary that crashed and classifies it:
 ./reprieve-repro radio_rm poison.id3 -runs=3 -min       # also delta-debug
 ```
 
-`-runs N` clean-start copies each feed the request through the real parse path
+`-runs=N` clean-start copies each feed the request through the real parse path
 on a private `/dev/repro/<pid>-<n>` device; a fault-signal death is a crash.
 The verdict is FATAL ALONE (N/N), STATE-DEPENDENT (some), NOT REPRODUCED
 (none), or UNPROVEN when at least one clean start could not run: it could not
@@ -807,7 +807,10 @@ supervisor's dumper slot. Each copy is started as `<exe> dev=<path> nodoor`:
 it mounts a private device so it never touches the live `/dev/radio`, and it
 does not consult the door, so a request already armed still reaches the parse
 path (see `victim/radio_rm.c`, `dev=<path>` and `nodoor`). A service that is
-re-proved must accept both words.
+re-proved must accept both words. When the engine reports to the supervisor (-report=<case>),
+the supervisor first digests each copy's mapped code and compares it with the case's
+inary-sha256; a copy that differs (the file at the recorded path was replaced) is not driven,
+so the verdict is UNPROVEN. -timeout=MS must be above 0.
 
 What this is for: an imported case is armed only after a FATAL ALONE
 re-proof on this machine, and a fixed build's refusal can be said to retire only

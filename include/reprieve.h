@@ -140,6 +140,18 @@ typedef struct {
                                        the verdict is honest UNPROVEN, never a
                                        NOT REPRODUCED or FATAL ALONE */
 
+/* reprieve-repro -> reprieved: "the clean-start copy with this pid is running
+ * the executable this re-proof is bound to?" The supervisor digests the copy's
+ * mapped code as it digests a subscribing service (see exec_digest in
+ * src/reprieved.c) and compares it with the binary-sha256 of the case in
+ * flight; EOK when equal, EACCES when not, EPERM from any process but the
+ * re-proof in flight. The engine drives a copy only after EOK. */
+#define REPRIEVE_MSG_COPY 0x5257
+typedef struct {
+    uint16_t type; /* REPRIEVE_MSG_COPY */
+    uint16_t pad;
+    int32_t  pid;  /* the copy */
+} reprieve_copy_msg_t;
 /* Enforcing-image identities for the re-proof engine (reprieve_repro_t) and its
  * vulnerable clean-start copies (reprieve_repro_copy_t), matched by
  * build/secpol/reprieve.policy (settypeid, spawn_setuid, xprocess_query) and

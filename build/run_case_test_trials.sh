@@ -3,7 +3,7 @@
 # Build, make real cases on the QEMU guest, turn them into regression tests on
 # this host (tools/case_to_test.py, no QNX SDK), and run the tests on the guest
 # against the vulnerable and the fixed builds. Run inside WSL:
-#   REPRIEVE_GUEST_PORT=<port> bash build/run_case_test_trials.sh [rounds]   (default 1)
+#   REPRIEVE_GUEST_PORT=<port> bash build/run_case_test_trials.sh [passes]   (default 1)
 # REPRIEVE_GUEST_PORT is required; REPRIEVE_WORK and REPRIEVE_GUEST_DIR are the
 # same overrides as build/build.sh. Exits non-zero when a check fails.
 set -e
@@ -13,7 +13,7 @@ WORK=${REPRIEVE_WORK:-$HOME/work/reprieve-build}
 GDIR=${REPRIEVE_GUEST_DIR:-/tmp}
 PORT=${REPRIEVE_GUEST_PORT:?set REPRIEVE_GUEST_PORT to the ssh port of your own guest}
 export REPRIEVE_GUEST_PORT
-ROUNDS=${1:-1}
+PASSES=${1:-1}
 GUEST=root@127.0.0.1
 SSHOPT="-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR"
 T=$WORK/casetest
@@ -59,8 +59,8 @@ EOF
 
 bash "$SRC/build/build_pool.sh"
 scp $SSHOPT -P "$PORT" "$SRC/build/case_test_trials.sh" "$GUEST":"$GDIR"/ >/dev/null
-for r in $(seq 1 "$ROUNDS"); do
-    echo "=== round $r of $ROUNDS"
+for r in $(seq 1 "$PASSES"); do
+    echo "=== pass $r of $PASSES"
     ssh $SSHOPT -p "$PORT" "$GUEST" "cd $GDIR; sh case_test_trials.sh $GDIR make"
     rm -rf "$T"
     mkdir -p "$T"

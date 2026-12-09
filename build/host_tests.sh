@@ -46,7 +46,7 @@ case "\$cmd" in
     *secpol_denials.sh*) exec outcome denials ;;
     *antidote_trials.sh*) cat "$T/antidote-\${cmd##* }.out" 2>/dev/null; exec outcome "antidote-\${cmd##* }" ;;
     *twoboot_trials.sh*) exec outcome "twoboot-\${cmd##* }" ;;
-    *campaign_trials.sh*) outcome campaign-round > /dev/null || exit 1; cat "$T/campaign-round.out" 2>/dev/null ;;
+    *campaign_trials.sh*) outcome campaign-pass > /dev/null || exit 1; cat "$T/campaign-pass.out" 2>/dev/null ;;
     *ensure_stock_dumper*) exec outcome dumper-start ;;
     *'fleet_capture_guest.sh'*' denials') exec outcome fleet-denials ;;
     *'fleet_capture_guest.sh'*' origin') exec outcome fleet-origin ;;
@@ -115,9 +115,9 @@ check "  the door still runs" 1 "$(called run_door_trials-door)"
 check "  plain import still runs" 1 "$(called run_door_trials-import)"
 check "  rewind, hardening, stack and the Herd still run" "1 1 1 1" \
     "$(called run_rewind_trials-1) $(called run_hardening_trials) $(called stack_demo) $(called herd)"
-check "  the first failure is named" 1 "$(said '^first failure: round-1-regression$')"
-check "  the regression is reported FAIL" 1 "$(said '^round-1-regression +FAIL$')"
-check "  the import is reported PASS" 1 "$(said '^round-1-import +PASS$')"
+check "  the first failure is named" 1 "$(said '^first failure: pass-1-regression$')"
+check "  the regression is reported FAIL" 1 "$(said '^pass-1-regression +FAIL$')"
+check "  the import is reported PASS" 1 "$(said '^pass-1-import +PASS$')"
 rm -rf "$T"
 
 tree run_secpol_trials.sh
@@ -125,7 +125,7 @@ echo run_door_trials-door > "$T/fail"
 runner run_secpol_trials.sh baseline 1
 check "baseline, the door fails: overall failure" 1 "$([ "$RC" -ne 0 ] && echo 1 || echo 0)"
 check "  the import of its export is not run" 0 "$(called run_door_trials-import)"
-check "  and is reported blocked by the door" 1 "$(said '^round-1-import +BLOCKED by round-1-door$')"
+check "  and is reported blocked by the door" 1 "$(said '^pass-1-import +BLOCKED by pass-1-door$')"
 check "  the independent suites still run" "1 1 1" \
     "$(called run_rewind_trials-1) $(called run_hardening_trials) $(called herd)"
 rm -rf "$T"
@@ -136,10 +136,10 @@ runner run_secpol_trials.sh baseline 2
 check "baseline, the reboot fails: overall failure" 1 "$([ "$RC" -ne 0 ] && echo 1 || echo 0)"
 check "  nothing that needs the guest runs after it" "0 0 0 0" \
     "$(called run_door_trials-import) $(called run_rewind_trials-1) $(called run_hardening_trials) $(called herd)"
-check "  the image check is reported blocked by the boot" 1 "$(said '^round-1-policy +BLOCKED by round-1-boot$')"
-check "  and the import by the image check" 1 "$(said '^round-1-import +BLOCKED by round-1-policy$')"
-check "  round 2's regression is reported blocked" 1 "$(said '^round-2-regression +BLOCKED by round-1-')"
-check "  the first failure is the boot" 1 "$(said '^first failure: round-1-boot$')"
+check "  the image check is reported blocked by the boot" 1 "$(said '^pass-1-policy +BLOCKED by pass-1-boot$')"
+check "  and the import by the image check" 1 "$(said '^pass-1-import +BLOCKED by pass-1-policy$')"
+check "  pass 2's regression is reported blocked" 1 "$(said '^pass-2-regression +BLOCKED by pass-1-')"
+check "  the first failure is the boot" 1 "$(said '^first failure: pass-1-boot$')"
 rm -rf "$T"
 
 tree run_secpol_trials.sh
@@ -148,7 +148,7 @@ echo herd > "$T/fail"
 runner run_secpol_trials.sh secure 1
 check "secure, the Herd fails: overall failure" 1 "$([ "$RC" -ne 0 ] && echo 1 || echo 0)"
 check "  the import of the Herd's export is not run" 0 "$(called run_door_trials-import)"
-check "  and is reported blocked" 1 "$(said '^round-1-import +BLOCKED by round-1-herd')"
+check "  and is reported blocked" 1 "$(said '^pass-1-import +BLOCKED by pass-1-herd')"
 check "  the denials suite still runs" 1 "$(called denials)"
 rm -rf "$T"
 
@@ -156,8 +156,8 @@ tree run_secpol_trials.sh
 echo 'policy id:1a2b (immutable)' > "$T/policy"
 echo stack_demo > "$T/fail"
 runner run_secpol_trials.sh test-secure 2
-check "test-secure, the stack fails in each round: overall failure" 1 "$([ "$RC" -ne 0 ] && echo 1 || echo 0)"
-check "  both rounds run every other suite" "2 2 2" \
+check "test-secure, the stack fails in each pass: overall failure" 1 "$([ "$RC" -ne 0 ] && echo 1 || echo 0)"
+check "  both passes run every other suite" "2 2 2" \
     "$(called run_hardening_trials) $(called herd) $(called denials)"
 rm -rf "$T"
 
@@ -203,28 +203,28 @@ check "test-secure, the guest reports no re-proof arming: fails" 1 "$([ "$RC" -n
 check "  before any trial runs" 0 "$(called antidote-all)"
 rm -rf "$T"
 
-echo "== run_twoboot_trials.sh: one owned evidence directory per round, transfer files removed"
+echo "== run_twoboot_trials.sh: one owned evidence directory per pass, transfer files removed"
 tree run_twoboot_trials.sh
 mkdir -p "$T/work.assets"
 echo kept > "$T/work.assets/earlier"
 runner run_twoboot_trials.sh
-check "round 1 passes" 0 "$RC"
-check "  its logs are in their own directory" yes "$([ -s "$T/work.runs/round-1/boot2.log" ] && echo yes || echo no)"
+check "pass 1 succeeds" 0 "$RC"
+check "  its logs are in their own directory" yes "$([ -s "$T/work.runs/pass-1/boot2.log" ] && echo yes || echo no)"
 check "  the case file and key it carried are gone from the host" 0 \
     "$(find "$T" -name 'twoboot.ad' -o -name 'twoboot.pub' | wc -l)"
 check "  and from the guest" 1 "$(called 'ssh-rm')"
 check "  a directory it did not create is left alone" kept "$(cat "$T/work.assets/earlier" 2>/dev/null)"
-echo mine > "$T/work.runs/round-1/note"
+echo mine > "$T/work.runs/pass-1/note"
 runner run_twoboot_trials.sh
-check "round 2 passes" 0 "$RC"
-check "  into a directory of its own" yes "$([ -s "$T/work.runs/round-2/boot2.log" ] && echo yes || echo no)"
-check "  round 1's directory is untouched" mine "$(cat "$T/work.runs/round-1/note" 2>/dev/null)"
+check "pass 2 succeeds" 0 "$RC"
+check "  into a directory of its own" yes "$([ -s "$T/work.runs/pass-2/boot2.log" ] && echo yes || echo no)"
+check "  pass 1's directory is untouched" mine "$(cat "$T/work.runs/pass-1/note" 2>/dev/null)"
 echo twoboot-boot2 > "$T/fail"
 runner run_twoboot_trials.sh
-check "round 3, boot 2 fails: the run fails" 1 "$([ "$RC" -ne 0 ] && echo 1 || echo 0)"
+check "pass 3, boot 2 fails: the run fails" 1 "$([ "$RC" -ne 0 ] && echo 1 || echo 0)"
 check "  and still removes what it carried" 0 \
     "$(find "$T" -name 'twoboot.ad' -o -name 'twoboot.pub' | wc -l)"
-check "  its logs are kept in round-3" yes "$([ -s "$T/work.runs/round-3/boot2.log" ] && echo yes || echo no)"
+check "  its logs are kept in pass-3" yes "$([ -s "$T/work.runs/pass-3/boot2.log" ] && echo yes || echo no)"
 rm -rf "$T"
 
 echo "== hardening_trials.sh: a missing digest or subscription is a named failure, never a match"
@@ -280,7 +280,7 @@ OUT=$(bash "$SRC/build/test_run_campaign.sh" 2>&1); rc=$?
 printf '%s\n' "$OUT"
 check "test_run_campaign.sh: all its checks pass" 0 "$rc"
 
-# A clean campaign round log: three CAMPAIGN arms and the suite's last line.
+# A clean campaign pass log: three CAMPAIGN arms and the suite's last line.
 campaign_log() { # $1 n
   local n=$1
   echo "== arm restart: noise the parser skips | expected 1 | got 1 | PASS"
@@ -290,32 +290,32 @@ campaign_log() { # $1 n
   echo "== campaign n=$n: 0 failed"
 }
 
-echo "== run_campaign.sh: an unfinished round stops the run before a second round"
+echo "== run_campaign.sh: an unfinished pass stops the run before a second pass"
 tree run_campaign.sh
 crunner run_campaign.sh 5 2
-check "an unfinished round fails the run" 1 "$([ "$RC" -ne 0 ] && echo 1 || echo 0)"
-check "  it runs no second round" 1 "$(called campaign-round)"
+check "an unfinished pass fails the run" 1 "$([ "$RC" -ne 0 ] && echo 1 || echo 0)"
+check "  it runs no second pass" 1 "$(called campaign-pass)"
 check "  it directs the operator to the guest log" 1 "$(said 'inspect its guest log')"
 rm -rf "$T"
 
 echo "== run_campaign.sh: the stock dumper is established before the build and trials"
 tree run_campaign.sh
-campaign_log 5 > "$T/campaign-round.out"
+campaign_log 5 > "$T/campaign-pass.out"
 crunner run_campaign.sh 5 1
 check "successful startup passes the run" 0 "$RC"
 check "  the startup check was made once" 1 "$(called dumper-start)"
-check "  before the build and round" 'dumper-start build_stack campaign-round' \
-    "$(grep -E '^(dumper-start|build_stack|campaign-round)$' "$T/calls" | paste -sd ' ' -)"
-check "  and the summary accepts the round" 1 "$(said 'campaign: every count as expected')"
+check "  before the build and pass" 'dumper-start build_stack campaign-pass' \
+    "$(grep -E '^(dumper-start|build_stack|campaign-pass)$' "$T/calls" | paste -sd ' ' -)"
+check "  and the summary accepts the pass" 1 "$(said 'campaign: every count as expected')"
 rm -rf "$T"
 
 tree run_campaign.sh
-campaign_log 5 > "$T/campaign-round.out"
+campaign_log 5 > "$T/campaign-pass.out"
 echo dumper-start > "$T/fail"
 crunner run_campaign.sh 5 1
 check "a dumper startup failure fails the run" 1 "$([ "$RC" -ne 0 ] && echo 1 || echo 0)"
 check "  and reports the startup failure" 1 "$(said 'could not establish the stock dumper')"
-check "  before any build or round" '0 0' "$(called build_stack) $(called campaign-round)"
+check "  before any build or pass" '0 0' "$(called build_stack) $(called campaign-pass)"
 rm -rf "$T"
 
 echo "== campaign_trials.sh: direct invocation requires a working stock dumper before any arm"
@@ -396,7 +396,7 @@ ftree() {
     : > "$T/src/tools/evidence_sign.c"
     printf '%040d\n' 0 > "$T/src/build/COMMIT"
     FMODE=baseline
-    echo '== campaign n=5: 0 failed' > "$T/campaign-round.out"
+    echo '== campaign n=5: 0 failed' > "$T/campaign-pass.out"
     printf '#!/bin/bash\nexec outcome qcc\n' > "$T/bin/qcc"
     # the antidote build leaves the denial probe in the work directory
     printf '#!/bin/bash\necho probe > "$REPRIEVE_WORK/secpol_probe"\nexec outcome build_antidote\n' > "$T/src/build/build_antidote.sh"
@@ -830,7 +830,7 @@ check "  the step is one named module, not test discovery" 0 "$(echo "$CMD" | gr
 check "  control: test discovery does import the planted package" yes "$([ -e "$S/marker" ] && echo yes || echo no)"
 rm -rf "$S"
 
-for step in fleet-origin:1 fleet-receive-harmless:2 fleet-receive:3 campaign-round:1 fleet-seal:1 verify:3; do
+for step in fleet-origin:1 fleet-receive-harmless:2 fleet-receive:3 campaign-pass:1 fleet-seal:1 verify:3; do
     ftree
     echo "${step%:*}" > "$T/fail"
     frunner 3 5
@@ -1064,5 +1064,115 @@ check "no 64-bit pid is printed (%lld) in reprieved.c" 0 "$(grep -c '%lld' "$SRC
 check "  the fault line and the client line print the plain pid" "1 1" \
     "$(grep -c 'dprintf(fd, "case %d: pid %d (%s) faulted\\n", c, rec.pid, rec.service);' "$SRC/src/reprieved.c") $(grep -c 'client pid %d tid %d REPLY-blocked' "$SRC/src/reprieved.c")"
 
+echo "== a revoked roster line refuses the signer wherever it is (src/herd.c, src/reprieve_antidote.c)"
+check "herd_roster_auth never returns OK from inside the roster scan" 0 "$(grep -c 'return HERD_AUTH_OK' "$SRC/src/herd.c")"
+check "  it ranks a revoked verifying line above an active one" 1 \
+    "$(grep -c 'return revoked_signed ? HERD_AUTH_REVOKED' "$SRC/src/herd.c")"
+check "  the Herd trial appends a revoked line after the active one and expects a refusal" 1 \
+    "$(grep -c "as sender: REJECTED revoked key' herd-serve.log)" "$SRC/build/secpol_herd.sh")"
+check "  the roster and operators readers consume the tail of a long line" "2 1" \
+    "$(grep -c 'herd_fgets_cut(line' "$SRC/src/herd.c") $(grep -c 'herd_fgets_cut(line' "$SRC/src/reprieve_antidote.c")"
+check "  the Herd and antidote trials each put a long comment line ahead of the entries" "1 1" \
+    "$(grep -c "'# %s sender %s revoked" "$SRC/build/secpol_herd.sh") $(grep -c 'pin "# $pad ops' "$SRC/build/antidote_trials.sh")"
+echo "== a re-proof copy counts only when its mapped code is the case's binary"
+check "the engine asks the supervisor about each copy (definition, one call)" 2 \
+    "$(grep -c 'copy_is_bound_binary(pid' "$SRC/src/reprieve_repro.c")"
+check "  the supervisor compares the copy's digest with the case in flight" 1 \
+    "$(grep -c 'memcmp(d, repro\[0\].binary, 32) == 0 ? EOK : EACCES' "$SRC/src/reprieved.c")"
+check "  its policy lets the supervisor read the copies' code" 1 \
+    "$(grep -c 'xprocess_mem_read:1009,1013,1020-1051' "$SRC/build/secpol/reprieve.policy")"
+check "  the door trial replaces the file and expects an unproven, unarmed case" 1 \
+    "$(grep -c 're-proof verdict: unproven, never a verdict on the other program' "$SRC/build/door_trials.sh")"
+echo "== recording, case numbers and the engine's arguments (source checks)"
+check "next_case_number counts case-N.meta as well as case-N.bin" 1 \
+    "$(grep -c 'strcmp(p, ".meta") == 0' "$SRC/src/reprieved.c")"
+check "a re-proof with a full refusal table records armed: no" 1 \
+    "$(grep -c 'rec.armed = room;' "$SRC/src/reprieved.c")"
+check "a failed RLIMIT_CORE=0 spawns no copy" 1 \
+    "$(grep -c 'copy not spawned\\n", strerror(saved)' "$SRC/src/reprieve_repro.c")"
+check "the engine's usage names the options the parser reads" 0 \
+    "$(grep -c -E '\[-(runs|timeout|budget|report) ' "$SRC/src/reprieve_repro.c")"
+check "  and a timeout of 0 or less is refused" 1 "$(grep -c 'timeout_ms <= 0' "$SRC/src/reprieve_repro.c")"
+check "the Herd receiver wants the end line to start a line" 1 \
+    "$(grep -c "buf\[n - 5\] != '\\\\n'" "$SRC/src/reprieve_herd.c")"
+check "request lengths are bounded by REPRIEVE_REQUEST_MAX, not the receive buffer" 0 \
+    "$(grep -c -E '(im|m)->len > sizeof\(req\)' "$SRC/src/reprieved.c")"
+check "the Herd key-derivation info buffer holds two full names" 1 \
+    "$(grep -c 'char info\[2 \* HERD_NAME_MAX + 24\]' "$SRC/src/herd.c")"
+
+echo "== the roster reader on long lines, compiled from the source (host cc)"
+if command -v cc > /dev/null; then
+    H=$(mktemp -d)
+    {
+        printf '#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n#include <limits.h>\n#include <dirent.h>\n'
+        printf '#define HERD_NAME_MAX 32\n#define HERD_KEY_HEX 64\n#define HERD_LINE_MAX 256\n'
+        for f in herd_valid_name nibble herd_from_hex herd_fgets_cut roster_line; do
+            awk -v f="$f" '$0 ~ "^(static )?(int|char \\*) ?" f "\\(" {on=1} on {print} on && /^}/ {on=0}' "$SRC/src/herd.c"
+        done
+        cat <<'HARNESS'
+#ifdef OLD_READER
+/* the reader before the fix: a plain fgets, whose next call starts in the tail of a long line */
+#define READ(b, n, f, c) (*(c) = 0, fgets((b), (n), (f)))
+#else
+#define READ(b, n, f, c) herd_fgets_cut((b), (n), (f), (c))
+#endif
+int main(int argc, char **argv) {
+    FILE *f = fopen(argv[1], "r");
+    char line[HERD_LINE_MAX];
+    int cut;
+    while (READ(line, sizeof(line), f, &cut) != NULL) {
+        char name[HERD_NAME_MAX + 1];
+        unsigned char pub[32];
+        int revoked;
+        if (cut) {
+            puts("CUT");
+        } else if (roster_line(line, name, pub, &revoked)) {
+            printf("%s %s\n", name, revoked ? "revoked" : "active");
+        }
+    }
+    return 0;
+}
+HARNESS
+    } > "$H/rd.c"
+    KEY=$(printf '%064d' 7)
+    pad=$(printf '%253s' '' | tr ' ' x)
+    printf '# %s sender %s revoked\nsender %s active\n' "$pad" "$KEY" "$KEY" > "$H/comment"
+    printf '# %s ops %s revoked\n' "$pad" "$KEY" > "$H/comment-only"
+    printf 'sender %s%300s revoked\nreceiver %s active\n' "$KEY" '' "$KEY" > "$H/entry"
+    if cc -O1 -o "$H/new" "$H/rd.c" 2> "$H/cc.err" && cc -O1 -DOLD_READER -o "$H/old" "$H/rd.c" 2>> "$H/cc.err"; then
+        check "long comment, pre-fix reader: its tail enters as a revoked entry (the trial fails)" \
+            "sender revoked sender active" "$("$H/old" "$H/comment" | tr '\n' ' ' | sed 's/ $//')"
+        check "  long comment, the fix: the tail is no entry (the trial passes)" "sender active" \
+            "$("$H/new" "$H/comment" | tr '\n' ' ' | sed 's/ $//')"
+        check "  a long comment with nothing after it, the fix: no entry" "" "$("$H/new" "$H/comment-only")"
+        check "a truncated entry line, pre-fix reader: read by its head as active" "sender active receiver active" \
+            "$("$H/old" "$H/entry" | tr '\n' ' ' | sed 's/ $//')"
+        check "  a truncated entry line, the fix: flagged cut, so the readers fail closed" "CUT receiver active" \
+            "$("$H/new" "$H/entry" | tr '\n' ' ' | sed 's/ $//')"
+    else
+        cat "$H/cc.err"
+        check "the roster reader harness compiles" 0 1
+    fi
+    # next_case_number: a huge case-N name must not overflow
+    {
+        printf '#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n#include <limits.h>\n#include <dirent.h>\n'
+        awk '/^static int next_case_number\(/ {on=1} on {print} on && /^}/ {on=0}' "$SRC/src/reprieved.c"
+        printf 'int main(int c, char **v) { printf("%%d\\n", next_case_number(v[1])); return 0; }\n'
+    } > "$H/nc.c"
+    mkdir "$H/spool"
+    : > "$H/spool/case-3.meta"
+    : > "$H/spool/case-99999999999999999999999.meta"
+    : > "$H/spool/case-2147483647.bin"
+    : > "$H/spool/case-x.bin"
+    if cc -O1 -o "$H/nc" "$H/nc.c" 2> "$H/cc2.err"; then
+        check "next_case_number skips a case name too large for an int" 4 "$("$H/nc" "$H/spool")"
+    else
+        cat "$H/cc2.err"
+        check "the case-number harness compiles" 0 1
+    fi
+    rm -rf "$H"
+else
+    check "a host C compiler is available for the reader tests" present missing
+fi
 echo "== host tests: $passes passed, $fails failed"
 [ "$fails" -eq 0 ]

@@ -339,7 +339,7 @@ static void *serve_conn(void *arg) {
     } else {
         size_t n = 0;
         if (herd_recv_body(c->fd, deadline, serve_roster, &ch, buf, &n, why, sizeof(why)) == 0) {
-            if (n < 4 || memcmp(buf + n - 4, "end\n", 4) != 0) {
+            if (n < 4 || memcmp(buf + n - 4, "end\n", 4) != 0 || (n > 4 && buf[n - 5] != '\n')) {
                 snprintf(why, sizeof(why), "REJECTED no end line");
             } else {
                 import_body(buf, n, why, sizeof(why));

@@ -169,6 +169,27 @@ int herd_verify_hello(EVP_PKEY *pub, const char *to, const char *from, const cha
     return ok;
 }
 
+char *herd_fgets_cut(char *buf, int size, FILE *f, int *cut) {
+    char *got = fgets(buf, size, f);
+    if (cut != NULL) {
+        *cut = 0;
+    }
+    if (got != NULL && strchr(got, '\n') == NULL && strlen(got) == (size_t)size - 1) {
+        int c = fgetc(f);
+        if (c != EOF && c != '\n' && cut != NULL && strchr(got, '#') == NULL) {
+            *cut = 1;
+        }
+        while (c != EOF && c != '\n') {
+            c = fgetc(f);
+        }
+    }
+    return got;
+}
+
+char *herd_fgets(char *buf, int size, FILE *f) {
+    return herd_fgets_cut(buf, size, f, NULL);
+}
+
 /* One roster line: name, public key, and the status word if it is one we know.
  * A line with any other third word is not an entry: a typo must not enable a
  * key, and it must not silently disable a vehicle either, so the caller sees
@@ -209,11 +230,15 @@ int herd_roster_auth(const char *roster, const char *name, const char *to, const
         return HERD_AUTH_UNKNOWN;
     }
     char line[HERD_LINE_MAX];
-    int known = 0, revoked_signed = 0;
-    while (!revoked_signed && fgets(line, sizeof(line), f) != NULL) {
+    int known = 0, revoked_signed = 0, active_signed = 0, cut, overlong = 0;
+    while (herd_fgets_cut(line, sizeof(line), f, &cut) != NULL) {
         char entry[HERD_NAME_MAX + 1];
         unsigned char pub[32];
         int revoked;
+        if (cut) {
+            overlong = 1; /* the status word may sit past the buffer, so the file cannot be trusted */
+            continue;
+        }
         if (!roster_line(line, entry, pub, &revoked) || strcmp(entry, name) != 0) {
             continue;
         }
@@ -221,16 +246,20 @@ int herd_roster_auth(const char *roster, const char *name, const char *to, const
         EVP_PKEY *k = EVP_PKEY_new_raw_public_key(EVP_PKEY_ED25519, NULL, pub, sizeof(pub));
         int ok = k != NULL && herd_verify_hello(k, to, from, nonce, receiver_eph, sender_eph, sig);
         EVP_PKEY_free(k);
-        if (ok && !revoked) {
-            fclose(f);
-            return HERD_AUTH_OK;
-        }
-        if (ok) {
+        if (ok && revoked) {
             revoked_signed = 1;
+        } else if (ok) {
+            active_signed = 1;
         }
     }
     fclose(f);
-    return revoked_signed ? HERD_AUTH_REVOKED : known ? HERD_AUTH_BAD_SIG : HERD_AUTH_UNKNOWN;
+    /* A revoked key that verifies is refused wherever its line is. An entry line longer than the
+     * buffer refuses every signer: verify.py reads the whole line, this reads its head. */
+    return revoked_signed ? HERD_AUTH_REVOKED
+           : overlong      ? HERD_AUTH_BAD_SIG
+           : active_signed ? HERD_AUTH_OK
+           : known         ? HERD_AUTH_BAD_SIG
+                           : HERD_AUTH_UNKNOWN;
 }
 
 int herd_roster_list(const char *roster, FILE *out) {
@@ -239,10 +268,15 @@ int herd_roster_list(const char *roster, FILE *out) {
         return -1;
     }
     char line[HERD_LINE_MAX];
-    while (fgets(line, sizeof(line), f) != NULL) {
+    int cut;
+    while (herd_fgets_cut(line, sizeof(line), f, &cut) != NULL) {
         char entry[HERD_NAME_MAX + 1], key[HERD_KEY_HEX + 1];
         unsigned char pub[32];
         int revoked;
+        if (cut) {
+            fprintf(stderr, "reprieve-herd: a roster line longer than %d bytes is ignored\n", HERD_LINE_MAX - 1);
+            continue;
+        }
         if (!roster_line(line, entry, pub, &revoked)) {
             continue;
         }
@@ -278,7 +312,7 @@ int herd_derive(EVP_PKEY *mine, const unsigned char peer_pub[32], const char *re
     EVP_PKEY_CTX_free(c);
     EVP_PKEY_free(peer);
 
-    char info[2 * HERD_NAME_MAX + 16];
+    char info[2 * HERD_NAME_MAX + 24];
     int il = snprintf(info, sizeof(info), "REPRIEVE-HERD 2 %s %s", receiver, sender);
     EVP_KDF *hkdf = NULL;
     EVP_KDF_CTX *kc = NULL;

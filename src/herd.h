@@ -75,8 +75,17 @@ enum herd_auth {
     HERD_AUTH_UNKNOWN = -2  /* the name has no entry in the roster */
 };
 
+/* fgets that also consumes the rest of a line longer than the buffer, so the
+ * tail of a long comment line is never read as a line of its own. */
+char *herd_fgets(char *buf, int size, FILE *f);
+/* The same, and *cut is set when the line was longer than the buffer and its
+ * head holds no '#': an entry line whose status word is out of sight. */
+char *herd_fgets_cut(char *buf, int size, FILE *f, int *cut);
+
 /* Verify a handshake signature of name over (to, from, nonce, both ephemeral
- * keys) against the roster. Reads the roster file as it is now. */
+ * keys) against the roster. Reads the roster file as it is now. A signer is refused
+ * when any entry for that name whose key verifies is revoked, wherever its
+ * line is, even if an active line for the same key comes first. */
 int herd_roster_auth(const char *roster, const char *name, const char *to, const char *from, const char *nonce,
                      const char *receiver_eph, const char *sender_eph, const char *sig);
 

@@ -70,8 +70,12 @@ Each QNX facility Reprieve uses, where it lives in this repository, and what it 
   request gets `EBADMSG`.
 - **A fixed build is never bound.** Refusals are tied to the digest of the
   executable's own mapped code, taken from the process, not to a file at a path, so
-  a patched or rebuilt binary starts with no refusals and replacing the file under
-  a running service changes nothing.
+  a patched or rebuilt binary starts with no refusals. A refusal is never bound to
+  a file replaced under a running service. A re-proof, though, starts its clean
+  copies from the path the supervisor read from `/proc/<pid>/exefile` when the
+  service subscribed. The supervisor digests each copy's mapped code, and the copy
+  counts only when that digest equals the case's `binary-sha256`. A file replaced
+  at that path leaves the case UNPROVEN, never proven.
 - **What a local crash proves.** Today a case arms when this machine saw that request
   in flight as the service died. A request that happened to be in flight when the
   service died for some other reason is refused too, until the executable changes.
@@ -126,7 +130,7 @@ It runs three arms, each on a fresh service under the same plain relaunch loop,
 with a head unit holding a connection throughout. Each send waits until the
 service is back, so the restart arm's good-tag count says nothing about tags
 sent while it restarts: a broadcast that arrives in that gap is lost. Counts per
-arm, identical in three rounds at N=100 and in one round at N=1,000, on the
+arm, identical in three passes at N=100 and in one pass at N=1,000, on the
 plain QEMU image; the runner fails on any other count:
 
 | Arm | N | Crashes | Refused at the door | Rewound | Good tags answered |
@@ -148,13 +152,14 @@ that does not grow with N. The head unit's screen log is kept in RAM, outside
 that count; the restart arm's own use grows with N (its relaunch loop logs one
 line per run). The suite starts the stock dumper if the guest has none, stops it
 for each arm, and leaves it stopped when it exits. Run one campaign on a guest at a
-time; after an interrupted round, wait for it to unwind or reboot the guest before
+time; after an interrupted pass, wait for it to unwind or reboot the guest before
 the next run.
 
 ## Evidence
 
 `build/run_fleet_capture.sh` records units one at a time, never together: each
-is a fresh plain QEMU image, booted alone, run, sealed and stopped before the
+is a fresh enforcing (`secure`) QEMU image by default, or a plain one with
+`REPRIEVE_FLEET_MODE=baseline`, booted alone, run, sealed and stopped before the
 next is built. unit-a dies once under the poison, its supervisor records the
 case, and the operator signs it as an antidote. unit-b and unit-c each take the
 antidote from a file, re-prove it on their own copy (`FATAL ALONE`, 3 of 3) and
@@ -198,12 +203,18 @@ Everything Reprieve claims is in [docs/CLAIMS.md](docs/CLAIMS.md), each with the
 trial or file that shows it; [docs/HAZARDS.md](docs/HAZARDS.md) lists what is not
 claimed. The headline claims, and how to check each one:
 
+Prerequisites for the commands that boot a guest: the QNX SDK environment sourced in WSL,
+`bash build/fetch_libid3tag.sh` then `bash build/build_libid3tag.sh` (the victim's parser), and a
+booted guest (`bash build/build_secpol_image.sh build|boot <mode>`). The runners that drive one
+guest read `REPRIEVE_GUEST_PORT`; `build/run_antidote_trials.sh` and the secure-image runners
+read `REPRIEVE_SECPOL_PORT` instead.
+
 | Claim | Where it is shown | How to check it |
 |---|---|---|
 | The supervisor writes the case to disk before the dead process is torn down | `src/reprieved.c`; `build/run_trials.sh` | `REPRIEVE_GUEST_PORT=<port> bash build/run_trials.sh`; it ends `0 failed` |
 | The door refuses the exact request bytes with `EBADMSG`; a rebuilt or fixed executable is never bound | `build/door_trials.sh` | `REPRIEVE_GUEST_PORT=<port> bash build/run_door_trials.sh door` |
 | 1,000 sends: 1,000 crashes alone vs 1 crash + 999 refused behind the door | `build/run_campaign.sh` | `REPRIEVE_GUEST_PORT=<port> bash build/run_campaign.sh 1000 1` |
-| An imported case arms only after a FATAL ALONE re-proof on the same machine | `build/run_antidote_trials.sh` | `bash build/run_antidote_trials.sh plain 3` |
+| An imported case arms only after a FATAL ALONE re-proof on the same machine | `build/run_antidote_trials.sh` | `REPRIEVE_SECPOL_PORT=<port> bash build/run_antidote_trials.sh plain 3` |
 | A recovered case becomes a passing or failing regression test | `tools/case_to_test.py` | `REPRIEVE_GUEST_PORT=<port> bash build/run_case_test_trials.sh` |
 | The committed evidence packs verify with Python and no QNX SDK | `evidence/verify.py` | the command below |
 
@@ -245,6 +256,13 @@ To put a server of your own behind Reprieve, see
 | `src/reprieved.c` | the supervisor daemon | MIT |
 | `src/reprieve_cases.c` | the case-file resource manager | MIT |
 | `src/sha256.c` | SHA-256, so the door needs no crypto library on the target | MIT |
+| `src/reprieve_repro.c` | `reprieve-repro`, the re-proof engine: re-runs a request against clean-start copies and reports a verdict | MIT |
+| `src/reprieve_antidote.c`, `src/antidote.h` | `reprieve-antidote`: a signed case file that travels one way, from the operator to a unit | MIT |
+| `src/reprieve_herd.c`, `src/herd.c`, `src/herd.h` | `reprieve-herd`: sends and receives cases between vehicles over an authenticated, encrypted connection; the roster and handshake code | MIT |
+| `src/rewind.c` | opt-in rewind: restores a single-threaded service in place after a fault | MIT |
+| `src/svcslot.c`, `src/svcslot.h` | the supervisor's table of registered services | MIT |
+| `markdown/` | the published codelab (a crash loop broken by one poison request) | MIT |
+| `.github/` | the CI workflow that verifies the committed packs and runs the verifier's tests | MIT |
 | `victim/` | the demonstration stack built on libid3tag 0.15.1b (CVE-2017-11550) | GPL-2.0-or-later |
 | `examples/` | `pool_rm.c`, a thread-pool resource manager: the worked example for protecting your own server | MIT |
 | `tools/` | test-fixture generators, `rm_send` (one request, one answer), `case_to_test.py` (a case into a regression test) and `evidence_sign` | MIT |

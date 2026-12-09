@@ -2,16 +2,16 @@
 #
 # Build Reprieve and the head unit and run the campaign trials on the QEMU
 # guest: n poisons among good tags against three arms (restart only, door, door
-# with rewind), for a number of rounds. Plain image only. Run inside WSL:
-#   bash build/run_campaign.sh [n] [rounds]       (default 100 1)
+# with rewind), for a number of passes. Plain image only. Run inside WSL:
+#   bash build/run_campaign.sh [n] [passes]       (default 100 1)
 #   bash build/run_campaign.sh summary [-n n] <log>...   (parse guest logs only)
 # REPRIEVE_GUEST_PORT must be set: the runner never falls back to a default
 # guest. REPRIEVE_WORK and REPRIEVE_GUEST_DIR are as in build/build.sh. Each
-# round's guest log stays on the host in $REPRIEVE_WORK.campaign-runs, and each
-# round is stopped after 600 s + 3 s per poison. The summary reads only the
+# pass's guest log stays on the host in $REPRIEVE_WORK.campaign-runs, and each
+# pass is stopped after 600 s + 3 s per poison. The summary reads only the
 # CAMPAIGN lines and the suite's last line, requires n to be the n requested,
 # checks every arm's counts against n on its own, prints one table row per arm
-# and round, and fails on any missing arm or unexpected count.
+# and pass, and fails on any missing arm or unexpected count.
 set -euo pipefail
 
 DISK_MAX_KB=1024
@@ -20,7 +20,7 @@ WANT_N= # the n requested; empty in summary mode without -n
 field() { sed -n "s/.* $2=\([^ ]*\).*/\1/p" <<< " $1"; }
 
 # One log: prints its table rows; returns 1 if anything in it is unexpected.
-summarize() { # $1 round label, $2 log
+summarize() { # $1 pass label, $2 log
     local bad=0 arm line n crashes refused rewound good sent used free cores want
     local tail_line
     tail_line=$(grep '^== campaign n=' "$2" | tail -1 || true)
@@ -87,10 +87,10 @@ summarize() { # $1 round label, $2 log
     return $bad
 }
 
-summary() { # logs, one per round
+summary() { # logs, one per pass
     local fail=0 r=0 log
     [ "$#" -ge 1 ] || { echo "usage: run_campaign.sh summary [-n n] <log>..." >&2; return 2; }
-    echo "| round | arm | n | crashes | refusals | rewound | good tags answered | /data used (KB) |"
+    echo "| pass | arm | n | crashes | refusals | rewound | good tags answered | /data used (KB) |"
     echo "|---|---|---|---|---|---|---|---|"
     for log in "$@"; do
         r=$((r + 1))
@@ -112,9 +112,9 @@ if [ "${1:-}" = summary ]; then
 fi
 
 N=${1:-100}
-ROUNDS=${2:-1}
-[[ "$N" =~ ^[1-9][0-9]*$ && "$ROUNDS" =~ ^[1-9][0-9]*$ ]] ||
-    { echo "usage: run_campaign.sh [n] [rounds] | summary [-n n] <log>..." >&2; exit 2; }
+PASSES=${2:-1}
+[[ "$N" =~ ^[1-9][0-9]*$ && "$PASSES" =~ ^[1-9][0-9]*$ ]] ||
+    { echo "usage: run_campaign.sh [n] [passes] | summary [-n n] <log>..." >&2; exit 2; }
 [ -n "${REPRIEVE_GUEST_PORT:-}" ] || { echo 'set REPRIEVE_GUEST_PORT to the guest ssh port' >&2; exit 2; }
 SRC=$(cd "$(dirname "$0")/.." && pwd)
 WORK=${REPRIEVE_WORK:-$HOME/work/reprieve-build}
@@ -138,12 +138,12 @@ rm -rf "$LOGDIR"
 mkdir -p "$LOGDIR"
 logs=()
 dirty=0
-for r in $(seq 1 "$ROUNDS"); do
-    echo "=== round $r of $ROUNDS, n=$N"
-    timeout $((600 + 3 * N)) ssh "${SSHOPT[@]}" -p "$PORT" root@127.0.0.1 "cd $GDIR; sh campaign_trials.sh $GDIR $N" 2>&1 | tee "$LOGDIR/round-$r.log" || true
-    logs+=("$LOGDIR/round-$r.log")
-    if ! grep -q '^== campaign n=' "$LOGDIR/round-$r.log"; then
-        echo "round $r did not finish cleanly (no '== campaign n=' line); inspect its guest log before another run" >&2
+for r in $(seq 1 "$PASSES"); do
+    echo "=== pass $r of $PASSES, n=$N"
+    timeout $((600 + 3 * N)) ssh "${SSHOPT[@]}" -p "$PORT" root@127.0.0.1 "cd $GDIR; sh campaign_trials.sh $GDIR $N" 2>&1 | tee "$LOGDIR/pass-$r.log" || true
+    logs+=("$LOGDIR/pass-$r.log")
+    if ! grep -q '^== campaign n=' "$LOGDIR/pass-$r.log"; then
+        echo "pass $r did not finish cleanly (no '== campaign n=' line); inspect its guest log before another run" >&2
         dirty=1
         break
     fi

@@ -55,8 +55,10 @@ allow reprieved_t self:ability {
     # 1017 is the re-proof engine; 1020-1051 are its clean-start copies, each
     # with its own uid from this range.
     xprocess_query:0,15,20-22,24-25,29-30,33-34,37-38,40,43-44,47-48,1009-1015,1017,1020-1051
-    # Only the real tuner sender and registered radio victim's memory/code.
-    xprocess_mem_read:1009,1013
+    # Only the real tuner sender and registered radio victim's memory/code, and the
+    # code of a re-proof copy (1020-1051), digested to check the copy runs the
+    # binary its case names before the copy's outcome counts.
+    xprocess_mem_read:1009,1013,1020-1051
     channel_connect:reprieved_t,reprieve_spool_t,random_t
 };
 # The re-proof engine's type holds a few abilities the supervisor does not, so

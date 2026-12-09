@@ -95,16 +95,20 @@ def roster_keys(data):
 
 
 def authenticate(keys, name, signature, message, what):
-    """The signature must verify under one of name's pinned keys, and that key
-    must be active."""
+    """The signature must verify under one of name's pinned keys, and no
+    verifying entry may be revoked: a revoked line refuses the signer wherever
+    it is, even after an active line for the same key (as the antidote reader
+    does)."""
+    verified = []
     for key, active in keys.get(name, []):
         try:
             Ed25519PublicKey.from_public_bytes(key).verify(signature, message)
         except InvalidSignature:
             continue
-        require(active, f"{what}: signed by {name}'s revoked key")
-        return
-    raise Refused(f"{what}: no key pinned for {name} verifies it")
+        verified.append(active)
+    require(all(verified), f"{what}: signed by {name}'s revoked key")
+    if not verified:
+        raise Refused(f"{what}: no key pinned for {name} verifies it")
 
 
 def records(lines, what):
@@ -311,6 +315,10 @@ def check_local(data, say):
         meta.get("origin") == "local" and meta.get("status") == "LOCAL, UNPROVEN",
         "export.case: not a local case",
     )
+    require(
+        meta.get("armed") == "yes",
+        "export.case: the local case is not armed (armed: yes)",
+    )
     say(
         f"PASS  case {meta['case']}: export, record and request agree; {len(request)} bytes, "
         f"request-sha256 {meta['request-sha256'][:16]}..."
@@ -381,7 +389,41 @@ def check_local(data, say):
     return meta, request
 
 
-def check_proven(received, meta, request, minimised, say):
+def check_undriven(record, what, strict):
+    """No clean start went undriven. The supervisor writes the count into every
+    imported record; a legacy pack (captured before it did) may lack the line,
+    but a line that is there must read 0."""
+    value = record.get("undriven")
+    require(
+        value == "0" if value is not None else not strict,
+        f"{what}: undriven is {value}, not 0",
+    )
+
+
+def check_receiver_log(log, case, result, where):
+    """The supervisor's lines for one imported case, once each and in the order
+    it works: stored unproven, re-proof started, verdict. Returns the index of
+    the first and of the last."""
+    steps = (
+        ("stored", f"  import: stored as case-{case}, IMPORTED, UNPROVEN, not armed"),
+        ("re-proof started", rf"  import case-{case}: re-proof in flight \(pid [0-9]+\)"),
+        ("verdict", re.escape(f"  re-proof case-{case}: {result}")),
+    )
+    at = []
+    for label, pattern in steps:
+        found = [i for i, line in enumerate(log) if re.fullmatch(pattern, line)]
+        require(
+            len(found) == 1,
+            f"{where}reprieved.log: not exactly one case-{case} {label} line",
+        )
+        at.append(found[0])
+    require(
+        at == sorted(at),
+        f"{where}reprieved.log: case-{case}'s lines are out of order",
+    )
+    return at[0], at[-1]
+
+def check_proven(received, meta, request, minimised, say, strict=False):
     """A receiving unit's record of an imported case: re-proved FATAL ALONE,
     armed, and bound to the minimised bytes it armed on."""
     require(
@@ -390,6 +432,8 @@ def check_proven(received, meta, request, minimised, say):
         and received.get("armed") == "yes",
         "received.meta: not stored IMPORTED, PROVEN and armed",
     )
+    check_undriven(received, "received.meta", strict)
+    require(received.get("case") == "0", "received.meta: not case 0")
     require(
         received.get("verdict") == "FATAL ALONE" and received.get("crashes") == "3/3",
         "received.meta: no FATAL ALONE re-proof with 3/3 clean-start crashes",
@@ -996,6 +1040,8 @@ def verify_fleet(fleet, roster, operators, pins, say=print, units=None, n=None, 
     names = sorted(
         u for u, entries in keys.items() if any(active for _, active in entries)
     )
+    for p in fleet.iterdir():
+        require(not (p.is_dir() and p.is_symlink()), f"{p.name}: a symlinked directory")
     packs = sorted(p.name for p in fleet.iterdir() if p.is_dir())
     for p in fleet.iterdir():
         require(
@@ -1189,16 +1235,12 @@ def verify_fleet(fleet, roster, operators, pins, say=print, units=None, n=None, 
                     request,
                     data["minimised.bin"],
                     unit_say,
+                    strict=not legacy_packs,
                 )
             except Refused as error:
                 raise Refused(f"{u}: {error}") from None
-            require(
-                "  import: stored as case-0, IMPORTED, UNPROVEN, not armed" in log,
-                f"{where}reprieved.log: no import of case 0 stored unproven",
-            )
-            require(
-                "  re-proof case-0: FATAL ALONE 3/3; armed" in log,
-                f"{where}reprieved.log: no re-proof of case 0 FATAL ALONE 3/3, armed",
+            _, armed_at = check_receiver_log(
+                log, 0, "FATAL ALONE 3/3; armed", where
             )
         if unit["harmless"] == "yes":
             require(
@@ -1212,6 +1254,8 @@ def verify_fleet(fleet, roster, operators, pins, say=print, units=None, n=None, 
                 and declined.get("armed") == "no",
                 f"{where}declined.meta: not stored IMPORTED, NOT REPRODUCED, unarmed",
             )
+            require(declined.get("case") == "1", f"{where}declined.meta: not case 1")
+            check_undriven(declined, f"{where}declined.meta", not legacy_packs)
             require(
                 declined.get("verdict") == "NOT REPRODUCED"
                 and declined.get("crashes") == "0/3",
@@ -1222,9 +1266,12 @@ def verify_fleet(fleet, roster, operators, pins, say=print, units=None, n=None, 
                     declined.get(k) == hmeta.get(k),
                     f"{where}declined.meta: {k} differs from the harmless case",
                 )
+            declined_at, _ = check_receiver_log(
+                log, 1, "NOT REPRODUCED 0/3; not armed", where
+            )
             require(
-                "  re-proof case-1: NOT REPRODUCED 0/3; not armed" in log,
-                f"{where}reprieved.log: no re-proof of case 1 NOT REPRODUCED 0/3, not armed",
+                declined_at > armed_at,
+                f"{where}reprieved.log: case 1 is stored before case 0 has its verdict",
             )
             say(
                 f"PASS  {u}: the signed harmless case re-proved NOT REPRODUCED (0/3) and was declined"

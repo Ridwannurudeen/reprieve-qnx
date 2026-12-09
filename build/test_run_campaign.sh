@@ -16,7 +16,7 @@ check() { # $1 label, $2 expected, $3 got
   printf '%-58s | expected %4s | got %4s | %s\n' "$1" "$2" "$3" "$r"
 }
 
-# A passing round for n: the three CAMPAIGN lines and the suite's last line.
+# A clean run for n: the three CAMPAIGN lines and the suite's last line.
 good_log() { # $1 n
   local n=$1
   echo "== arm restart: noise the parser must skip | expected 1 | got 1 | PASS"
@@ -36,16 +36,16 @@ run() {
 good_log 100 > "$T/r1.log"
 good_log 100 > "$T/r2.log"
 good_log 1000 > "$T/r3.log"
-check "three passing rounds: exit 0" 0 "$(run pass "$T/r1.log" "$T/r2.log" "$T/r3.log")"
-check "  one table row per arm and round" 9 "$(grep -c '^| [0-9]' "$T/pass.out")"
-check "  door row, round 1" "| 1 | door | 100 | 1 | 99 | 0 | 200/200 | 20 |" "$(grep '^| 1 | door ' "$T/pass.out")"
-check "  rewind row, round 3 (n=1000)" "| 3 | rewind | 1000 | 0 | 999 | 1 | 2000/2000 | 20 |" "$(grep '^| 3 | rewind ' "$T/pass.out")"
-check "  restart row, round 2" "| 2 | restart | 100 | 100 | 0 | 0 | 200/200 | 10 |" "$(grep '^| 2 | restart ' "$T/pass.out")"
+check "three clean runs: exit 0" 0 "$(run pass "$T/r1.log" "$T/r2.log" "$T/r3.log")"
+check "  one table row per arm and pass" 9 "$(grep -c '^| [0-9]' "$T/pass.out")"
+check "  door row, pass 1" "| 1 | door | 100 | 1 | 99 | 0 | 200/200 | 20 |" "$(grep '^| 1 | door ' "$T/pass.out")"
+check "  rewind row, pass 3 (n=1000)" "| 3 | rewind | 1000 | 0 | 999 | 1 | 2000/2000 | 20 |" "$(grep '^| 3 | rewind ' "$T/pass.out")"
+check "  restart row, pass 2" "| 2 | restart | 100 | 100 | 0 | 0 | 200/200 | 10 |" "$(grep '^| 2 | restart ' "$T/pass.out")"
 check "  verdict line" "campaign: every count as expected" "$(tail -1 "$T/pass.out")"
 check "n=1 passes (no later poison to refuse)" 0 "$(good_log 1 > "$T/n1.log"; run n1 "$T/n1.log")"
 
-# Each bad log changes one thing in a passing round.
-bad() { # $1 name, $2 sed expression applied to a passing n=100 round
+# Each bad log changes one thing in a clean run.
+bad() { # $1 name, $2 sed expression applied to a clean n=100 run
   good_log 100 | sed "$2" > "$T/$1.log"
   run "$1" "$T/$1.log"
 }
@@ -71,7 +71,7 @@ check "the suite reported a failure: fails" 1 "$(bad guestfail 's/0 failed$/2 fa
 check "a truncated log (no last line): fails" 1 "$(bad trunc '/^== campaign n=/d')"
 check "  says why" 1 "$(grep -c 'the suite did not finish' "$T/trunc.err")"
 check "an empty log: fails" 1 "$(: > "$T/empty.log"; run empty "$T/empty.log")"
-check "one bad round among good ones: fails" 1 "$(run mixed "$T/r1.log" "$T/door2.log" "$T/r2.log")"
+check "one bad pass among good ones: fails" 1 "$(run mixed "$T/r1.log" "$T/door2.log" "$T/r2.log")"
 check "no logs: usage" 2 "$(run none)"
 check "-n with the n run: exit 0" 0 "$(run wantn -n 100 "$T/r1.log" "$T/r2.log")"
 check "-n with another n: fails" 1 "$(run wrongn -n 1000 "$T/r1.log")"

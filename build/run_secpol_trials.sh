@@ -1,6 +1,6 @@
 #!/bin/bash
 # Run the product suites with real reboots, retaining private logs on the host.
-# Usage: bash build/run_secpol_trials.sh [secure|test-secure|baseline] [rounds]
+# Usage: bash build/run_secpol_trials.sh [secure|test-secure|baseline] [passes]
 # A failed suite does not stop the run: every later suite that does not depend
 # on it still runs and is logged, a suite whose dependency did not pass is
 # reported BLOCKED and not run, and the run ends with one line per suite, the
@@ -8,16 +8,16 @@
 set -euo pipefail
 
 MODE=${1:-secure}
-ROUNDS=${2:-3}
+PASSES=${2:-3}
 case "$MODE" in
     secure) PORT=2223; DEFAULT_WORK=$HOME/work/reprieve-secpol-build ;;
     test-secure) PORT=2223; DEFAULT_WORK=$HOME/work/reprieve-secpol-test ;;
     baseline) PORT=2227; DEFAULT_WORK=$HOME/work/reprieve-secpol-baseline ;;
-    *) echo "usage: $0 [secure|test-secure|baseline] [rounds]" >&2; exit 2 ;;
+    *) echo "usage: $0 [secure|test-secure|baseline] [passes]" >&2; exit 2 ;;
 esac
 PORT=${REPRIEVE_SECPOL_PORT:-$PORT}
-[[ "$ROUNDS" =~ ^[1-9][0-9]*$ ]] || { echo 'rounds must be a positive integer' >&2; exit 2; }
-ROUNDS=$((10#$ROUNDS))
+[[ "$PASSES" =~ ^[1-9][0-9]*$ ]] || { echo 'passes must be a positive integer' >&2; exit 2; }
+PASSES=$((10#$PASSES))
 SRC=$(cd "$(dirname "$0")/.." && pwd)
 export REPRIEVE_WORK=${REPRIEVE_WORK:-$DEFAULT_WORK}
 export REPRIEVE_GUEST_DIR=${REPRIEVE_GUEST_DIR:-/tmp/secpol}
@@ -100,14 +100,14 @@ check_audit() {
 
 guest() { ssh "${SSHOPT[@]}" -p "$PORT" root@127.0.0.1 "$@"; }
 
-# Every suite needs the guest as the last image check left it: the first round
-# runs on the image checked here, each later round on the previous reboot.
+# Every suite needs the guest as the last image check left it: the first pass
+# runs on the image checked here, each later pass on the previous reboot.
 suite initial-policy "" verify_image
 suite build-tests "initial-policy" bash "$SRC/build/build_secpol_tests.sh"
 UP=initial-policy
-for ((round=1; round<=ROUNDS; round++)); do
-    echo "=== $MODE round $round of $ROUNDS"
-    r=round-$round
+for ((pass=1; pass<=PASSES; pass++)); do
+    echo "=== $MODE pass $pass of $PASSES"
+    r=pass-$pass
     if [ "$MODE" != baseline ]; then
         suite "$r-audit-clear" "$UP" guest 'secpolgenerate -C clear errors'
     fi
@@ -160,7 +160,7 @@ for ((round=1; round<=ROUNDS; round++)); do
     fi
 done
 
-echo "=== $MODE: results of $ROUNDS round(s)"
+echo "=== $MODE: results of $PASSES pass(es)"
 bad=0
 for name in "${NAMES[@]}"; do
     printf '%-40s %s\n' "$name" "${RESULT[$name]}"
@@ -171,4 +171,4 @@ if [ "$bad" -ne 0 ]; then
     echo "$bad of ${#NAMES[@]} suites failed or were blocked; logs: $LOGDIR"
     exit 1
 fi
-echo "All $ROUNDS $MODE rounds passed; logs: $LOGDIR"
+echo "All $PASSES $MODE passes succeeded; logs: $LOGDIR"

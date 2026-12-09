@@ -90,7 +90,9 @@ chmod 700 "$KEYS" || exit 1
 sender_pub=$($R_HERD ./reprieve-herd keygen "$KEYS/sender.key") || exit 1
 receiver_pub=$($R_HERD ./reprieve-herd keygen "$KEYS/receiver.key") || exit 1
 chmod 600 "$KEYS/sender.key" "$KEYS/receiver.key" || exit 1
-printf 'sender %s active\nreceiver %s active\n' "$sender_pub" "$receiver_pub" > "$KEYS/roster" || exit 1
+# the first line is a comment longer than the reader's buffer; its tail reads as a revoked entry
+pad=$(printf '%253s' '' | tr ' ' x)
+printf '# %s sender %s revoked\nsender %s active\nreceiver %s active\n' "$pad" "$sender_pub" "$sender_pub" "$receiver_pub" > "$KEYS/roster" || exit 1
 chmod 644 "$KEYS/roster" || exit 1
 
 echo "== Herd: record a local case and export it"
@@ -207,12 +209,21 @@ check "import preserved the request digest" "$(grep '^request-sha256:' "$KEYS/ex
     "$(grep '^request-sha256:' herd-import.case)"
 check "import persisted the exact poison" same "$(cmp -s "$SPOOL/receiver/case-0.bin" poison.id3 && echo same)"
 check "receiver has exactly one case" 1 "$(ls /dev/reprieve/cases | wc -l | tr -d ' ')"
+# A revocation appended after the sender's active line refuses the sender.
+printf 'sender %s revoked\n' "$sender_pub" >> "$KEYS/roster" || exit 1
+$R_HERD ./reprieve-herd send -n sender -k "$KEYS/sender.key" -r "$KEYS/roster" \
+    receiver@127.0.0.1:5011 "$KEYS/export.case" > herd-revoked.out 2>&1
+k=0
+while ! grep -q 'as sender: REJECTED revoked key' herd-serve.log && [ "$k" -lt 100 ]; do sleep 0.05; k=$((k+1)); done
+check "a revoked line after an active one: the sender is refused" 1 \
+    "$(grep -c 'as sender: REJECTED revoked key' herd-serve.log)"
+check "  and nothing more was stored" 1 "$(ls /dev/reprieve/cases | wc -l | tr -d ' ')"
 kill -TERM "$HERD"
 wait "$HERD"
 check "Herd receiver stopped cleanly" 0 "$?"
 HERD=
-check "Herd summary has one connection, one stored, no rejection" \
-    'HERD-SERVE connections=1 stored=1 rejected=0 busy=0' "$(grep '^HERD-SERVE' herd-serve.log)"
+check "Herd summary has two connections, one stored, one rejected" \
+    'HERD-SERVE connections=2 stored=1 rejected=1 busy=0' "$(grep '^HERD-SERVE' herd-serve.log)"
 kill "$SVC" 2>/dev/null
 wait "$SVC" 2>/dev/null
 SVC=

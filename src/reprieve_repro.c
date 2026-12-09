@@ -13,7 +13,7 @@
  * live /dev/radio: each copy mounts a private device name and parses the
  * request through the same code path the crash came from.
  *
- * Usage: reprieve-repro <exe> <request.bin> [-runs N] [-timeout MS] [-min] [-budget B]
+ * Usage: reprieve-repro <exe> <request.bin> [-runs=N] [-timeout=MS] [-min] [-budget=B] [-report=case]
  */
 #include <errno.h>
 #include <fcntl.h>
@@ -53,7 +53,11 @@ static long timeout_ms = DEFAULT_TIMEOUT_MS;
  * that is not a crash. */
 #define PRED_TIMEOUT_MS 400
 static long trial_seq;
-/* The next copy uid in the reserved range: each copy gets its own, cycling. */
+/* With -report, the supervisor's channel: it checks each copy runs the
+ * executable the case is bound to before the copy's outcome counts. -1 until
+ * opened, and in standalone use (no -report) no check is made. */
+static int sup_coid = -1;
+static bool check_copies;/* The next copy uid in the reserved range: each copy gets its own, cycling. */
 static long copy_seq;
 
 static long now_ms(void) {
@@ -168,7 +172,14 @@ static pid_t spawn_copy(void) {
      * rlimit grant; a dead engine is covered by the death pulse, not by a core. */
     struct rlimit rl = {0, 0};
     if (setrlimit(RLIMIT_CORE, &rl) == -1) {
-        fprintf(stderr, "reprieve-repro: RLIMIT_CORE=0 not set: %s\n", strerror(errno));
+        /* a copy that could dump a core would fire the dumper event and could be
+         * taken for a service fault: do not spawn it */
+        int saved = errno;
+        fprintf(stderr, "reprieve-repro: RLIMIT_CORE=0 not set: %s; copy not spawned\n", strerror(saved));
+        posix_spawnattr_destroy(&attr);
+        posix_spawn_file_actions_destroy(&fa);
+        errno = saved;
+        return -1;
     }
 
     char arg_dev[80];
@@ -183,6 +194,20 @@ static pid_t spawn_copy(void) {
         return -1;
     }
     return pid;
+}
+
+/* Is this copy running the executable the case is bound to? Asked of the
+ * supervisor, which digests the copy's mapped code; a copy that is not (the
+ * file at the path was replaced) or a check that cannot be made is not driven. */
+static bool copy_is_bound_binary(pid_t pid) {
+    if (!check_copies) {
+        return true;
+    }
+    if (sup_coid == -1) {
+        return false;
+    }
+    reprieve_copy_msg_t m = {.type = REPRIEVE_MSG_COPY, .pid = (int32_t)pid};
+    return MsgSend(sup_coid, &m, sizeof(m), NULL, 0) != -1;
 }
 
 /* Wait until the copy's private device exists, so a write reaches a mounted
@@ -255,11 +280,16 @@ static int trial(const unsigned char *req, long len, long timeout) {
         kill_copy(pid);
         return -1;
     }
-    /* The name must lead to the copy itself. A node some other server answers
+    /* The name must reach the copy itself. A node some other server answers
      * (the process manager's directory over a deeper mount, or a name taken by
      * another process) would never pass the request to the copy. */
     struct _server_info si;
     if (ConnectServerInfo(0, fd, &si) != fd || si.pid != pid) {
+        close(fd);
+        kill_copy(pid);
+        return -1;
+    }
+    if (!copy_is_bound_binary(pid)) {
         close(fd);
         kill_copy(pid);
         return -1;
@@ -389,7 +419,7 @@ static long minimise(unsigned char *req, long len, int *budget) {
 
 static void print_usage(void) {
     fprintf(stderr,
-            "usage: reprieve-repro <exe> <request.bin> [-runs N] [-timeout MS] [-min] [-budget B] [-report case]\n");
+            "usage: reprieve-repro <exe> <request.bin> [-runs=N] [-timeout=MS] [-min] [-budget=B] [-report=case]\n");
 }
 
 int main(int argc, char **argv) {
@@ -414,7 +444,12 @@ int main(int argc, char **argv) {
         } else if (strcmp(argv[i], "-min") == 0) {
             do_min = true;
         } else if (strncmp(argv[i], "-timeout=", 9) == 0) {
-            timeout_ms = atol(argv[i] + 9);
+            char *end;
+            timeout_ms = strtol(argv[i] + 9, &end, 10);
+            if (end == argv[i] + 9 || *end != '\0' || timeout_ms <= 0) {
+                fprintf(stderr, "reprieve-repro: -timeout needs a number of milliseconds above 0\n");
+                return 2;
+            }
         } else if (strncmp(argv[i], "-budget=", 8) == 0) {
             budget = atoi(argv[i] + 8);
         } else if (strncmp(argv[i], "-report=", 8) == 0) {
@@ -427,7 +462,13 @@ int main(int argc, char **argv) {
     if (runs < 1) {
         runs = 1;
     }
-
+    if (report_case >= 0) {
+        check_copies = true;
+        sup_coid = name_open(REPRIEVE_SUP_NAME, 0);
+        if (sup_coid == -1) {
+            fprintf(stderr, "reprieve-repro: name_open(%s) failed: %s\n", REPRIEVE_SUP_NAME, strerror(errno));
+        }
+    }
     int f = open(reqfile, O_RDONLY);
     if (f == -1) {
         perror(reqfile);
@@ -532,9 +573,9 @@ int main(int argc, char **argv) {
             .undriven = undriven,
             .len = (verdict_code == REPRIEVE_VERDICT_FATAL_ALONE && do_min) ? (uint32_t)minlen : 0,
         };
-        int coid = name_open(REPRIEVE_SUP_NAME, 0);
+        int coid = sup_coid;
         if (coid == -1) {
-            fprintf(stderr, "reprieve-repro: name_open(%s) failed: %s\n", REPRIEVE_SUP_NAME, strerror(errno));
+            fprintf(stderr, "reprieve-repro: no channel to %s; verdict not reported\n", REPRIEVE_SUP_NAME);
         } else {
             iov_t siov[2];
             siov[0].iov_base = &m;

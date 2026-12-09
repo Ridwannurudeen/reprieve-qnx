@@ -1,8 +1,8 @@
 #!/bin/bash
-# The antidote trials on one guest, round after round, then a real reboot and
+# The antidote trials on one guest, pass after pass, then a real reboot and
 # the unit's state after it. Exits non-zero on any failed check, on any policy
-# denial of a component, and when two rounds do not give the same checks.
-# Usage: bash build/run_antidote_trials.sh plain|secure|test-secure [rounds]
+# denial of a component, and when two passes do not give the same checks.
+# Usage: bash build/run_antidote_trials.sh plain|secure|test-secure [passes]
 # The guest is build/build_secpol_image.sh's image for that mode (plain is its
 # baseline image), moved with REPRIEVE_SECPOL_VM, REPRIEVE_SECPOL_PORT and
 # REPRIEVE_SECPOL_MEM; private logs stay on the host in $REPRIEVE_WORK.runs.
@@ -13,13 +13,13 @@
 set -euo pipefail
 
 MODE=${1:-}
-ROUNDS=${2:-3}
+PASSES=${2:-3}
 case "$MODE" in
     plain) IMAGE=baseline; PORT=2227; REPROOF=armed ;;
     secure|test-secure) IMAGE=$MODE; PORT=2223; REPROOF=armed ;;
-    *) echo "usage: $0 plain|secure|test-secure [rounds]" >&2; exit 2 ;;
+    *) echo "usage: $0 plain|secure|test-secure [passes]" >&2; exit 2 ;;
 esac
-[[ "$ROUNDS" =~ ^[1-9][0-9]*$ ]] || { echo 'rounds must be a positive integer' >&2; exit 2; }
+[[ "$PASSES" =~ ^[1-9][0-9]*$ ]] || { echo 'passes must be a positive integer' >&2; exit 2; }
 SRC=$(cd "$(dirname "$0")/.." && pwd)
 export REPRIEVE_GUEST_PORT=${REPRIEVE_SECPOL_PORT:-$PORT}
 export REPRIEVE_WORK=${REPRIEVE_WORK:-$HOME/work/reprieve-antidote-$MODE}
@@ -76,17 +76,17 @@ checks() { grep -E ' \| (PASS|FAIL)$' "$LOGDIR/$1.log" || true; }
 verify_image initial-policy
 run_log build bash "$SRC/build/build_antidote.sh"
 check_reproof status
-for ((round=1; round<=ROUNDS; round++)); do
-    echo "=== antidote $MODE round $round of $ROUNDS"
+for ((pass=1; pass<=PASSES; pass++)); do
+    echo "=== antidote $MODE pass $pass of $PASSES"
     clear_audit
-    run_log "round-$round" guest "sh $GDIR/antidote_trials.sh $GDIR all"
-    check_audit "round-$round-audit"
+    run_log "pass-$pass" guest "sh $GDIR/antidote_trials.sh $GDIR all"
+    check_audit "pass-$pass-audit"
     if [ "$MODE" != plain ]; then
-        run_log "round-$round-denials" guest "sh $GDIR/antidote_trials.sh $GDIR denials"
+        run_log "pass-$pass-denials" guest "sh $GDIR/antidote_trials.sh $GDIR denials"
     fi
-    if [ "$round" -gt 1 ] && ! diff <(checks round-1) <(checks "round-$round") > "$LOGDIR/round-$round-diff.log"; then
-        cat "$LOGDIR/round-$round-diff.log"
-        echo "round $round's checks differ from round 1's" >&2
+    if [ "$pass" -gt 1 ] && ! diff <(checks pass-1) <(checks "pass-$pass") > "$LOGDIR/pass-$pass-diff.log"; then
+        cat "$LOGDIR/pass-$pass-diff.log"
+        echo "pass $pass's checks differ from pass 1's" >&2
         exit 1
     fi
 done
@@ -98,4 +98,4 @@ check_reproof reboot-status
 clear_audit
 run_log after-reboot guest "sh $GDIR/antidote_trials.sh $GDIR after-reboot"
 check_audit after-reboot-audit
-echo "All $ROUNDS $MODE rounds passed with identical checks ($(checks round-1 | wc -l) each), and the state held across a reboot; re-proof arming: $REPROOF; logs: $LOGDIR"
+echo "All $PASSES $MODE passes succeeded with identical checks ($(checks pass-1 | wc -l) each), and the state held across a reboot; re-proof arming: $REPROOF; logs: $LOGDIR"

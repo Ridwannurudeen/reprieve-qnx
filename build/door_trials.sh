@@ -299,6 +299,22 @@ if [ "$PHASE" = import ]; then
   rm -f import-min.id3
   stop_svc
   stop_sup
+
+  echo "-- a file replaced at the service's path: the copies are not its binary, so the case stays unproven"
+  rm -rf swap; mkdir swap && cp radio_rm swap/radio_rm && cp radio_rm_rebuilt swap/rebuilt || exit 1
+  start_sup fresh
+  start_svc swap/radio_rm
+  rm -f swap/radio_rm
+  cp swap/rebuilt swap/radio_rm
+  check "  the file at that path is now a different program" differs "$(cmp -s swap/radio_rm radio_rm || echo differs)"
+  check "  import after the service subscribed" ok "$(import export-0.case)"
+  k=0; while [ "$(key 0 verdict 2>/dev/null)" = "" ] && [ $k -lt 450 ]; do sleep 0.2; k=$((k+1)); done
+  check "  re-proof verdict: unproven, never a verdict on the other program" UNPROVEN "$(key 0 verdict)"
+  check "  not armed" no "$(key 0 armed)"
+  check "  the supervisor logged the copy refused" yes "$([ "$(grep -c 're-proof copy pid [0-9]*: ' $LOG)" -ge 1 ] && echo yes)"
+  stop_svc
+  stop_sup
+  rm -rf swap
 fi
 
 echo "== $PHASE: $fails failed"

@@ -5,11 +5,11 @@
 # never dies on the poison. Plain image only.
 # Usage: bash build/run_twoboot_trials.sh            (one two-boot cycle)
 # The baseline image must already be built and booted; REPRIEVE_SECPOL_VM,
-# REPRIEVE_SECPOL_PORT and REPRIEVE_SECPOL_MEM move it. Each round keeps its
-# private logs on the host in a new directory of its own, $REPRIEVE_WORK.runs/round-N,
-# and never touches an earlier round's. The case file travels off the guest into
+# REPRIEVE_SECPOL_PORT and REPRIEVE_SECPOL_MEM move it. Each pass keeps its
+# private logs on the host in a new directory of its own, $REPRIEVE_WORK.runs/pass-N,
+# and never touches an earlier pass's. The case file travels off the guest into
 # a new $REPRIEVE_WORK.assets.* directory between the boots, as a mounted image
-# would carry it; the round removes those copies, here and on the guest, when it ends.
+# would carry it; the pass removes those copies, here and on the guest, when it ends.
 set -euo pipefail
 
 IMAGE=baseline
@@ -21,20 +21,20 @@ GDIR=$REPRIEVE_GUEST_DIR
 [[ "$GDIR" =~ ^/[a-zA-Z0-9_./-]+$ ]] || { echo 'guest directory must be an absolute shell-safe path' >&2; exit 2; }
 mkdir -p "$REPRIEVE_WORK.runs"
 n=1
-until mkdir "$REPRIEVE_WORK.runs/round-$n" 2>/dev/null; do
-    [ -e "$REPRIEVE_WORK.runs/round-$n" ] || { echo "cannot create $REPRIEVE_WORK.runs/round-$n" >&2; exit 1; }
+until mkdir "$REPRIEVE_WORK.runs/pass-$n" 2>/dev/null; do
+    [ -e "$REPRIEVE_WORK.runs/pass-$n" ] || { echo "cannot create $REPRIEVE_WORK.runs/pass-$n" >&2; exit 1; }
     n=$((n+1))
 done
-LOGDIR=$REPRIEVE_WORK.runs/round-$n
+LOGDIR=$REPRIEVE_WORK.runs/pass-$n
 ASSETS=$(mktemp -d "$REPRIEVE_WORK.assets.XXXXXX")
 SSHOPT=(-o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR)
 guest() { ssh "${SSHOPT[@]}" -p "$REPRIEVE_GUEST_PORT" root@127.0.0.1 "$@"; }
 
-# The case file and key this round carried, on the host and on the guest.
+# The case file and key this pass carried, on the host and on the guest.
 remove_assets() {
     local left=0
     rm -f "$ASSETS/twoboot.ad" "$ASSETS/twoboot.pub"
-    rmdir "$ASSETS" || { echo "$ASSETS: not removed, it holds files this round did not put there" >&2; left=1; }
+    rmdir "$ASSETS" || { echo "$ASSETS: not removed, it holds files this pass did not put there" >&2; left=1; }
     guest "rm -f $GDIR/twoboot.ad $GDIR/twoboot.pub" ||
         { echo "the guest's copies of twoboot.ad and twoboot.pub were not removed" >&2; left=1; }
     [ "$left" -eq 0 ] || exit 1

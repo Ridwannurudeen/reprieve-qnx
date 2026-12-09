@@ -318,7 +318,9 @@ all)
     pin "ops $old_pub active" "ops $ops_pub active" "ops $old_pub revoked"
     check "  revoked after an active line for the same key: still dropped" "dropped: revoked key for operator ops" \
         "$(deliver send "$IMG/revoked-key.ad")"
-    pin "ops $old_pub revoked" "ops $ops_pub active"
+    # a comment longer than the reader's buffer: its tail is not a line of its own
+    pad=$(printf '%253s' '' | tr ' ' x)
+    pin "# $pad ops $ops_pub revoked" "ops $old_pub revoked" "ops $ops_pub active"
     check "signed for another executable than the case names: dropped" \
         "dropped: operator ops sequence 1: malformed: the body names another executable than the signed target" \
         "$(deliver send "$IMG/wrong-target.ad")"

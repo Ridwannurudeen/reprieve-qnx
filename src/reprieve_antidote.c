@@ -42,7 +42,7 @@
  * What that does not cover: a crash, kill or power loss after the new sequence
  * is saved and before the import answers leaves the sequence used and no case
  * stored; so does a failed restore. The operator then resends under a newer
- * sequence. The other way round, if the case manager dies after the supervisor
+ * sequence. In the other order, if the case manager dies after the supervisor
  * stored the case but before the answer arrives, the old sequence is put back
  * while the case is stored: harmless, since sending it again gets EEXIST.
  * Sequences are strict: an antidote that arrives after a newer one from the
@@ -283,8 +283,12 @@ static int operator_auth(const char *path, const char *name, const unsigned char
         return -1;
     }
     char line[HERD_LINE_MAX];
-    int known = 0, revoked_signed = 0, active_signed = 0;
-    while (fgets(line, sizeof(line), f) != NULL) {
+    int known = 0, revoked_signed = 0, active_signed = 0, cut, overlong = 0;
+    while (herd_fgets_cut(line, sizeof(line), f, &cut) != NULL) {
+        if (cut) {
+            overlong = 1; /* the status word may sit past the buffer, so the file cannot be trusted */
+            continue;
+        }
         line[strcspn(line, "\r\n#")] = '\0';
         char *save = NULL;
         char *nm = strtok_r(line, " \t", &save);
@@ -312,8 +316,11 @@ static int operator_auth(const char *path, const char *name, const unsigned char
         errno = err;
         return -1;
     }
-    *auth = revoked_signed ? HERD_AUTH_REVOKED : active_signed ? HERD_AUTH_OK : known ? HERD_AUTH_BAD_SIG
-                                                                                    : HERD_AUTH_UNKNOWN;
+    *auth = revoked_signed  ? HERD_AUTH_REVOKED
+            : overlong      ? HERD_AUTH_BAD_SIG
+            : active_signed ? HERD_AUTH_OK
+            : known         ? HERD_AUTH_BAD_SIG
+                            : HERD_AUTH_UNKNOWN;
     return 0;
 }
 

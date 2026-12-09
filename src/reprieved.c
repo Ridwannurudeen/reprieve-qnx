@@ -959,7 +959,7 @@ static int import_case(rcvid_t rcvid, const struct _msg_info *info, const reprie
     memset(&rec, 0, sizeof(rec));
     const char *why = NULL;
     int err = EOK;
-    if (im->len == 0 || im->len > sizeof(req) || info->srcmsglen != (long)(sizeof(*im) + im->len)) {
+    if (im->len == 0 || im->len > REPRIEVE_REQUEST_MAX || info->srcmsglen != (long)(sizeof(*im) + im->len)) {
         err = EINVAL;
         why = "bad length";
     } else if (MsgRead(rcvid, req, im->len, sizeof(*im)) != (long)im->len) {
@@ -1434,6 +1434,20 @@ static int reproved_local_case(rcvid_t rcvid, const struct _msg_info *info, cons
     return EOK;
 }
 
+/* A re-proof copy is asked about: is it running the executable the case in
+ * flight is bound to? Only the re-proof in flight may ask. The digest is of the
+ * copy's own mapped code, so a file replaced on disk after the supervisor learnt
+ * its path cannot pass for the binary the case names. */
+static int copy_matches_binary(const struct _msg_info *info, const reprieve_copy_msg_t *m) {
+    if (!is_repro_pid(info->pid) || m->pid <= 0) {
+        return EPERM;
+    }
+    uint8_t d[32];
+    if (exec_digest(m->pid, d) == -1) {
+        return errno != 0 ? errno : ENOEXEC;
+    }
+    return memcmp(d, repro[0].binary, 32) == 0 ? EOK : EACCES;
+}
 /* A re-proof finished and reported its verdict. FATAL ALONE arms the door on
  * the full request and on the minimised bytes; any other verdict leaves the
  * import unarmed, with the verdict recorded. A -P local case is re-proved in
@@ -1527,13 +1541,23 @@ static int reproved_case(rcvid_t rcvid, const struct _msg_info *info, const repr
     sha256(minbuf, (size_t)m->len, rec.min_sha);
     rec.min_hashed = true;
     rec.min_bytes = (long)m->len;
-    rec.armed = true;
+    /* The record says armed only when the door has room to arm it: with a full
+     * refusal table nothing is armed, and the record must not claim it. */
+    bool room = door->count < REPRIEVE_DOOR_MAX;
+    rec.armed = room;
     rec.status = "IMPORTED, PROVEN";
-    rec.arming = "re-proved FATAL ALONE on this machine; the door refuses the request and its minimised form";
+    rec.arming = room ? "re-proved FATAL ALONE on this machine; the door refuses the request and its minimised form"
+                      : "re-proved FATAL ALONE on this machine; not armed: the refusal table is full";
     if (write_meta(m->case_no, &rec) == -1) {
         int werr = errno;
         dprintf(log_fd, "  re-proof case-%d: record not written: %s; not armed\n", m->case_no, strerror(werr));
         return werr;
+    }
+    if (!room) {
+        dprintf(log_fd, "  re-proof case-%d: %s %d/%d; not armed: the refusal table is full\n", m->case_no, rec.verdict,
+                m->crashes, m->runs);
+        fsync(log_fd);
+        return EOK;
     }
     /* Arm the full request (the bytes the peer proved), then the minimised
      * bytes (the smaller still-crashing form the re-proof found). */
@@ -1817,7 +1841,7 @@ static int rewound_case(rcvid_t rcvid, const struct _msg_info *info, const repri
     if (service_of(info->pid) == NULL) {
         return EPERM;
     }
-    if (m->len > sizeof(req) || info->srcmsglen != (long)(sizeof(*m) + m->len)) {
+    if (m->len > REPRIEVE_REQUEST_MAX || info->srcmsglen != (long)(sizeof(*m) + m->len)) {
         return EINVAL;
     }
     if (m->len > 0 && MsgRead(rcvid, req, m->len, sizeof(*m)) != (long)m->len) {
@@ -1858,9 +1882,21 @@ static int next_case_number(const char *spool) {
     int max = -1;
     struct dirent *e;
     while ((e = readdir(d)) != NULL) {
-        int num;
-        if (sscanf(e->d_name, "case-%d.bin", &num) == 1 && num > max) {
-            max = num;
+        /* a case leaves case-N.meta always and case-N.bin when it kept bytes: a
+         * route-less case has only the record, so both count. The number is
+         * parsed by hand and a name too long for an int is skipped, not overflowed. */
+        const char *n = e->d_name;
+        if (strncmp(n, "case-", 5) != 0 || n[5] < '0' || n[5] > '9') {
+            continue;
+        }
+        long long num = 0;
+        const char *p = n + 5;
+        while (*p >= '0' && *p <= '9' && num < INT_MAX) {
+            num = num * 10 + (*p - '0');
+            p++;
+        }
+        if (num < INT_MAX && (strcmp(p, ".bin") == 0 || strcmp(p, ".meta") == 0) && num > max) {
+            max = (int)num;
         }
     }
     closedir(d);
@@ -1988,6 +2024,7 @@ int main(int argc, char **argv) {
             reprieve_door_msg_t door;
             reprieve_rewound_msg_t rew;
             reprieve_reproved_msg_t repro;
+            reprieve_copy_msg_t copy;
             char raw[64];
         } msg;
         struct _msg_info info;
@@ -2114,7 +2151,14 @@ int main(int argc, char **argv) {
                 MsgReply(rcvid, EOK, NULL, 0);
             }
             start_repro(0);
-        } else {
+        } else if (msg.type == REPRIEVE_MSG_COPY) {
+            int err = info.msglen < (long)sizeof(msg.copy) ? EINVAL : copy_matches_binary(&info, &msg.copy);
+            if (err != EOK) {
+                dprintf(log_fd, "  re-proof copy pid %d: %s\n", msg.copy.pid, strerror(err));
+                MsgError(rcvid, err);
+            } else {
+                MsgReply(rcvid, EOK, NULL, 0);
+            }        } else {
             MsgError(rcvid, ENOSYS);
         }
     }
