@@ -9,7 +9,7 @@ protect a whole fleet.
 **The number.** Sent the same poison tag 1,000 times, a service under our own
 relaunch loop crashed 1,000 times; behind Reprieve's door it crashed once and
 refused the other 999 (`REPRIEVE_GUEST_PORT=<port> bash build/run_campaign.sh 1000 1`).
-Across a fleet of three units: M exposures to the poison, one crash of the
+Across a fleet of twelve units: M exposures to the poison, one crash of the
 running service (the exact M ships with the run of record; see the Evidence
 section).
 
@@ -110,7 +110,8 @@ Each QNX facility Reprieve uses, where it lives in this repository, and what it 
 Stretch goals now built:
 
 - **Fleet in QEMU, one unit at a time.** unit-a's case, signed by a pinned
-  operator, reaches unit-b and unit-c as a file (`build/run_fleet_capture.sh`).
+  operator, reaches the other units (unit-b to unit-l in the run of record) as a
+  file (`build/run_fleet_capture.sh`).
   Each receiver stores it `IMPORTED, UNPROVEN`, then re-proves the case on its
   own copy and arms it only on a FATAL ALONE verdict; a clean start that cannot
   run leaves it `UNPROVEN` honestly. Separately, two supervisors on one guest
@@ -161,9 +162,9 @@ the next run.
 is a fresh enforcing (`secure`) QEMU image by default, or a plain one with
 `REPRIEVE_FLEET_MODE=baseline`, booted alone, run, sealed and stopped before the
 next is built. unit-a dies once under the poison, its supervisor records the
-case, and the operator signs it as an antidote. unit-b and unit-c each take the
-antidote from a file, re-prove it on their own copy (`FATAL ALONE`, 3 of 3) and
-arm it; unit-b also declines an operator-signed harmless case (`NOT
+case, and the operator signs it as an antidote. Every other unit (unit-b to
+unit-l in the run of record) takes the antidote from a file, re-proves it on its
+own copy (`FATAL ALONE`, 3 of 3) and arms it; unit-b also declines an operator-signed harmless case (`NOT
 REPRODUCED`, 0 of 3). Then every unit faces the campaign's `armed` arm on its
 own case, under a supervisor restarted on a copy of its spool that re-arms the
 door from the unit's own record: 100 poisons, each between two good tags,
