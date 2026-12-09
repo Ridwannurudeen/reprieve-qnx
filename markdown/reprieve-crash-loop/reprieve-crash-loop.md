@@ -41,10 +41,10 @@ Reprieve can keep the next copy of that request off the service.
 - A QEMU guest booted from an image the Reprieve scripts build, reachable over SSH
   at `root@127.0.0.1:2227`.
 
-Run host commands from a Reprieve checkout at commit f4004f3 inside WSL Ubuntu-24.04,
+Run host commands from a Reprieve checkout at commit 5187485 inside WSL Ubuntu-24.04,
 with QEMU, working `/dev/kvm`, and `~/.ssh/id_ed25519` plus its public key.
 Get it with `git clone https://github.com/Ridwannurudeen/reprieve-qnx.git`, then
-`cd reprieve-qnx && git checkout f4004f3`, before running the setup commands; the
+`cd reprieve-qnx && git checkout 5187485`, before running the setup commands; the
 codelabs repository is not the source checkout.
 
 ## Set up the toolchain and guest
@@ -132,8 +132,8 @@ error No such process
 Every restart feeds the same request into the same bug. The exit-status log independently
 counts deaths: however many restarts come, the poison kills the service again.
 
-`wait_count` and `stop_svc` are the bounded readiness wait and the teardown from
-`build/pool_trials.sh` (lines 47 to 68). Stop the bare service:
+`wait_count` and `stop_svc` are adapted from the bounded readiness wait and the
+teardown in `build/pool_trials.sh` (lines 47 to 68). Stop the bare service:
 
 ```bash
 stop_svc
