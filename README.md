@@ -226,7 +226,7 @@ python3 -m venv .venv && . .venv/bin/activate
 python -m pip install --require-hashes -r evidence/requirements.txt
 python evidence/verify.py --fleet evidence/packs \
   --roster evidence/packs/roster --operators evidence/packs/operators \
-  --pins evidence/fleet-pins.json --units 3 --n 100 \
+  --pins evidence/fleet-pins.json --units 12 --n 100 \
   --pins-sha256 "$(cat evidence/fleet-pins.sha256)"
 ```
 

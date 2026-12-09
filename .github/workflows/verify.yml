@@ -36,7 +36,7 @@ jobs:
         run: >-
           python -B evidence/verify.py --fleet evidence/packs
           --roster evidence/packs/roster --operators evidence/packs/operators
-          --pins evidence/fleet-pins.json --units 3 --n 100
+          --pins evidence/fleet-pins.json --units 12 --n 100
           --pins-sha256 "$(cat evidence/fleet-pins.sha256)"
       - name: The run of record is of this code
         # Only when the pins say "record": true: the pinned commit is in this
