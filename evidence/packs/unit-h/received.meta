@@ -1,0 +1,15 @@
+reprieve-meta: 1
+case: 0
+origin: import
+status: IMPORTED, PROVEN
+armed: yes
+arming: re-proved FATAL ALONE on this machine; the door refuses the request and its minimised form
+verdict: FATAL ALONE
+crashes: 3/3
+undriven: 0
+minimised-bytes: 47
+minimised-sha256: 80e5f221565a6b2dd1222bf8f9771e59a58a1a760375a1d08a58efe0343d5db0
+request-bytes: 47
+truncated: no
+binary-sha256: bb53d58d58bf9f1cc73969be6edc63c0a099cb89335bffd9d5d306198f25af4f
+request-sha256: 80e5f221565a6b2dd1222bf8f9771e59a58a1a760375a1d08a58efe0343d5db0

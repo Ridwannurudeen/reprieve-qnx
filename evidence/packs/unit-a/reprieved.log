@@ -1,14 +1,15 @@
   spool: 0 case(s) re-armed, 0 known executable(s)
-  door: pid 1806358 subscribed; executable sha256 4f0c3ba7d6b46ac760f8578a1fc08280437052e826e7befd35016fe56131ce04; 1 of 64 slots used
-  service: pid 1806358 registered 1 ledger slot(s); 1 of 64 slots used
-case 0: pid 4296773654 (./radio_rm) faulted
+  door: pid 4816920 subscribed; executable sha256 bb53d58d58bf9f1cc73969be6edc63c0a099cb89335bffd9d5d306198f25af4f; 1 of 64 slots used
+  service: pid 4816920 registered 1 ledger slot(s); 1 of 64 slots used
+case 0: pid 4816920 (./radio_rm) faulted
   thread 1: state 3 why 1 flags 0x1 signo 11
   faulting thread 1
-  fault rip 0x31958a7060 = /data/var/tmp/fleet/radio_rm +0xa060 (load base 0x319589d000)
-  client pid 4296851481 tid 2 REPLY-blocked; read 63 bytes
+  fault rip 0x279bfc4af0 = /data/var/tmp/ror/radio_rm +0xaaf0 (load base 0x279bfba000)
+  ledger: slot 0, read 47 bytes
+  client pid 4902939 tid 2 REPLY-blocked; read 63 bytes
   io_write header stripped; payload 47 bytes
-  RECOVERED via client: 47 bytes -> /tmp/fleet/fleet-spool/case-0.bin
-  record case-0.meta: LOCAL, UNPROVEN, armed yes: this machine saw this exact request kill this executable; not re-proved (item 3)
-  door: pid 1945622 subscribed; executable sha256 4f0c3ba7d6b46ac760f8578a1fc08280437052e826e7befd35016fe56131ce04; 1 of 64 slots used
-  service: pid 1945622 registered 1 ledger slot(s); 1 of 64 slots used
-  service: pid 1945622 died; slot freed; 0 of 64 slots used
+  RECOVERED via client: 47 bytes -> /var/reprieve/fleet-spool/case-0.bin
+  record case-0.meta: LOCAL, UNPROVEN, armed yes: this machine saw this exact request kill this executable; not re-proved
+  door: pid 4968472 subscribed; executable sha256 bb53d58d58bf9f1cc73969be6edc63c0a099cb89335bffd9d5d306198f25af4f; 1 of 64 slots used
+  service: pid 4968472 registered 1 ledger slot(s); 1 of 64 slots used
+  service: pid 4968472 died; slot freed; 0 of 64 slots used

@@ -1,11 +1,12 @@
 {
   "reprieve-fleet-pins": 1,
-  "run": "fix2",
-  "record": false,
-  "commit": "08b8b037ebacbc18311a960a4e352a33137b17cf",
-  "units": {"unit-a": "fea0f0c20e381d0a64ccf40ca4297afc1a8b1c1c7151090801e41833dc9c5b80", "unit-b": "d0f47ba3e91f0fc104a2ff9f642af69e96fa11f158aaba89629f70793ec3e868", "unit-c": "93467d26c75bef025b9191f9486b474f5df6c1b35afad16bf85720d5a3ff1a4e"},
-  "operators-sha256": "3de88fcba896388825ca7e9b0e5ae318b76e10d7822625c98d7e71875067e25e",
+  "run": "record",
+  "record": true,
+  "commit": "68b128c74ad2c2a1aca6ab2ad23e30affec23699",
+  "policy": "secure",
+  "units": {"unit-a": "119b5a45dbc8ebcba482a039f93b7b55d4aae8737094dae0701d2c29b8913f12", "unit-b": "70a94f2502b12795bcbc8aee624aba93991e46f8e50c8870d31a7042595dbba6", "unit-c": "f9c0a6051f47d18b01aaabdaf90299d40e5668173998d0d578832676d431ef3f", "unit-d": "fe9bab7ec34c7d927682f607b5a72eed612fd9c2c1db3c256464fe8b8455d7dd", "unit-e": "6cfc73fb2da179af746e4f31e26823a46654df2becc7fcc23ca81a1f9dd07582", "unit-f": "6a02f3943c0bd86b7af0846073cac81eb314ce175c752b9dec9fae57f547b44a", "unit-g": "f9530aa81b771e86dd5e4b8d54b7c504e76c007dace10d7f0c5693cea46968cd", "unit-h": "03bfb704442600ef9cae4ef982584ddfb5001c240fd62e9d339d1780f956f73e", "unit-i": "36793e67fd929b3521198cb2c88f7def14658797cb2b3fce87b3fbcad0550d70", "unit-j": "04d61829547c4d34f9a9c8a9afaecf0a9a2f6a2eda048c072e7dc7e4f1976417", "unit-k": "a837d9859bbf77a64fa4f1a2d801228400d76d2901536922a8c6ea47f8fb3100", "unit-l": "752d1eae20a9b62c5ac830b0c10b2f966f3dcd0324fd3c82e9898404e933ccf4"},
+  "operators-sha256": "13f82118cc882b7b7c9cb1e4f64f58bf3b37fca934d15ce93c55a0e586a7e9e7",
   "n": 100,
-  "exposures": 305,
+  "exposures": 1214,
   "crashes": 1
 }
