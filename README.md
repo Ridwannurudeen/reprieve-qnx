@@ -9,9 +9,9 @@ protect a whole fleet.
 **The number.** Sent the same poison tag 1,000 times, a service under our own
 relaunch loop crashed 1,000 times; behind Reprieve's door it crashed once and
 refused the other 999 (`REPRIEVE_GUEST_PORT=<port> bash build/run_campaign.sh 1000 1`).
-Across a fleet of twelve units: M exposures to the poison, one crash of the
-running service (the exact M ships with the run of record; see the Evidence
-section).
+Across a fleet of twelve units: 1,214 exposures to the poison, one crash of the
+running service, in the run of record, verified against its pins (see the
+Evidence section).
 
 Built for QNX 8.0 (SDP 8.0.6, with the 8.0.5 Introspection API). Runs entirely in
 QEMU; no hardware is needed.
@@ -193,10 +193,11 @@ committed packs in `evidence/packs/` on every push.
 do not prove: among them, that the units ran one at a time, which the runner
 does but the packs carry no clock to show.
 
-Whether the packs now in `evidence/packs/` are the run of record is not said
-here. Each pack and the pins say it in signed or pinned fields, the verifier's
-last line says it, and [evidence/README.md](evidence/README.md) states which
-they are and what that means for any number quoted from them.
+The packs in `evidence/packs/` are the run of record: twelve units, 1,214
+exposures to the poison, one crash of the running service. Each pack and the
+pins say so in signed or pinned fields, the verifier's last line says it, and
+[evidence/README.md](evidence/README.md) gives the code commit and the pins'
+digest.
 
 ## For judges
 

@@ -29,10 +29,9 @@ word for it.
 | 18 | Reprieve is a supervisor, a small library and a case-file resource manager for QNX 8.0 (SDP 8.0.6, with the 8.0.5 Introspection API). It runs entirely in QEMU and needs no hardware. It is a quality-managed reliability layer, not safety-certified. The demonstration is a head-unit stack (tower, untrusted tuner, `/dev/radio`, head unit). The repository holds sources, instructions and the fleet's evidence packs (Reprieve's own records, logs and counts), with no QNX binaries and no timings of QNX software. | `README.md` first paragraphs and "Honest scope" |
 | 19 | Reprieve claims none of its ideas as new: restart, rollback with an error reply, and refusing the offending input all have prior work (`README.md` "Prior art"). It adds an open implementation of the combination on a production RTOS, with no compiler pass and no kernel change. The demonstration victim is our own service on libid3tag 0.15.1b, which has the public bug CVE-2017-11550; the fixed build applies Debian's patch. | `README.md` "Prior art" and the paragraph after "Layout"; `victim/` |
 
-One claim is deliberately held back until the run of record exists: the fleet's
-"N units, M exposures to the poison, one crash of the running service" headline.
-Whether the packs now in `evidence/packs/` are that run is not stated here — each
-pack and the pins say it in signed or pinned fields, and
-[evidence/README.md](../evidence/README.md) states which they are. The exact N and
-M ship with the run of record: the pins are in `evidence/fleet-pins.json`, and
-their digest is published outside this repository.
+The fleet's headline comes from the run of record: 12 units, 1,214 exposures to
+the poison, one crash of the running service. Each pack and the pins say it is
+the run of record in signed or pinned fields, and
+[evidence/README.md](../evidence/README.md) gives the code commit and the pins'
+digest. The pins are in `evidence/fleet-pins.json`, and their digest is also
+published outside this repository.
