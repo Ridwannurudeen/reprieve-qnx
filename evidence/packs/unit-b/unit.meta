@@ -3,4 +3,5 @@ unit: unit-b
 order: 2
 role: receiver
 harmless: yes
-record: no
+record: yes
+policy: secure

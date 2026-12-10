@@ -1,0 +1,11 @@
+  spool: 0 case(s) re-armed, 0 known executable(s)
+  door: pid 1495064 subscribed; executable sha256 2a71c592f6cbbd666a97f1999f5bdbae8e4a84a69dc8ee50731857774c76d0d4; 1 of 64 slots used
+  service: pid 1495064 registered 1 ledger slot(s); 1 of 64 slots used
+  import: stored as case-0, IMPORTED, UNPROVEN, not armed
+  import case-0: re-proof in flight (pid 1642524)
+  re-proof case-0: FATAL ALONE 3/3; armed
+  service: pid 1495064 died; slot freed; 0 of 64 slots used
+  spool: 1 case(s) re-armed, 1 known executable(s)
+  door: pid 7118877 subscribed; executable sha256 2a71c592f6cbbd666a97f1999f5bdbae8e4a84a69dc8ee50731857774c76d0d4; 1 of 64 slots used
+  service: pid 7118877 registered 1 ledger slot(s); 1 of 64 slots used
+  service: pid 7118877 died; slot freed; 0 of 64 slots used

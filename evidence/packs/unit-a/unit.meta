@@ -3,4 +3,5 @@ unit: unit-a
 order: 1
 role: origin
 harmless: no
-record: no
+record: yes
+policy: secure
