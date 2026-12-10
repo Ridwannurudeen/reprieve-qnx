@@ -170,20 +170,25 @@ int herd_verify_hello(EVP_PKEY *pub, const char *to, const char *from, const cha
 }
 
 char *herd_fgets_cut(char *buf, int size, FILE *f, int *cut) {
-    char *got = fgets(buf, size, f);
+    int c, used = 0, overlong = 0, binary = 0, comment = 0;
+    while ((c = fgetc(f)) != EOF && c != '\n') {
+        if (c == 0) {
+            binary = 1;
+        }
+        if (used < size - 1) {
+            if (c == '#') {
+                comment = 1;
+            }
+            buf[used++] = (char)c;
+        } else {
+            overlong = 1;
+        }
+    }
+    buf[used] = '\0';
     if (cut != NULL) {
-        *cut = 0;
+        *cut = binary ? HERD_LINE_BINARY : (overlong && !comment ? HERD_LINE_LONG : HERD_LINE_OK);
     }
-    if (got != NULL && strchr(got, '\n') == NULL && strlen(got) == (size_t)size - 1) {
-        int c = fgetc(f);
-        if (c != EOF && c != '\n' && cut != NULL && strchr(got, '#') == NULL) {
-            *cut = 1;
-        }
-        while (c != EOF && c != '\n') {
-            c = fgetc(f);
-        }
-    }
-    return got;
+    return c == EOF && used == 0 ? NULL : buf;
 }
 
 char *herd_fgets(char *buf, int size, FILE *f) {
@@ -230,13 +235,14 @@ int herd_roster_auth(const char *roster, const char *name, const char *to, const
         return HERD_AUTH_UNKNOWN;
     }
     char line[HERD_LINE_MAX];
-    int known = 0, revoked_signed = 0, active_signed = 0, cut, overlong = 0;
+    int known = 0, revoked_signed = 0, active_signed = 0, cut, invalid = 0;
     while (herd_fgets_cut(line, sizeof(line), f, &cut) != NULL) {
         char entry[HERD_NAME_MAX + 1];
         unsigned char pub[32];
         int revoked;
         if (cut) {
-            overlong = 1; /* the status word may sit past the buffer, so the file cannot be trusted */
+            herd_roster_line_error("roster", cut);
+            invalid = 1;
             continue;
         }
         if (!roster_line(line, entry, pub, &revoked) || strcmp(entry, name) != 0) {
@@ -252,14 +258,24 @@ int herd_roster_auth(const char *roster, const char *name, const char *to, const
             active_signed = 1;
         }
     }
+    if (ferror(f)) {
+        invalid = 1;
+    }
     fclose(f);
-    /* A revoked key that verifies is refused wherever its line is. An entry line longer than the
-     * buffer refuses every signer: verify.py reads the whole line, this reads its head. */
+    /* A revoked key that verifies is refused wherever its line is. Invalid text also fails closed. */
     return revoked_signed ? HERD_AUTH_REVOKED
-           : overlong      ? HERD_AUTH_BAD_SIG
+           : invalid       ? HERD_AUTH_BAD_SIG
            : active_signed ? HERD_AUTH_OK
            : known         ? HERD_AUTH_BAD_SIG
                            : HERD_AUTH_UNKNOWN;
+}
+
+void herd_roster_line_error(const char *kind, int cut) {
+    if (cut == HERD_LINE_BINARY) {
+        fprintf(stderr, "reprieve: %s file contains a NUL byte\n", kind);
+    } else {
+        fprintf(stderr, "reprieve: %s entry line exceeds %d bytes\n", kind, HERD_LINE_MAX - 1);
+    }
 }
 
 int herd_roster_list(const char *roster, FILE *out) {
@@ -268,13 +284,14 @@ int herd_roster_list(const char *roster, FILE *out) {
         return -1;
     }
     char line[HERD_LINE_MAX];
-    int cut;
+    int cut, invalid = 0;
     while (herd_fgets_cut(line, sizeof(line), f, &cut) != NULL) {
         char entry[HERD_NAME_MAX + 1], key[HERD_KEY_HEX + 1];
         unsigned char pub[32];
         int revoked;
         if (cut) {
-            fprintf(stderr, "reprieve-herd: a roster line longer than %d bytes is ignored\n", HERD_LINE_MAX - 1);
+            herd_roster_line_error("roster", cut);
+            invalid = 1;
             continue;
         }
         if (!roster_line(line, entry, pub, &revoked)) {
@@ -283,7 +300,12 @@ int herd_roster_list(const char *roster, FILE *out) {
         herd_hex(pub, sizeof(pub), key);
         fprintf(out, "%s %s %s\n", entry, revoked ? "revoked" : "active", key);
     }
+    int err = ferror(f) ? EIO : (invalid ? EINVAL : 0);
     fclose(f);
+    if (err != 0) {
+        errno = err;
+        return -1;
+    }
     return 0;
 }
 

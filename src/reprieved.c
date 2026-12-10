@@ -65,6 +65,7 @@
 #include <sys/uio.h>
 #include <time.h>
 #include <unistd.h>
+#include "case_id.h"
 #include "reprieve.h"
 #include "sha256.h"
 #include "svcslot.h"
@@ -625,8 +626,8 @@ static void each_meta(void (*cb)(int, void *), void *arg) {
     }
     struct dirent *e;
     while ((e = readdir(d)) != NULL) {
-        int num, end = 0;
-        if (sscanf(e->d_name, "case-%d.meta%n", &num, &end) == 1 && end > 0 && e->d_name[end] == '\0') {
+        int num = reprieve_parse_case_filename(e->d_name, ".meta");
+        if (num >= 0) {
             cb(num, arg);
         }
     }
@@ -1882,21 +1883,13 @@ static int next_case_number(const char *spool) {
     int max = -1;
     struct dirent *e;
     while ((e = readdir(d)) != NULL) {
-        /* a case leaves case-N.meta always and case-N.bin when it kept bytes: a
-         * route-less case has only the record, so both count. The number is
-         * parsed by hand and a name too long for an int is skipped, not overflowed. */
-        const char *n = e->d_name;
-        if (strncmp(n, "case-", 5) != 0 || n[5] < '0' || n[5] > '9') {
-            continue;
+        /* Number past both records and request files left by partial writes. */
+        int num = reprieve_parse_case_filename(e->d_name, ".meta");
+        if (num < 0) {
+            num = reprieve_parse_case_filename(e->d_name, ".bin");
         }
-        long long num = 0;
-        const char *p = n + 5;
-        while (*p >= '0' && *p <= '9' && num < INT_MAX) {
-            num = num * 10 + (*p - '0');
-            p++;
-        }
-        if (num < INT_MAX && (strcmp(p, ".bin") == 0 || strcmp(p, ".meta") == 0) && num > max) {
-            max = (int)num;
+        if (num > max) {
+            max = num;
         }
     }
     closedir(d);
@@ -2044,6 +2037,11 @@ int main(int argc, char **argv) {
                     release_cases(dead);
                 } else if (is_repro_pid((pid_t)(dead & 0xffffffff))) {
                     release_repro(dead);
+                } else if (c > REPRIEVE_CASE_ID_MAX) {
+                    dprintf(log_fd, "  case ID space exhausted; releasing without capture\n");
+                    if (cont_term(dead) == -1) {
+                        dprintf(log_fd, "  cont_term failed: %s\n", strerror(errno));
+                    }
                 } else {
                     handle_case(c++, dead);
                 }
@@ -2093,6 +2091,10 @@ int main(int argc, char **argv) {
                 MsgError(rcvid, EINVAL);
                 continue;
             }
+            if (c > REPRIEVE_CASE_ID_MAX) {
+                MsgError(rcvid, ENOSPC);
+                continue;
+            }
             int err = rewound_case(rcvid, &info, &msg.rew, c);
             if (err != EOK) {
                 dprintf(log_fd, "  rewind report from pid %d rejected: %s\n", info.pid, strerror(err));
@@ -2128,6 +2130,10 @@ int main(int argc, char **argv) {
             }
             if (info.msglen < (long)sizeof(msg.imp)) {
                 MsgError(rcvid, EINVAL);
+                continue;
+            }
+            if (c > REPRIEVE_CASE_ID_MAX) {
+                MsgError(rcvid, ENOSPC);
                 continue;
             }
             int err = import_case(rcvid, &info, &msg.imp, c);

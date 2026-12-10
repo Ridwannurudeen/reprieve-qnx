@@ -74,9 +74,16 @@ def roster_keys(data):
     (roster_line in src/herd.c): a line ends at its first CR, '#' starts a
     comment, and a line is an entry only when it has a name, a key of 64
     lowercase hex digits and at most one more word, active or revoked, which
-    defaults to active. Any other line counts for nothing."""
+    defaults to active. Other entry shapes are ignored. A NUL byte or an
+    overlong physical line (except a comment marked in the first 255 bytes)
+    causes the whole file to be refused."""
     keys = {}
     for raw in data.split(b"\n"):
+        require(b"\x00" not in raw, "roster or operators file contains a NUL byte")
+        require(
+            len(raw) <= 255 or b"#" in raw[:255],
+            "roster or operators entry line exceeds 255 bytes",
+        )
         line = raw.split(b"\r", 1)[0].split(b"#", 1)[0]
         words = [w for w in re.split(rb"[ \t]+", line) if w]
         if (
@@ -171,7 +178,7 @@ def parse_case(data, what="export.case"):
         f"{what}: no binary digest",
     )
     require(
-        re.fullmatch(r"[0-9]{1,9}", meta.get("case", "")) is not None,
+        re.fullmatch(r"(?:0|[1-9][0-9]{0,8})", meta.get("case", "")) is not None,
         f"{what}: no case number",
     )
     return meta, request

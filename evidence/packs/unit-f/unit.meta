@@ -1,7 +1,0 @@
-reprieve-fleet-unit: 1
-unit: unit-f
-order: 6
-role: receiver
-harmless: no
-record: yes
-policy: secure

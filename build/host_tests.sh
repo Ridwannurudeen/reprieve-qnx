@@ -334,7 +334,9 @@ rm -rf "$D"
 
 echo "== campaign_trials.sh: the enforcing image runs only the armed arm and never touches the stock dumper"
 D=$(mktemp -d)
-cp "$SRC/build/campaign_trials.sh" "$D/"
+# The host lacks QNX's /dev/shmem; give the copied guest its own scratch files.
+mkdir "$D/shmem"
+sed "s|/dev/shmem/|$D/shmem/|g" "$SRC/build/campaign_trials.sh" > "$D/campaign_trials.sh"
 cat > "$D/runtime_types.sh" <<STUB
 #!/bin/sh
 REPRIEVE_TYPED=1
@@ -423,8 +425,9 @@ wd_run() { # $1 stall seconds, $2 beats to make (one a second), $3 the suite's l
     suite=$!
     echo 0 > "$D/beat"
     (
-        BEAT="$D/beat"; STALL_S=$1
+        BEAT="$D/beat"; STALLED="$D/stalled"; STALL_S=$1
         eval "$(sed -n '/^stall_watchdog() {/,/^}/p' "$SRC/build/campaign_trials.sh")"
+        stall_prepare() { :; }
         stall_release() { echo released > "$D/released"; }
         stall_watchdog "$suite"
     ) > "$D/wd.out" 2>&1 &
@@ -444,11 +447,13 @@ check "steps keep finishing: the watchdog stays quiet" "0 no" "$WRC $([ -e "$D/r
 check "  and writes nothing" 0 "$(wc -c < "$D/wd.out" | tr -d ' ')"
 rm -rf "$D"
 
-echo "== radio_rm_write.c: a wait for the answer is bounded"
-check "the join waits at most RADIO_WRITE_TIMEOUT_S seconds, default 30" "1 1" \
-    "$(grep -c '_NTO_TIMEOUT_JOIN' "$SRC/victim/radio_rm_write.c") $(grep -c 'return s > 0 ? s : 30;' "$SRC/victim/radio_rm_write.c")"
-check "  and on a timeout names it and exits 3" "1 1" \
-    "$(grep -c 'radio_rm_write: no reply within %ld s' "$SRC/victim/radio_rm_write.c") $(grep -c '_exit(3);' "$SRC/victim/radio_rm_write.c")"
+echo "== campaign_trials.sh: stalled cleanup stops only the suite's process tree"
+python3 -B "$SRC/build/test_campaign_cleanup.py"; RC=$?
+check "campaign stalled cleanup tests pass" 0 "$RC"
+
+echo "== radio_rm_write.c: request thread failures and bounded waits"
+python3 "$SRC/build/test_radio_rm_write.py"; RC=$?
+check "request client thread and timeout tests pass" 0 "$RC"
 
 echo "== stock dumper startup regressions"
 bash "$SRC/build/test_stock_dumper.sh"; RC=$?
@@ -1155,8 +1160,11 @@ check "  its policy lets the supervisor read the copies' code" 1 \
 check "  the door trial replaces the file and expects an unproven, unarmed case" 1 \
     "$(grep -c 're-proof verdict: unproven, never a verdict on the other program' "$SRC/build/door_trials.sh")"
 echo "== recording, case numbers and the engine's arguments (source checks)"
-check "next_case_number counts case-N.meta as well as case-N.bin" 1 \
-    "$(grep -c 'strcmp(p, ".meta") == 0' "$SRC/src/reprieved.c")"
+next_number_source=$(awk '/^static int next_case_number\(/ {on=1} on {print} on && /^}/ {on=0}' "$SRC/src/reprieved.c")
+for suffix in .meta .bin; do
+    check "next_case_number counts canonical $suffix names" 1 \
+        "$(grep -cF "reprieve_parse_case_filename(e->d_name, \"$suffix\")" <<< "$next_number_source")"
+done
 check "a re-proof with a full refusal table records armed: no" 1 \
     "$(grep -c 'rec.armed = room;' "$SRC/src/reprieved.c")"
 check "a failed RLIMIT_CORE=0 spawns no copy" 1 \
@@ -1176,7 +1184,7 @@ if command -v cc > /dev/null; then
     H=$(mktemp -d)
     {
         printf '#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n#include <limits.h>\n#include <dirent.h>\n'
-        printf '#define HERD_NAME_MAX 32\n#define HERD_KEY_HEX 64\n#define HERD_LINE_MAX 256\n'
+        printf '#define HERD_NAME_MAX 32\n#define HERD_KEY_HEX 64\n#define HERD_LINE_MAX 256\nenum { HERD_LINE_OK, HERD_LINE_LONG, HERD_LINE_BINARY };\n'
         for f in herd_valid_name nibble herd_from_hex herd_fgets_cut roster_line; do
             awk -v f="$f" '$0 ~ "^(static )?(int|char \\*) ?" f "\\(" {on=1} on {print} on && /^}/ {on=0}' "$SRC/src/herd.c"
         done
@@ -1196,7 +1204,7 @@ int main(int argc, char **argv) {
         unsigned char pub[32];
         int revoked;
         if (cut) {
-            puts("CUT");
+            puts(cut == HERD_LINE_BINARY ? "BINARY" : "CUT");
         } else if (roster_line(line, name, pub, &revoked)) {
             printf("%s %s\n", name, revoked ? "revoked" : "active");
         }
@@ -1210,6 +1218,7 @@ HARNESS
     printf '# %s sender %s revoked\nsender %s active\n' "$pad" "$KEY" "$KEY" > "$H/comment"
     printf '# %s ops %s revoked\n' "$pad" "$KEY" > "$H/comment-only"
     printf 'sender %s%300s revoked\nreceiver %s active\n' "$KEY" '' "$KEY" > "$H/entry"
+    printf '# inert comment\000tail\nreceiver %s active\n' "$KEY" > "$H/binary"
     if cc -O1 -o "$H/new" "$H/rd.c" 2> "$H/cc.err" && cc -O1 -DOLD_READER -o "$H/old" "$H/rd.c" 2>> "$H/cc.err"; then
         check "long comment, pre-fix reader: its tail enters as a revoked entry (the trial fails)" \
             "sender revoked sender active" "$("$H/old" "$H/comment" | tr '\n' ' ' | sed 's/ $//')"
@@ -1220,26 +1229,37 @@ HARNESS
             "$("$H/old" "$H/entry" | tr '\n' ' ' | sed 's/ $//')"
         check "  a truncated entry line, the fix: flagged cut, so the readers fail closed" "CUT receiver active" \
             "$("$H/new" "$H/entry" | tr '\n' ' ' | sed 's/ $//')"
+        check "a non-text comment is rejected without swallowing the next record" "BINARY receiver active" \
+            "$("$H/new" "$H/binary" | tr '\n' ' ' | sed 's/ $//')"
     else
         cat "$H/cc.err"
         check "the roster reader harness compiles" 0 1
     fi
-    # next_case_number: a huge case-N name must not overflow
-    {
-        printf '#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n#include <limits.h>\n#include <dirent.h>\n'
-        awk '/^static int next_case_number\(/ {on=1} on {print} on && /^}/ {on=0}' "$SRC/src/reprieved.c"
-        printf 'int main(int c, char **v) { printf("%%d\\n", next_case_number(v[1])); return 0; }\n'
-    } > "$H/nc.c"
-    mkdir "$H/spool"
-    : > "$H/spool/case-3.meta"
-    : > "$H/spool/case-99999999999999999999999.meta"
-    : > "$H/spool/case-2147483647.bin"
-    : > "$H/spool/case-x.bin"
-    if cc -O1 -o "$H/nc" "$H/nc.c" 2> "$H/cc2.err"; then
-        check "next_case_number skips a case name too large for an int" 4 "$("$H/nc" "$H/spool")"
+    # Pure grammar test: no spool, guest, or earlier version of the parser.
+    if cc -std=c11 -Wall -Wextra -Werror -pedantic -I "$SRC/src" \
+        -o "$H/case-id" "$SRC/build/test_case_id.c" 2> "$H/cc2.err"; then
+        check "canonical case ID grammar" "PASS: case ID filename and resource path grammar" "$("$H/case-id")"
     else
         cat "$H/cc2.err"
-        check "the case-number harness compiles" 0 1
+        check "the case ID grammar test compiles" 0 1
+    fi
+    # Exercise the current allocator only with ordinary records and an empty spool.
+    {
+        printf '#include <dirent.h>\n#include <stdio.h>\n#include "case_id.h"\n'
+        printf '%s\n' "$next_number_source"
+        printf 'int main(int argc, char **argv) { if (argc != 2) return 1; printf("%%d\\n", next_case_number(argv[1])); return 0; }\n'
+    } > "$H/next-id.c"
+    if cc -std=c11 -Wall -Wextra -Werror -pedantic -I "$SRC/src" \
+        -o "$H/next-id" "$H/next-id.c" 2> "$H/next-id.err"; then
+        mkdir "$H/ordinary-spool"
+        check "empty spool starts at case zero" 0 "$("$H/next-id" "$H/ordinary-spool")"
+        : > "$H/ordinary-spool/case-3.meta"
+        check "case numbering resumes after the highest record" 4 "$("$H/next-id" "$H/ordinary-spool")"
+        : > "$H/ordinary-spool/case-8.bin"
+        check "a higher request without a record still reserves its ID" 9 "$("$H/next-id" "$H/ordinary-spool")"
+    else
+        cat "$H/next-id.err"
+        check "the current case-number harness compiles" 0 1
     fi
     rm -rf "$H"
 else

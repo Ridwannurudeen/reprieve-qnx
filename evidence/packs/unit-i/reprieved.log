@@ -1,7 +1,0 @@
-  spool: 0 case(s) re-armed, 0 known executable(s)
-  door: pid 1466392 subscribed; executable sha256 bb53d58d58bf9f1cc73969be6edc63c0a099cb89335bffd9d5d306198f25af4f; 1 of 64 slots used
-  service: pid 1466392 registered 1 ledger slot(s); 1 of 64 slots used
-  import: stored as case-0, IMPORTED, UNPROVEN, not armed
-  import case-0: re-proof in flight (pid 1613852)
-  re-proof case-0: FATAL ALONE 3/3; armed
-  service: pid 1466392 died; slot freed; 0 of 64 slots used

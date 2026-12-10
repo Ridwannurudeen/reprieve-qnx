@@ -78,6 +78,17 @@ SENDOUT=/dev/shmem/campaign-send.out
 SENDTMP=/dev/shmem/campaign-send.tmp
 SENDTMP2=/dev/shmem/campaign-send.tmp2
 RUNSTMP=/dev/shmem/campaign-runs.tmp
+WDPID=/dev/shmem/campaign-watchdog.pid
+STALLED=/dev/shmem/campaign-stalled
+# QNX /dev/shmem does not support directories.
+TEARDOWN=$DIR/.campaign-teardown
+PROCS=/dev/shmem/campaign-processes
+HELPERS=/dev/shmem/campaign-helpers
+rm -f "$WDPID" "$STALLED" "$PROCS" "$HELPERS" "$HELPERS.stopped"
+if ! rm -rf "$TEARDOWN" || [ -e "$TEARDOWN" ] || [ -L "$TEARDOWN" ]; then
+  echo 'campaign: cannot remove stale teardown claim' >&2
+  exit 1
+fi
 STALL_S=${CAMPAIGN_STALL_S:-60}
 fails=0
 beats=0
@@ -96,9 +107,33 @@ running() { pidin -p $1 -f a | grep -c '[0-9]'; }
 # processes and remove its files. Its own output goes to /dev/null so it also
 # works when the ssh session is gone and a write would raise SIGPIPE.
 cleanup() {
+  # A losing EXIT must not interrupt watchdog teardown or remove the
+  # ancestry root before capture.
+  cleanup_failed=0
+  if [ "${1:-}" != stalled ]; then
+    if [ -e "$STALLED" ] && [ ! -d "$TEARDOWN" ]; then exit 1; fi
+    if ! mkdir "$TEARDOWN" 2>/dev/null; then
+      if [ -d "$TEARDOWN" ]; then
+        trap '' HUP INT TERM PIPE
+        kill -STOP "$$"
+        exit 1
+      fi
+      cleanup_failed=1
+    fi
+  fi
   {
-    # the watchdog first, so the wait below does not wait for it
-    if [ -n "${WD:-}" ]; then kill "$WD" 2>/dev/null; fi
+    if [ "${1:-}" != stalled ]; then
+      if [ -n "${WD:-}" ]; then
+        kill "$WD" 2>/dev/null
+        wait "$WD" 2>/dev/null
+      fi
+      # No watchdog can publish after it has been reaped.
+      if [ -e "$STALLED" ]; then cleanup_failed=1; fi
+      stop_helpers "$$" "${WD:-}"
+    fi
+    if [ "${1:-}" = stalled ]; then
+      LOOP=
+    fi
     touch stop
     # Slay the children first so a
     # relaunch loop blocked inside one run can see 'stop' and exit.
@@ -107,9 +142,19 @@ cleanup() {
       k=0
       while kill -0 "$LOOP" 2>/dev/null && [ $k -lt 50 ]; do sleep 0.04; k=$((k+1)); done
     fi
-    wait 2>/dev/null
-    rm -rf "$SPOOL" stop exits.log radio_rm.out reprieved.out "$HOLDLOG" "$SENDS" "$BEAT" "$SENDOUT" "$SENDTMP" "$SENDTMP2" "$RUNSTMP"
+    if [ -n "${LOOP:-}" ]; then
+      kill -KILL "$LOOP" 2>/dev/null
+      if [ "${1:-}" != stalled ]; then wait "$LOOP" 2>/dev/null; fi
+    fi
+    # Even an unpublished loop or a process still leaving must see stop.
+    # The next invocation removes it before starting its arm.
+    if [ "${1:-}" != stalled ]; then rm -f stop; fi
+    rm -rf "$SPOOL" exits.log radio_rm.out reprieved.out "$HOLDLOG" "$SENDS" "$BEAT" "$SENDOUT" "$SENDTMP" "$SENDTMP2" "$RUNSTMP" "$WDPID" "$STALLED" "$PROCS" "$HELPERS" "$HELPERS.stopped"
+    # The watchdog is reaped, or the suite and its descendants are killed.
+    # Neither contender can acquire a new claim after this removal.
+    if [ -d "$TEARDOWN" ]; then rmdir "$TEARDOWN" || cleanup_failed=1; fi
   } > /dev/null 2>&1
+  if [ "$cleanup_failed" = 1 ]; then exit 1; fi
 }
 # A signal ends the suite through EXIT so cleanup runs only as it ends.
 trap cleanup EXIT
@@ -131,8 +176,10 @@ stall_watchdog() {
     read cur 2>/dev/null < "$BEAT"
     if [ "$cur" = "$seen" ]; then idle=$((idle+1)); else seen=$cur; idle=0; fi
     if [ "$idle" -ge "$STALL_S" ]; then
+      stall_prepare "$1" || return 0
       echo "campaign: no step finished in ${STALL_S}s (last step ${seen:-none}); the suite fails closed" >&2
       kill -TERM "$1" 2>/dev/null
+      kill -CONT "$1" 2>/dev/null
       sleep 2
       kill -KILL "$1" 2>/dev/null
       stall_release
@@ -141,7 +188,58 @@ stall_watchdog() {
   done
   return 0
 }
-stall_release() { cleanup; }
+# Freeze every owned descendant before killing any parent. A child forked
+# after a snapshot stays attached to a stopped ancestor for the next pass.
+# Keep stopped PIDs as roots too; never select unrelated processes by name.
+stop_helpers() {
+  : > "$HELPERS.stopped"
+  while :; do
+    pidin -f aen > "$PROCS"
+    awk -v root="$1" -v watchdog="$2" '
+      FILENAME == ARGV[1] { owned[$1]=1; next }
+      $1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ { parent[$1]=$2 }
+      END {
+        owned[root]=1; excluded[watchdog]=1
+        do {
+          changed=0
+          for (p in parent) {
+            if (owned[parent[p]] && !owned[p]) { owned[p]=1; changed=1 }
+            if (excluded[parent[p]] && !excluded[p]) { excluded[p]=1; changed=1 }
+          }
+        } while (changed)
+        for (p in owned)
+          if (owned[p] && p != root && p > 1 && !excluded[p]) print p
+      }' "$HELPERS.stopped" "$PROCS" > "$HELPERS"
+    found=0
+    while read helper; do
+      if ! grep -qx "$helper" "$HELPERS.stopped" &&
+          kill -STOP "$helper" 2>/dev/null; then
+        echo "$helper" >> "$HELPERS.stopped"
+        found=1
+      fi
+    done < "$HELPERS"
+    [ "$found" = 0 ] && break
+  done
+  while read helper; do kill -KILL "$helper" 2>/dev/null; done < "$HELPERS.stopped"
+}
+stall_prepare() {
+  # Normal EXIT must wait for this decision, even if the filesystem fails.
+  trap '' TERM
+  if ! mkdir "$TEARDOWN" 2>/dev/null; then
+    [ -d "$TEARDOWN" ] && return 1
+    echo 'campaign: cannot claim teardown; the suite fails closed' >&2
+    # Without a claim, keep EXIT from seeing STALLED before capture can begin.
+    kill -STOP "$1" 2>/dev/null
+  fi
+  touch "$STALLED"
+  touch stop
+  kill -STOP "$1" 2>/dev/null
+  watchdog=
+  read watchdog < "$WDPID"
+  stop_helpers "$1" "$watchdog"
+  return 0
+}
+stall_release() { cleanup stalled; }
 
 # Free KB on /data, after a sync so the count is current.
 free_kb() { sync; df -k /data | tail -1 | awk '{print $4}'; }
@@ -299,6 +397,7 @@ arm() { # $1 name, $2 sup/nosup, rest: radio_rm arguments
   k=0; while kill -0 $LOOP 2>/dev/null && [ $k -lt 50 ]; do sleep 0.04; k=$((k+1)); done
   slay -f radio_rm 2>/dev/null
   wait $LOOP
+  LOOP=
   beat
   if [ $name = armed ]; then
     # the supervisor logs the service's death; let it finish that line before
@@ -385,6 +484,7 @@ check "dumper directory exists" yes $([ -d $DUMPS ] && echo yes || echo no)
 beat
 ( trap - EXIT HUP INT TERM PIPE; stall_watchdog $$ ) &
 WD=$!
+echo "$WD" > "$WDPID"
 
 if [ -n "$SEED" ]; then
   arm armed sup ledger

@@ -14,11 +14,10 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
-#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/neutrino.h>
+#include <time.h>
 #include <unistd.h>
 #include "radio.h"
 #include "reprieve.h"
@@ -77,19 +76,33 @@ int main(int argc, char **argv) {
         return 1;
     }
     pthread_t t;
-    pthread_create(&t, NULL, writer, NULL);
+    int r = pthread_create(&t, NULL, writer, NULL);
+    if (r != 0) {
+        fprintf(stderr, "radio_rm_write: pthread_create failed: %s\n", strerror(r));
+        return 1;
+    }
     if (delay_us < 0) {
         /* Bounded: the join gives up after the timeout and the process leaves
          * without the answer. A process cannot finish leaving while its
          * request is still with a service that never takes it back, so the
          * caller's own bound (build/campaign_trials.sh's watchdog) is the last
          * one; this line says why the wait ended. */
-        uint64_t limit_ns = (uint64_t)reply_timeout_s() * 1000000000ULL;
-        TimerTimeout(CLOCK_MONOTONIC, _NTO_TIMEOUT_JOIN, NULL, &limit_ns, NULL);
-        if (pthread_join(t, NULL) == ETIMEDOUT) {
-            printf("radio_rm_write: no reply within %ld s\n", reply_timeout_s());
+        long timeout_s = reply_timeout_s();
+        struct timespec deadline;
+        if (clock_gettime(CLOCK_MONOTONIC, &deadline) == -1) {
+            perror("radio_rm_write: clock_gettime failed");
+            return 1;
+        }
+        deadline.tv_sec += timeout_s;
+        r = pthread_timedjoin_monotonic(t, NULL, &deadline);
+        if (r == ETIMEDOUT) {
+            printf("radio_rm_write: no reply within %ld s\n", timeout_s);
             fflush(stdout);
             _exit(3);
+        }
+        if (r != 0) {
+            fprintf(stderr, "radio_rm_write: join failed: %s\n", strerror(r));
+            return 1;
         }
         return 0;
     }

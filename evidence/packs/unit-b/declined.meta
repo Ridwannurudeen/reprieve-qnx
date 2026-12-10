@@ -6,8 +6,7 @@ armed: no
 arming: the re-proof did not reproduce the crash on this machine; not armed
 verdict: NOT REPRODUCED
 crashes: 0/3
-undriven: 0
 request-bytes: 47
 truncated: no
-binary-sha256: bb53d58d58bf9f1cc73969be6edc63c0a099cb89335bffd9d5d306198f25af4f
+binary-sha256: 4f0c3ba7d6b46ac760f8578a1fc08280437052e826e7befd35016fe56131ce04
 request-sha256: c254be0df84045b7b5c5b57356f69edc020ab2f69ec5c457fb1e5d9d04ae0a6d

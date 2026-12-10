@@ -283,10 +283,11 @@ static int operator_auth(const char *path, const char *name, const unsigned char
         return -1;
     }
     char line[HERD_LINE_MAX];
-    int known = 0, revoked_signed = 0, active_signed = 0, cut, overlong = 0;
+    int known = 0, revoked_signed = 0, active_signed = 0, cut, invalid = 0;
     while (herd_fgets_cut(line, sizeof(line), f, &cut) != NULL) {
         if (cut) {
-            overlong = 1; /* the status word may sit past the buffer, so the file cannot be trusted */
+            herd_roster_line_error("operators", cut);
+            invalid = 1;
             continue;
         }
         line[strcspn(line, "\r\n#")] = '\0';
@@ -317,7 +318,7 @@ static int operator_auth(const char *path, const char *name, const unsigned char
         return -1;
     }
     *auth = revoked_signed  ? HERD_AUTH_REVOKED
-            : overlong      ? HERD_AUTH_BAD_SIG
+            : invalid       ? HERD_AUTH_BAD_SIG
             : active_signed ? HERD_AUTH_OK
             : known         ? HERD_AUTH_BAD_SIG
                             : HERD_AUTH_UNKNOWN;

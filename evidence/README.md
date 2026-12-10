@@ -13,18 +13,16 @@ kinds:
 
 ## The fleet: units recorded one at a time
 
-> **The run of record.** The packs in `evidence/packs/` are the run of record:
-> 12 units (`unit-a` to `unit-l`), each facing 100 poisons in its campaign, on
-> the enforcing `secure` image, captured from code commit F
-> `68b128c74ad2c2a1aca6ab2ad23e30affec23699` by its full ID. Every pack says so
-> under its own seal (`record: yes` and `policy: secure` in `unit.meta`), and so
-> do the pins (`"record": true`, `"commit"` F). Verified against those pins:
-> **12 units, 1214 exposures to the poison, 1 crash of the running service.**
-> The SHA-256 of `evidence/fleet-pins.json` is
-> `0e2ae1bf470f052ee980ef94e68b3f5cd24773321138461baefa46d6a8f89864`
-> (`evidence/fleet-pins.sha256`). `evidence/packs/fleet-report.json` and
-> `fleet-report.js` are the verifier's report of this run for
-> `evidence/replay.html`; they are not signed evidence.
+> **Placeholder, not the run of record.** The packs now in `evidence/packs/`
+> come from one complete development run of `build/run_fleet_capture.sh`. Every
+> pack says so under its own seal (`record: no` in `unit.meta`), and so do the
+> pins (`"record": false`); the verifier prints `NOT THE RUN OF RECORD`. The
+> run of record, captured from the final code commit, replaces them (see
+> [The run of record](#the-run-of-record-and-the-code-it-ran)). Until then,
+> quote no number from them. The `commit` the placeholder pins is a
+> development commit from before the code reached `master`, so it need not
+> resolve in the published history; CI does not look it up unless the pins say
+> `"record": true`.
 
 `build/run_fleet_capture.sh` records 2 to 26 units (`unit-a` to `unit-z`), one
 after another; the steps below are written for 3. Each unit is a fresh QEMU
@@ -80,7 +78,7 @@ holds the pins (see [The pins](#the-pins)).
 
 | File | Units | What it is |
 |---|---|---|
-| `unit.meta` | all | the unit's name, its place in the order (1 is first), its role, whether it was offered the harmless case, whether this is the run of record, and (secure or baseline) the policy it ran under |
+| `unit.meta` | all | the unit's name, its place in the order (1 is first), its role, whether it was offered the harmless case, whether this is the run of record, and (secure or baseline) the policy it ran under; the placeholder packs predate that line |
 | `unit.txt` | all | what the unit did, in order. Every line is one the capture writes: the role line, a send `send <tag>: ok\|refused\|lost: <the writer's own line>`, or a fixed line of the origin or of a receiver. The writer's own line is one of exactly three: `radio_rm_write: wrote 47 bytes` (ok), `radio_rm_write: write failed: Bad message` (refused), `radio_rm_write: write failed: No such process` (lost) |
 | `reprieved.log` | all | the unit's supervisor log |
 | `campaign.txt` | all | the campaign's every send, as a `send` line like those in `unit.txt`, then its `CAMPAIGN` line of counts and the suite's last line |
@@ -165,7 +163,8 @@ The verifier accepts 2 to 26 units named `unit-a` through `unit-z`. Pins may
 include `"policy": "baseline"` or `"policy": "secure"`; each signed
 `unit.meta` must then include the matching `policy: baseline` or
 `policy: secure` line. A missing or different unit policy fails. With no
-policy in the pins, unit records must omit it too.
+policy in the pins, unit records must omit it too, as the committed
+placeholder packs do.
 
 For `secure`, unit-a's signed `MANIFEST` must additionally list
 `secpol_denials.log`, whose entire content is exactly
@@ -228,8 +227,8 @@ an ancestor of the checked-out commit, and the tree to be unchanged since F
 apart from `evidence/packs/`, `evidence/fleet-pins.json`,
 `evidence/fleet-pins.sha256` and `evidence/README.md`. Nothing else may differ:
 a later change to the workflow, to the verifier or to any other file, prose
-included, fails CI. When the pins say `"record": false`, as for a
-development run, it checks nothing and passes. So the code that ran is the code at
+included, fails CI. When the pins say `"record": false`, as for the
+placeholders, it checks nothing and passes. So the code that ran is the code at
 E.
 
 ### What verifying the fleet proves
@@ -314,8 +313,9 @@ Every check fails closed: a missing, extra, changed or swapped file fails.
   `cases_before=0`: it never crashed, and its one armed case is the imported
   antidote. The verifier derives each receiver's expected count from that
   receiver's own `received.meta` (request and minimised hashes) and requires
-  receivers in the same situation to report the same count. Only packs that pin no `policy` and are not the run of record may show
-  `rearmed=2` for an unshrunk request. The log's own
+  receivers in the same situation to report the same count. The committed
+  placeholder packs show `rearmed=2` for an unshrunk request; only packs that
+  pin no `policy` and are not the run of record may do so. The log's own
   `spool:` line must give the same `rearmed`.
 
 The fleet's counts are printed as "N units, M exposures to the poison, one

@@ -39,6 +39,7 @@
 #include <sys/iofunc.h>
 #include <sys/neutrino.h>
 #include <unistd.h>
+#include "case_id.h"
 #include "reprieve.h"
 #include "sha256.h"
 
@@ -96,20 +97,6 @@ static ssize_t read_file(const char *path, void *buf, size_t max) {
     return (ssize_t)total;
 }
 
-/* A case number as a path name: decimal, no leading zeros, nine digits at most. */
-static int parse_case_name(const char *s) {
-    size_t len = strlen(s);
-    if (len == 0 || len > 9 || (s[0] == '0' && len > 1)) {
-        return -1;
-    }
-    for (size_t i = 0; i < len; i++) {
-        if (s[i] < '0' || s[i] > '9') {
-            return -1;
-        }
-    }
-    return atoi(s);
-}
-
 static int cmp_int(const void *a, const void *b) {
     int x = *(const int *)a, y = *(const int *)b;
     return (x > y) - (x < y);
@@ -125,8 +112,8 @@ static int list_cases(int **out, size_t *count) {
     size_t n = 0, cap = 0;
     struct dirent *e;
     while ((e = readdir(d)) != NULL) {
-        int num, end = 0;
-        if (sscanf(e->d_name, "case-%d.meta%n", &num, &end) != 1 || end == 0 || e->d_name[end] != '\0') {
+        int num = reprieve_parse_case_filename(e->d_name, ".meta");
+        if (num < 0) {
             continue;
         }
         if (n == cap) {
@@ -414,7 +401,7 @@ static int cases_open(resmgr_context_t *ctp, io_open_t *msg, RESMGR_HANDLE_T *ha
         o->attr.inode = 1;
         err = list_cases(&o->cases, &o->ncases);
     } else {
-        int c = parse_case_name(msg->connect.path);
+        int c = reprieve_parse_case_id(msg->connect.path, "");
         iofunc_attr_init(&o->attr, S_IFREG | 0444, NULL, NULL);
         err = c < 0 ? ENOENT : build_case_file(c, &o->buf, &o->len);
         o->attr.inode = (ino_t)c + 2;

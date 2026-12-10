@@ -78,9 +78,11 @@ enum herd_auth {
 /* fgets that also consumes the rest of a line longer than the buffer, so the
  * tail of a long comment line is never read as a line of its own. */
 char *herd_fgets(char *buf, int size, FILE *f);
-/* The same, and *cut is set when the line was longer than the buffer and its
- * head holds no '#': an entry line whose status word is out of sight. */
+/* Report binary input or a truncated non-comment entry via *cut, after consuming
+ * the whole physical line. A long comment is allowed when '#' fits the buffer. */
+enum { HERD_LINE_OK, HERD_LINE_LONG, HERD_LINE_BINARY };
 char *herd_fgets_cut(char *buf, int size, FILE *f, int *cut);
+void herd_roster_line_error(const char *kind, int cut);
 
 /* Verify a handshake signature of name over (to, from, nonce, both ephemeral
  * keys) against the roster. Reads the roster file as it is now. A signer is refused

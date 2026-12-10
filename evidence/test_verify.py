@@ -173,6 +173,36 @@ class Pack:
         return self
 
 
+class CaseMetadataTests(unittest.TestCase):
+    def test_exported_case_ids_are_canonical_decimal(self):
+        request = b"A"
+        for value in ("0", "57", "999999999", "00", "057", "+57", "1000000000"):
+            with self.subTest(case=value):
+                data = export_of(case_lines("LOCAL", "UNPROVEN", "no", request, case=value), request)
+                if value in ("0", "57", "999999999"):
+                    meta, _ = verify.parse_case(data)
+                    self.assertEqual(meta["case"], value)
+                else:
+                    with self.assertRaisesRegex(verify.Refused, "no case number"):
+                        verify.parse_case(data)
+
+
+class RosterTextTests(unittest.TestCase):
+    def test_long_comments_and_unterminated_records(self):
+        public = b"0" * 64
+        text = b"# " + b"x" * 300 + b"\nunit-a " + public
+        self.assertEqual(verify.roster_keys(text), {"unit-a": [(bytes(32), True)]})
+
+    def test_non_text_and_overlong_entries_fail_closed(self):
+        for text, error in (
+            (b"# comment" + bytes([0]), "NUL byte"),
+            (b" " * 256, "exceeds 255 bytes"),
+        ):
+            with self.subTest(error=error):
+                with self.assertRaisesRegex(verify.Refused, error):
+                    verify.roster_keys(text)
+
+
 class VerifyTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

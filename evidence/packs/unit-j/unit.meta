@@ -1,7 +1,0 @@
-reprieve-fleet-unit: 1
-unit: unit-j
-order: 10
-role: receiver
-harmless: no
-record: yes
-policy: secure
