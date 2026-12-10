@@ -23,10 +23,10 @@ window.REPRIEVE_REPORT = {
   "units": 12,
   "exposures": 1214,
   "crashes": 1,
-  "commit": "127b3ab6000ce61de990800fbf3eddc3c9469d33",
-  "pins": "50e7d992db4bb6c66f0f0d99f24afdc3e1180f7adb69c473838d949ca7081959",
-  "roster": "6519bd45c37bf715d93ede7542bfcf9c8cac35e0816b457afd429001ed1ea3ee",
-  "operators": "65bdd9c7631fc03e11035cec12f1860102a895394d1c2b886635d4ba5ae9098f",
+  "commit": "058c7b1ec0a7a937999055cbf126e36e1605bc84",
+  "pins": "79be8534b03b1fb9be567ad05979689f6c5a5774640e38911a2065f98e0f9f91",
+  "roster": "e170c8efc1ebf1c7232f34670f27a11dde91fce7a3e36e140c2167732b3461f6",
+  "operators": "89f01c3b046ccef9609a29de1c7cf4fa3a50b07bde9ceeac841d5ea2280a9e3a",
   "unit_reports": [
     {
       "unit": "unit-a",
