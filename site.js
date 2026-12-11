@@ -199,6 +199,9 @@
         fail("A unit's counters are not integers.");
       if (i > 0 && !(u.verdict && u.verdict.armed === true))
         fail("A receiver has no armed verdict.");
+      for (const v of [u.verdict, u.harmless_decline]) {
+        if (v && !(typeof v.crashes === "string" && /^\d+\/\d+$/.test(v.crashes))) fail("A re-proof verdict has no copy count.");
+      }
       exposures += u.exposures;
       crashes += u.crashes;
     });
@@ -268,8 +271,8 @@
       const copies = el("div", "copies");
       copies.setAttribute("aria-hidden", "true");
       const copyMarks = [];
-      const groups = (u.verdict ? 1 : 0) + (u.harmless_decline ? 1 : 0);
-      for (let i = 0; i < groups * 3; i++) {
+      const total = [u.verdict, u.harmless_decline].filter((v) => v).reduce((sum, v) => sum + copyCounts(v)[1], 0);
+      for (let i = 0; i < total; i++) {
         const mark = el("span", "mark empty");
         copies.append(mark);
         copyMarks.push(mark);
@@ -300,6 +303,11 @@
     row.count.textContent = fmt(row.filled) + " exposures" + (crashed ? ", " + crashed + (crashed === 1 ? " crash" : " crashes") : "");
   }
 
+  function copyCounts(v) {
+    const [faulted, total] = v.crashes.split("/").map(Number);
+    return [faulted, total];
+  }
+
   function verdictText(v, armedWord) {
     return v.verdict + " " + v.crashes + ", " + armedWord;
   }
@@ -325,62 +333,26 @@
               "'s case.";
         return 700;
       });
-      if (u.verdict) {
-        const marks = row.copyMarks.slice(0, 3);
+      const proofs = [
+        [u.verdict, "armed", "re-proof on clean copies: "],
+        [u.harmless_decline, "declined", "signed harmless case: "],
+      ].filter(([v]) => v);
+      let offset = 0;
+      for (const [v, className, prefix] of proofs) {
+        const [faulted, total] = copyCounts(v);
+        const marks = row.copyMarks.slice(offset, offset + total);
+        offset += total;
         marks.forEach((mark, i) =>
           actions.push(() => {
-            mark.className = "mark copy-fault";
-            if (i === 2) {
-              row.verdict.replaceChildren(
-                el(
-                  "span",
-                  "armed",
-                  "re-proof on clean copies: " +
-                    verdictText(
-                      u.verdict,
-                      u.verdict.armed ? "armed" : "not armed",
-                    ),
-                ),
-              );
-              now.textContent =
-                u.unit +
-                ": three clean copies of its own service fault on the case. " +
-                u.verdict.verdict +
-                " " +
-                u.verdict.crashes +
-                ", armed.";
-              return 650;
-            }
-            return 160;
-          }),
-        );
-      }
-      if (u.harmless_decline) {
-        const h = u.harmless_decline;
-        const marks = row.copyMarks.slice(3, 6);
-        marks.forEach((mark, i) =>
-          actions.push(() => {
-            mark.className = "mark copy-clear";
-            if (i === 2) {
-              row.verdict.append(
-                document.createTextNode("; "),
-                el(
-                  "span",
-                  "declined",
-                  "signed harmless case: " +
-                    verdictText(h, h.armed ? "armed" : "not armed"),
-                ),
-              );
-              now.textContent =
-                u.unit +
-                " is also offered a signed harmless case: " +
-                h.verdict +
-                " " +
-                h.crashes +
-                ", not armed.";
-              return 750;
-            }
-            return 160;
+            mark.className = i < faulted ? "mark copy-fault" : "mark copy-clear";
+            if (i < total - 1) return 160;
+            const text = el("span", className, prefix + verdictText(v, v.armed ? "armed" : "not armed"));
+            if (className === "armed") row.verdict.replaceChildren(text);
+            else row.verdict.append(document.createTextNode("; "), text);
+            now.textContent = className === "armed"
+              ? u.unit + ": " + faulted + " of " + total + " clean copies of its own service fault on the case. " + v.verdict + " " + v.crashes + ", " + (v.armed ? "armed." : "not armed.")
+              : u.unit + " is also offered a signed harmless case: " + v.verdict + " " + v.crashes + ", " + (v.armed ? "armed." : "not armed.");
+            return className === "armed" ? 650 : 750;
           }),
         );
       }
@@ -534,9 +506,9 @@
             if (!timer && index === 0) play();
           }
         },
-        { threshold: 0.25 },
+        { threshold: 0.5 },
       );
-      start.observe(plate);
+      start.observe($("tally"));
     }
 
     let width = 0;
@@ -662,6 +634,8 @@
     computedOut.textContent = "not computed";
     verdictLine.textContent =
       "This browser offers no SHA-256 here. Open the page from a local server (http://localhost) or compare with: sha256sum evidence/fleet-pins.json";
+  } else if (location.protocol === "file:") {
+    offerPicker("Opened straight from disk, the page cannot read evidence/fleet-pins.json by itself. Choose the file below to hash it here, or serve the folder locally.");
   } else {
     fetch(PINS_URL, { cache: "no-store" })
       .then((response) => {
@@ -669,10 +643,6 @@
         return response.arrayBuffer();
       })
       .then((bytes) => hashBytes(bytes, "this page loaded"))
-      .catch(() =>
-        offerPicker(
-          "This page could not read evidence/fleet-pins.json by itself, which is normal when it is opened straight from disk. Choose the file below to hash it here, or serve the folder locally.",
-        ),
-      );
+      .catch((error) => offerPicker("This page could not read evidence/fleet-pins.json (" + error.message + "). Choose the file below to hash it here."));
   }
 })();
