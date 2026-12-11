@@ -1,0 +1,205 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'">
+  <title>Reprieve: the crash writes the refusal</title>
+  <meta name="description" content="Reprieve is a crash-loop reliability supervisor for QNX 8.0. When a service dies on a request, it recovers that request from the still-blocked sender and refuses it at the door from then on.">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Ccircle cx='8' cy='8' r='6.5' fill='none' stroke='%231b5a55' stroke-width='2'/%3E%3Ccircle cx='8' cy='8' r='2.5' fill='%23a3221a'/%3E%3C/svg%3E">
+  <link rel="preload" href="fonts/barlow-condensed-latin-600-normal.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="site.css">
+</head>
+<body>
+  <a class="skip" href="#replay">Skip to the replay</a>
+  <header class="masthead">
+    <p class="wordmark"><a href="#top">Reprieve</a></p>
+    <nav aria-label="Sections">
+      <ul>
+        <li><a href="#replay">Replay</a></li>
+        <li><a href="#variant">Change one byte</a></li>
+        <li><a href="#verify">Verify</a></li>
+        <li><a href="https://github.com/Ridwannurudeen/reprieve-qnx">Source</a></li>
+      </ul>
+    </nav>
+  </header>
+
+  <main id="top">
+    <section class="hero" aria-labelledby="hero-title">
+      <div class="hero-copy">
+        <h1 id="hero-title">No rules to write. The crash writes the refusal.</h1>
+        <p class="insight">On QNX the sender waits for the reply. When a service dies on a request, the sender is still blocked, holding the exact bytes. <strong>The kernel kept the evidence.</strong></p>
+        <p>Reprieve, a crash-loop supervisor for QNX 8.0, writes those bytes to a case before the dead process is torn down, and the service refuses them at the door from then on. Capture needs no change to the service when one client is waiting; refusal is one call the service makes.</p>
+        <div class="actions">
+          <button type="button" class="primary" data-copy="cmd-verify">Copy the verify command</button>
+          <a class="secondary" href="#replay">Replay the run of record</a>
+          <span class="copy-note" role="status" aria-live="polite"></span>
+        </div>
+      </div>
+
+      <figure class="duel" aria-labelledby="duel-caption">
+        <div class="duel-screens">
+          <div class="screen" id="screen-restart">
+            <p class="screen-title">Restart only<span>our own relaunch loop</span></p>
+            <p class="big"><span data-k="crashes">0</span> <span class="big-label">crash count</span></p>
+            <dl class="readout">
+              <div><dt>radio service</dt><dd data-k="state">UP</dd></div>
+              <div><dt>poison sent</dt><dd data-k="sent">0</dd></div>
+              <div><dt>refused at door</dt><dd data-k="refused">0</dd></div>
+            </dl>
+            <div class="strip" aria-hidden="true"></div>
+          </div>
+          <div class="screen" id="screen-reprieve">
+            <p class="screen-title">Reprieve<span>one fault, then refusals</span></p>
+            <p class="big"><span data-k="crashes">0</span> <span class="big-label">crash count</span></p>
+            <dl class="readout">
+              <div><dt>radio service</dt><dd data-k="state">UP</dd></div>
+              <div><dt>poison sent</dt><dd data-k="sent">0</dd></div>
+              <div><dt>refused at door</dt><dd data-k="refused">0</dd></div>
+            </dl>
+            <div class="strip" aria-hidden="true"></div>
+          </div>
+        </div>
+        <figcaption id="duel-caption">
+          <p>Two head units receive the same poison tag again and again. Left, our own relaunch loop restarts the service and it dies on every send. Right, Reprieve lets it die once, then refuses the same bytes. An illustration drawn in your browser; measured on the plain image over 1,000 sends: <strong>1,000 crashes</strong> with restart only, <strong>1 crash and 999 refused</strong> with Reprieve.</p>
+          <button type="button" class="control" id="duel-toggle" hidden>Pause</button>
+        </figcaption>
+      </figure>
+    </section>
+
+    <section class="sheet" id="replay" aria-labelledby="replay-title">
+      <div class="sheet-head">
+        <h2 id="replay-title">The run of record, replayed from its evidence</h2>
+        <p>unit-a faults once and writes the case. Each other unit takes the signed antidote, re-proves it on clean copies of its own service, and refuses the poison. Every figure below is read from the evidence files at the signed tag when this page loads.</p>
+      </div>
+
+      <div class="seal" id="seal" data-state="pending">
+        <div class="seal-row">
+          <p class="field-label">fleet-pins.json, SHA-256 computed in your browser</p>
+          <p class="digest"><code id="digest-computed">computing</code></p>
+        </div>
+        <div class="seal-row">
+          <p class="field-label">Published digest, in the signed tag</p>
+          <p class="digest"><code id="digest-published"></code></p>
+        </div>
+        <p class="seal-verdict" id="seal-verdict" role="status" aria-live="polite">Computing the digest of the pins file.</p>
+        <div class="seal-fallback" id="seal-fallback" hidden>
+          <label for="pins-file">Choose <code>evidence/fleet-pins.json</code> to hash it here</label>
+          <input id="pins-file" type="file" accept=".json,application/json">
+        </div>
+        <p class="seal-checks" id="seal-checks"></p>
+      </div>
+
+      <dl class="form-fields" id="fields">
+        <div><dt>Policy</dt><dd data-f="policy">&nbsp;</dd></div>
+        <div><dt>Code commit</dt><dd data-f="commit">&nbsp;</dd></div>
+        <div><dt>Denial checks on unit-a</dt><dd data-f="denials">&nbsp;</dd></div>
+      </dl>
+
+      <dl class="tally" id="tally">
+        <div><dt>Units</dt><dd data-t="units">0</dd></div>
+        <div><dt>Exposures to the poison</dt><dd data-t="exposures">0</dd></div>
+        <div><dt>Crashes of the live service</dt><dd data-t="crashes">0</dd></div>
+        <div><dt>Refused at the door <span>exposures minus crashes</span></dt><dd data-t="refused">0</dd></div>
+      </dl>
+
+      <div class="plate-controls">
+        <button type="button" class="control" id="replay-toggle">Pause</button>
+        <button type="button" class="control" id="replay-restart">Replay from the start</button>
+        <button type="button" class="control" id="replay-end">Show the final state</button>
+        <p class="now" id="replay-now" role="status" aria-live="polite">Loading the fleet report.</p>
+      </div>
+
+      <ol class="plate" id="plate" aria-label="Units in the order they were recorded"></ol>
+
+      <div class="legend" aria-label="Key">
+        <p><span class="mark well-crash" aria-hidden="true"></span>Crash of the live service</p>
+        <p><span class="mark well-refused" aria-hidden="true"></span>Exposure refused at the door</p>
+        <p><span class="mark copy-fault" aria-hidden="true"></span>Clean copy faulted in a re-proof</p>
+        <p><span class="mark copy-clear" aria-hidden="true"></span>Clean copy survived: harmless case, not armed</p>
+      </div>
+      <p class="caption">Units recorded one at a time: each is a fresh emulated x86_64 image, booted alone and stopped before the next. The order comes from unit records, not a clock. Clean copies in a re-proof are sandbox processes and are not counted as crashes. This page shows the verifier's report and hashes the pins; it does not check signatures. The command below does.</p>
+    </section>
+
+    <section class="sheet" id="variant" aria-labelledby="variant-title">
+      <div class="sheet-head">
+        <h2 id="variant-title">Change one byte?</h2>
+        <p>The door matches exact bytes. A request one byte different that reaches the same bug would cost another crash. With the opt-in pre-admission check (<code>reprieved -A</code>), after the first fault each new request is tried on a fresh copy of the service first, so a variant faults the copy, not the live service, and becomes a case of its own.</p>
+      </div>
+      <div class="variant-grid">
+        <figure class="trial" aria-labelledby="trial-caption">
+          <div class="trial-row">
+            <p class="field-label">Live fault</p>
+            <p class="cells" aria-hidden="true"><span class="mark well-crash"></span></p>
+            <p class="count">1</p>
+          </div>
+          <div class="trial-row">
+            <p class="field-label">One-byte variants</p>
+            <p class="cells" aria-hidden="true"><span class="mark copy-fault"></span><span class="mark copy-fault"></span><span class="mark copy-fault"></span><span class="mark copy-fault"></span><span class="mark copy-fault"></span><span class="mark copy-fault"></span><span class="mark copy-fault"></span><span class="mark copy-fault"></span><span class="mark copy-fault"></span></p>
+            <p class="count">9 of 9 refused</p>
+          </div>
+          <div class="trial-row">
+            <p class="field-label">Good tags</p>
+            <p class="cells" aria-hidden="true"><span class="mark well-good"></span><span class="mark well-good"></span><span class="mark well-good"></span><span class="mark well-good"></span><span class="mark well-good"></span><span class="mark well-good"></span><span class="mark well-good"></span><span class="mark well-good"></span><span class="mark well-good"></span><span class="mark well-good"></span></p>
+            <p class="count">10 of 10 answered</p>
+          </div>
+          <figcaption id="trial-caption">In its trial, after one live fault, 9 of 9 one-byte variants are refused and 10 of 10 good tags answered, on the plain and the enforcing images. Each refused variant faulted a trial copy, never the live service. Claim 16a, <code>build/run_precheck_trials.sh</code>.</figcaption>
+        </figure>
+        <div class="legend legend-stack" aria-label="Key">
+          <p><span class="mark copy-fault" aria-hidden="true"></span>Trial copy faulted, request refused</p>
+          <p><span class="mark well-good" aria-hidden="true"></span>Good tag answered by the live service</p>
+          <p class="limit">Limit: a bug that needs the live service's state can pass a fresh copy; then it costs one crash and makes its own case, as before.</p>
+        </div>
+      </div>
+    </section>
+
+    <section class="sheet" id="verify" aria-labelledby="verify-title">
+      <div class="sheet-head">
+        <h2 id="verify-title">Verify in one minute, without QNX</h2>
+        <p>No QNX SDP and no guest. Clone the repository at the signed tag, then run the verifier over the committed packs.</p>
+      </div>
+      <div class="command">
+        <div class="command-head"><p class="field-label">1. Clone at the tag</p><button type="button" class="control" data-copy="cmd-clone">Copy</button></div>
+        <pre><code id="cmd-clone">git clone --branch reprieve-run-of-record-2026-12-11 https://github.com/Ridwannurudeen/reprieve-qnx.git
+cd reprieve-qnx</code></pre>
+      </div>
+      <div class="command">
+        <div class="command-head"><p class="field-label">2. Verify the fleet</p><button type="button" class="control" data-copy="cmd-verify">Copy</button></div>
+        <pre><code id="cmd-verify">python3 -m venv .venv &amp;&amp; . .venv/bin/activate
+python -m pip install --require-hashes -r evidence/requirements.txt
+python evidence/verify.py --fleet evidence/packs \
+  --roster evidence/packs/roster --operators evidence/packs/operators \
+  --pins evidence/fleet-pins.json --units 12 --n 100 \
+  --pins-sha256 "$(cat evidence/fleet-pins.sha256)"</code></pre>
+      </div>
+      <p class="expect">It ends <code>FLEET VERIFIED: 12 units, 1214 exposures to the poison, 1 crash of the running service.</code> Check the tag's signature with <code>git tag -v reprieve-run-of-record-2026-12-11</code>.</p>
+      <ul class="links">
+        <li><a href="https://github.com/Ridwannurudeen/reprieve-qnx">Source repository</a></li>
+        <li><a href="https://github.com/Ridwannurudeen/reprieve-qnx/tree/reprieve-run-of-record-2026-12-11">The signed tag</a></li>
+        <li><a href="https://github.com/Ridwannurudeen/reprieve-qnx/blob/master/evidence/README.md#the-film">The film</a></li>
+        <li><a href="https://github.com/Ridwannurudeen/reprieve-qnx/blob/master/docs/CLAIMS.md">Every claim, with its trial</a></li>
+        <li><a href="https://github.com/Ridwannurudeen/reprieve-qnx/blob/master/evidence/README.md">What the evidence does not prove</a></li>
+      </ul>
+    </section>
+
+    <section class="sheet limits" aria-labelledby="limits-title">
+      <h2 id="limits-title">Limits</h2>
+      <ul>
+        <li>Same bytes, same build. A fixed or rebuilt executable starts with no refusals; variants are caught only with the pre-admission check on.</li>
+        <li>Without a ledger slot, the request is recovered only when exactly one client is waiting; on a busy thread pool, one slot per worker names it.</li>
+        <li>An imported case never arms on what the file claims, only on a FATAL ALONE re-proof on the receiving machine.</li>
+        <li>Emulated targets. Quality-managed, not safety-certified.</li>
+      </ul>
+    </section>
+  </main>
+
+  <footer class="colophon">
+    <p><strong>Reprieve</strong>. MIT licence. Built for QNX 8.0.</p>
+    <p>Code commit <code>929b867</code> · evidence commit <code>5097e87</code> · tag <code>reprieve-run-of-record-2026-12-11</code></p>
+    <p>Set in Barlow Condensed, <a href="fonts/OFL.txt">SIL Open Font License</a>. No trackers, no external requests.</p>
+  </footer>
+
+  <script src="evidence/packs/fleet-report.js"></script>
+  <script src="site.js"></script>
+</body>
+</html>
