@@ -463,6 +463,31 @@ echo "== local re-proof refusal metadata regressions"
 python3 "$SRC/build/test_local_verdict.py"; RC=$?
 check "local re-proof refusal metadata tests pass" 0 "$RC"
 
+echo "== the pre-admission check (reprieved -A), compiled from the source with host doubles"
+python3 -B "$SRC/build/test_precheck.py"; RC=$?
+check "pre-admission check supervisor and door tests pass" 0 "$RC"
+echo "== the pre-admission check: identities, policy and trial (source checks)"
+check "the trial engine's uids are 1052 and 1053-1084 (32)" "1052 1053 32" \
+    "$(for d in REPRIEVE_TRIAL_UID REPRIEVE_TRIAL_COPY_UID_BASE REPRIEVE_TRIAL_COPY_UID_COUNT; do
+        sed -n "s/^#define $d \([0-9]*\).*/\1/p" "$SRC/include/reprieve.h"; done | tr '\n' ' ' | sed 's/ $//')"
+check "  the policy lets the supervisor start, see and digest them" 1 \
+    "$(grep -c 'nonroot spawn_setuid:1052 xprocess_query:1052-1084 xprocess_mem_read:1053-1084' "$SRC/build/secpol/reprieve.policy")"
+check "  and the engine give each copy its own uid" 1 \
+    "$(grep -c 'allow reprieve_repro_t self:ability { nonroot spawn_setuid:1053-1084 };' "$SRC/build/secpol/reprieve.policy")"
+check "  the engine draws its copies from the trial range" 1 \
+    "$(grep -c 'copy_uid_base = REPRIEVE_TRIAL_COPY_UID_BASE;' "$SRC/src/reprieve_repro.c")"
+check "the re-proof still counts a hung copy undriven" 1 "$(grep -c '} else if (r != 0) {' "$SRC/src/reprieve_repro.c")"
+check "the table flag is set in one place, only with -A" 1 \
+    "$(grep -c 'door->flags = REPRIEVE_DOOR_PRECHECK;' "$SRC/src/reprieved.c")"
+check "the trial runner defaults to guest port 2236 and builds to the same port" "1 1" \
+    "$(grep -c '^PORT=${REPRIEVE_GUEST_PORT:-2236}$' "$SRC/build/run_precheck_trials.sh") $(grep -c '^export REPRIEVE_GUEST_PORT=$PORT$' "$SRC/build/run_precheck_trials.sh")"
+check "-P does not re-prove a declined case" 1 \
+    "$(grep -c 'if (repro_local && strcmp(rec->origin, "local") == 0 && strcmp(rec->outcome, "declined") != 0) {' "$SRC/src/reprieved.c")"
+check "claim 16a is scoped to the trial's stream and names both images" 1 \
+    "$(grep -c '^| 16a | .*in that stream the live service does not fault again.*Shown on the plain and the enforcing images' "$SRC/docs/CLAIMS.md")"
+check "the trial expects one live fault and nothing admitted unchecked" "1 1" \
+    "$(grep -c 'check "live-service faults, option on" 1 ' "$SRC/build/precheck_trials.sh") $(grep -c 'check "requests admitted unchecked" 0 ' "$SRC/build/precheck_trials.sh")"
+
 # The fleet capture's scratch tree: a home with an empty SDK environment, a stub
 # qcc, the work directory and a stub verifier that records its arguments.
 ftree() {

@@ -7,6 +7,7 @@
 # Uses the same REPRIEVE_WORK, REPRIEVE_GUEST_DIR and REPRIEVE_GUEST_PORT
 # overrides as build/build.sh.
 set -e
+[ "${REPRIEVE_ARCH:-x86_64}" = x86_64 ] || { echo "rewind is x86_64 only: no rewind trials for $REPRIEVE_ARCH" >&2; exit 2; }
 
 SRC="$(cd "$(dirname "$0")/.." && pwd)"
 GDIR=${REPRIEVE_GUEST_DIR:-/tmp}

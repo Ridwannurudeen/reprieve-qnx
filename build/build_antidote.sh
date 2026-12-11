@@ -19,7 +19,7 @@ SSHOPT="-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=
 bash "$SRC/build/build_stack.sh"
 
 source "${QNX_SDP:-$HOME/qnx800}/qnxsdp-env.sh" >/dev/null
-CC="qcc -Vgcc_ntox86_64 -Wall -O0 -g"
+CC="qcc -Vgcc_nto${REPRIEVE_ARCH:-x86_64} -Wall -O0 -g"
 cd "$REPRIEVE_WORK"
 
 # A well-formed case that claims the harmless good.id3 is fatal for radio_rm,

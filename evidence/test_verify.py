@@ -26,6 +26,20 @@ REQUEST = bytes(range(47))
 MINIMISED = bytes(range(32))
 
 
+def can_symlink():
+    with tempfile.TemporaryDirectory() as tmp:
+        try:
+            os.symlink(tmp, os.path.join(tmp, "link"), target_is_directory=True)
+        except OSError:
+            return False
+    return True
+
+
+# Native Windows refuses symlinks without a privilege (WinError 1314).
+SYMLINKS = can_symlink()
+NO_SYMLINKS = "this platform refuses to create symlinks"
+
+
 def public_hex(key):
     return key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw).hex()
 
@@ -247,6 +261,7 @@ class VerifyTests(unittest.TestCase):
         self.assertIs(result["manifest"]["verified"], True)
         self.assertNotIn("units", result)
 
+    @unittest.skipUnless(SYMLINKS, NO_SYMLINKS)
     def test_lexical_pack_containment_survives_nested_symlinks(self):
         self.pack.write()
         first = Path(self.tmp.name) / "first"
@@ -1622,6 +1637,7 @@ class FleetTests(unittest.TestCase):
                     self.assertEqual(self.fleet.roster.read_bytes(), before)
                     self.assertFalse((self.fleet.root / peer).exists())
 
+    @unittest.skipUnless(SYMLINKS, NO_SYMLINKS)
     def test_symlinked_unit_outputs_preserve_all_evidence(self):
         for external_output in (False, True):
             with self.subTest(external_output=external_output):
@@ -2237,6 +2253,7 @@ class FleetTests(unittest.TestCase):
         self.edit("unit-c", "received.meta", b"undriven: 0\n", b"")
         self.refused("unit-c: received.meta: undriven is None, not 0")
 
+    @unittest.skipUnless(SYMLINKS, NO_SYMLINKS)
     def test_unit_directory_that_is_a_symlink(self):
         self.fleet.write()
         unit = self.fleet.dir / "unit-c"

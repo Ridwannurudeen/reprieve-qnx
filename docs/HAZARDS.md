@@ -9,12 +9,15 @@ file or a design decision in this repository.
 
 - **Not safety-certified.** Reprieve is a quality-managed reliability layer, not
   an ASIL/safety-certified component, and never runs inside a safety-certified
-  path (`README.md` "Honest scope").
+  path (`README.md` "Limits").
 - **Not immunity, not a zero-day claim.** The door refuses only a request that is
   byte-identical to one already recovered (plus the re-proved
   minimised form of an imported case or of a `reprieved -P` local case). A *different* request that reaches the same bug is admitted
   and, if it kills the service, makes its own case. The case is the request, not
-  the bug (`docs/PROTECT-YOURS.md` "Limits"; `build/pool_trials.sh`).
+  the bug (`docs/PROTECT-YOURS.md` "Limits"; `build/pool_trials.sh`). The
+  opt-in pre-admission check (below) tries such a request on a trial copy first,
+  once a case is armed for the executable; a request that passes a fresh copy is
+  still admitted.
 - **Not "never restarts".** The service restarts in the restart and door arms;
   only opt-in rewind keeps the same process alive, and only for a single-threaded
   service while a client holds the connection open (`docs/BUILD.md` "Rewind").
@@ -56,7 +59,7 @@ file or a design decision in this repository.
 - **No timing or evaluation of QNX software.** The QNX SDP licence bars
   publishing functional or performance evaluations and QNX binaries, so this
   repository carries sources, instructions and Reprieve's own records, logs and
-  counts — never a QNX binary or a timing (`README.md` "Honest scope",
+  counts — never a QNX binary or a timing (`README.md` "Limits",
   `docs/BUILD.md`).
 - **No public incident ran QNX.** Nothing here claims that any real-world
   incident involved QNX.
@@ -82,6 +85,77 @@ down. A service that has not yet subscribed (for example, one that only came up
 after the supervisor stopped) admits every request until the supervisor returns
 and its subscription is retried — its behaviour is then exactly what it would be
 without Reprieve (`docs/PROTECT-YOURS.md` Level 2; `build/hardening_trials.sh`).
+
+## The pre-admission check (opt-in, `reprieved -A`)
+
+Off by default. With it on, once a case is armed for an executable, a request
+the door does not refuse is first run against one trial copy of that executable
+on a private device; a copy that faults or stops answering makes the request a
+case of its own and the request is refused (`src/reprieved.c` `precheck_ask`,
+`build/precheck_trials.sh`). Its limits:
+
+- **Requests are delayed while the service is cautious.** Every request that
+  the door does not refuse waits for a trial copy to start and answer, one check
+  at a time (up to 8 waiting), and the service thread waits with it. A service
+  stays cautious while any case is armed for its executable; a rebuilt or fixed
+  executable has a different digest and is not cautious.
+- **A bug that needs the live service's state can pass a fresh copy.** The copy
+  starts clean, so a request that faults only after earlier requests, or only
+  with the live service's data, is answered by the copy and admitted. Then the
+  existing path applies: one fault of the live service, one case, and the door
+  refuses that request from then on.
+- **Trial copies fault, and are counted.** A copy that faults is a sandbox
+  process with no core dump, started for that one request; each is one line in
+  the supervisor's log and in the engine's `precheck.log`, as re-proof copies
+  are counted today. On the enforcing image the engine and its copies run in
+  the re-proof's types under their own uids (1052, 1053-1084).
+- **A hang is judged by a bound, and the refusal is permanent.** A copy that
+  has not answered within 2 s is followed by a second copy; if that one also
+  does not answer within 2 s, the request is declined and recorded
+  `LOCAL, TRIAL HUNG`, and the door refuses those exact bytes for this build
+  from then on, as for any armed case. A request that is legitimately slower
+  than that on a fresh copy, or two slow starts in a row under load, would be
+  refused for good until the case is disarmed or the build changes.
+- **Declined cases are bounded.** They may fill the refusal table only up to
+  192 of its 256 entries, so 64 stay for the cases of live faults; past that,
+  a request a copy faults is admitted and logged. A declined case that could
+  not be armed (for example, the spool write failed) is admitted, not refused,
+  so the same request is not recorded again as a new case on every retry
+  without ever being refused.
+- **When the check cannot run, the request is admitted.** If the engine cannot
+  start, dies, cannot drive its copy, the queue is full, a process still runs
+  under a trial uid on the enforcing image, or no outcome arrives within 8 s,
+  the request is admitted unchecked and logged, as it would be without the
+  option; if it then kills the live service, that is the one-fault path above.
+  The 8 s bound is per job: it runs from the moment the request at the head of
+  the queue is queued or handed to the engine, so an engine that never asks
+  for work cannot hold a service. A request behind others waits for each job
+  ahead of it, and its own (up to two copies), each with its own 8 s bound. An engine that ends before it
+  asks for work has every waiting request admitted unchecked; after 3 such
+  engines in a row, none is started again until the supervisor restarts, and
+  every check is admitted unchecked and logged. A waiting service that is
+  signalled is let go and its request admitted, also logged. A service that
+  dies while waiting is dropped from the queue; a request of its already on
+  a copy is still recorded if the copy faults.
+  A copy left alive by an engine that was killed holds the trial uids on the
+  enforcing image until an operator removes it, and checks are admitted
+  unchecked meanwhile.
+- **Tested on the host only.** The guest trial (`build/precheck_trials.sh`)
+  runs the stream, the repeat, the restart, a hung copy and a killed engine.
+  The backstop expiring, an engine that ends before it asks, a signalled
+  waiting service, a service that dies while waiting, the table room for
+  declined cases and a declined case that did not arm are exercised only by
+  the host harness (`build/test_precheck.py`), with stand-ins for the timer,
+  the clock and the kernel calls.
+- **Not inside a rewind window.** A rewind-enabled service does not ask for the
+  check while a window is open: the message would close it, and rewind already
+  survives the fault in place.
+- **Not on a thread under a per-request deadline.** A thread that has called
+  `reprieve_deadline_begin` and not yet `reprieve_deadline_end` does not ask
+  for the check: the wait would count against its deadline, and a deadline
+  that expired during the wait would fault the live service on that request
+  and arm it, though a copy might have answered it. Its door still refuses
+  armed requests.
 
 ## The dumper slot
 

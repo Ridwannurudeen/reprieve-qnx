@@ -1,16 +1,16 @@
 id: reprieve-crash-loop
-title: Stop a Crash Loop: Capture the Request That Killed Your Resource Manager and Refuse It After Restart
+title: Make a QNX resource manager survive its own worst input
 summary: Plant a poison request in a QNX resource manager, watch it crash every time the service restarts, then use Reprieve to capture that exact request and refuse it at the door while good requests keep being served.
 categories: Resilience, Resource Managers
 tags: intermediate
 platforms: QEMU
-published: 2026-12-07
+published: 2026-12-11
 featured: false
-status: draft
+status: published
 authors: Ridwan Nurudeen
 feedback_link: https://github.com/qnx/codelabs/issues
 
-# Stop a Crash Loop: Capture the Request That Killed Your Resource Manager and Refuse It After Restart
+# Make a QNX resource manager survive its own worst input
 
 ## Overview
 Duration: 4:00

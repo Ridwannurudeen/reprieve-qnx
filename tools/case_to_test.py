@@ -255,7 +255,9 @@ def main():
         for chunk in octal_lines(request)
     )
     if meta.get("origin") == "local":
-        outcome = "rewound in" if meta.get("outcome") == "rewound" else "killed"
+        outcome = {"rewound": "rewound in", "declined": "faulted or hung a trial copy of"}.get(
+            meta.get("outcome"), "killed"
+        )
         fault = f"{meta.get('fault-object', 'unknown')} +{meta.get('fault-offset', 'unknown')}, signal {meta.get('signal', 'unknown')}"
     else:
         outcome, fault = "was reported to kill", "not recorded (an imported case)"

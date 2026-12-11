@@ -201,6 +201,31 @@ void reprieve_door_tick(void) {
     __atomic_store_n(&door_busy, 0, __ATOMIC_RELEASE);
 }
 
+/* Whether the calling thread runs under a per-request deadline (below). */
+static __thread bool deadline_armed;
+
+/* The pre-admission check: send the request to the supervisor and wait for its
+ * trial copy's verdict. Returns the number of the case that now refuses it, or
+ * -1 to admit, which is also the answer when the supervisor cannot be asked or
+ * the wait is cut short (EINTR: the thread was signalled while it waited; the
+ * supervisor logs that admission). */
+static long door_precheck(const void *req, size_t len) {
+    int coid = name_open(REPRIEVE_SUP_NAME, 0);
+    if (coid == -1) {
+        return -1;
+    }
+    reprieve_precheck_msg_t m = {.type = REPRIEVE_MSG_PRECHECK, .len = (uint32_t)len};
+    iov_t siov[2];
+    SETIOV(&siov[0], &m, sizeof(m));
+    SETIOV(&siov[1], (void *)req, len); /* the send only reads it */
+    int32_t verdict = -1;
+    iov_t riov;
+    SETIOV(&riov, &verdict, sizeof(verdict));
+    long r = MsgSendv(coid, siov, 2, &riov, 1);
+    name_close(coid);
+    return r == -1 || verdict < 0 ? -1 : (long)verdict;
+}
+
 long reprieve_door_check(const void *req, size_t len) {
     if (__atomic_load_n(&door, __ATOMIC_ACQUIRE) == NULL ||
         now_ns() >= __atomic_load_n(&door_next_try, __ATOMIC_RELAXED)) {
@@ -216,6 +241,10 @@ long reprieve_door_check(const void *req, size_t len) {
     if (count > REPRIEVE_DOOR_MAX) {
         count = REPRIEVE_DOOR_MAX;
     }
+    /* A live entry bound to this executable makes the service cautious: with
+     * the pre-admission check on, a request no entry refuses is tried first. */
+    bool precheck = (t->flags & REPRIEVE_DOOR_PRECHECK) != 0 && len > 0 && len <= REPRIEVE_REQUEST_MAX;
+    bool cautious = false;
     /* Length and binary first: almost every request leaves here without hashing. */
     bool have_fnv = false, have_sha = false;
     uint64_t fnv = 0;
@@ -223,7 +252,11 @@ long reprieve_door_check(const void *req, size_t len) {
     for (uint32_t i = 0; i < count; i++) {
         const reprieve_door_entry_t *e = &t->entry[i];
         uint32_t elen = __atomic_load_n(&e->len, __ATOMIC_ACQUIRE);
-        if (elen == 0 || elen != len || memcmp(e->binary_sha256, door_binary, sizeof(door_binary)) != 0) {
+        if (elen == 0 || memcmp(e->binary_sha256, door_binary, sizeof(door_binary)) != 0) {
+            continue;
+        }
+        cautious = true;
+        if (elen != len) {
             continue;
         }
         if (!have_fnv) {
@@ -244,7 +277,15 @@ long reprieve_door_check(const void *req, size_t len) {
         }
     }
     pthread_rwlock_unlock(&door_lock);
-    return -1;
+    /* No lock is held while the check waits, and none is asked for inside a
+     * rewind window (the message would close it, and rewind already survives
+     * a fault in place) or on a thread under a per-request deadline (the wait
+     * would count against the deadline, and its SIGABRT would fault the live
+     * service on a request a copy might have answered). */
+    if (!precheck || !cautious || reprieve_rewind_window_open() || deadline_armed) {
+        return -1;
+    }
+    return door_precheck(req, len);
 }
 
 int reprieve_register(reprieve_slot_t *slots, unsigned nslots) {
@@ -300,7 +341,6 @@ int reprieve_unregister(void) {
  * same timer to the new deadline with timer_settime, so the caller may narrow
  * or extend the budget in place. */
 static __thread timer_t deadline_timer;
-static __thread bool deadline_armed;
 
 int reprieve_deadline_begin(unsigned timeout_ms) {
     if (timeout_ms == 0) {

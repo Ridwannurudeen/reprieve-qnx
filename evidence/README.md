@@ -364,9 +364,12 @@ the pins to `evidence/runs/<name>/fleet-pins.json`, and the runner verifies them
 as a fleet in an emptied environment with the system's Python. It exits
 non-zero on any failed check or unexpected count. It also saves
 `fleet-report.json` and `fleet-report.js` beside the packs, for
-[the offline replay page](#save-a-report-and-replay-it-offline). The published
-film URL is added to this file in the evidence commit E, which CI does not
-compare with the run's code commit.
+[the offline replay page](#save-a-report-and-replay-it-offline).
+
+### The film
+
+The published film's address is added to this section in the evidence commit E,
+which CI does not compare with the run's code commit.
 
 ## One demonstration run
 

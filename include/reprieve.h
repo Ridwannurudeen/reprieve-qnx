@@ -98,11 +98,15 @@ typedef struct {
     uint8_t binary_sha256[32];   /* the executable it killed */
 } reprieve_door_entry_t;
 
+/* Table flags. REPRIEVE_DOOR_PRECHECK: the supervisor runs the pre-admission
+ * check (reprieved -A); see REPRIEVE_MSG_PRECHECK. */
+#define REPRIEVE_DOOR_PRECHECK 0x1u
+
 typedef struct {
     uint32_t magic;
     uint32_t version;
     uint32_t capacity;
-    uint32_t pad;
+    uint32_t flags;              /* REPRIEVE_DOOR_*; 0 in a table made without them */
     uint64_t id;                 /* the supervisor that made this table; never 0 */
     uint32_t count;
     reprieve_door_entry_t entry[REPRIEVE_DOOR_MAX];
@@ -173,6 +177,53 @@ typedef struct {
 #define REPRIEVE_REPRO_COPY_UID_COUNT 32 /* 1020 .. 1051 inclusive */
 #define REPRIEVE_REPRO_GID 1010
 
+/*
+ * The pre-admission check (opt-in: reprieved -A). Once a case is armed for an
+ * executable, a service running it is cautious: a request the door does not
+ * refuse is first run against one trial copy of the same executable on a
+ * private device, by a long-lived trial engine (reprieve-repro -serve). The
+ * door sends the request to the supervisor (REPRIEVE_MSG_PRECHECK) and stays
+ * blocked, with its own client still blocked on it, until the verdict: a copy
+ * that faulted or stopped answering makes the request a case of its own, armed
+ * before the reply, and the reply is its number; otherwise the reply is -1 and
+ * the service parses the request. When the check cannot run the request is
+ * admitted, as without the option. The engine pulls work: each
+ * REPRIEVE_MSG_TRIAL carries the outcome of its last job and is answered with
+ * the next one. The engine and its copies run under their own uids, apart
+ * from the re-proof's, in the re-proof's types.
+ */
+#define REPRIEVE_MSG_PRECHECK 0x5258 /* service -> reprieved; the request bytes follow */
+#define REPRIEVE_MSG_TRIAL 0x5259    /* trial engine -> reprieved */
+#define REPRIEVE_TRIAL_UID 1052
+#define REPRIEVE_TRIAL_COPY_UID_BASE 1053
+#define REPRIEVE_TRIAL_COPY_UID_COUNT 32 /* 1053 .. 1084 inclusive */
+#define REPRIEVE_TRIAL_EXE_MAX 256
+#define REPRIEVE_TRIAL_NONE -1    /* the engine's first ask: no job done yet */
+#define REPRIEVE_TRIAL_ANSWERED 0 /* the copy answered the request */
+#define REPRIEVE_TRIAL_FAULTED 1  /* the copy died by a fault signal */
+#define REPRIEVE_TRIAL_HUNG 2     /* the copy did not answer within the bound */
+#define REPRIEVE_TRIAL_UNDRIVEN 3 /* the copy could not be driven to an outcome */
+
+typedef struct {
+    uint16_t type; /* REPRIEVE_MSG_PRECHECK */
+    uint16_t pad;
+    uint32_t len;  /* request bytes that follow */
+} reprieve_precheck_msg_t;
+
+typedef struct {
+    uint16_t type;   /* REPRIEVE_MSG_TRIAL */
+    uint16_t pad;
+    uint32_t job;    /* the job this outcome is for (0 with REPRIEVE_TRIAL_NONE) */
+    int32_t outcome; /* REPRIEVE_TRIAL_* */
+    int32_t signo;   /* the copy's signal when FAULTED */
+} reprieve_trial_msg_t;
+
+typedef struct {
+    uint32_t job;
+    uint32_t len;                      /* request bytes that follow */
+    char exe[REPRIEVE_TRIAL_EXE_MAX]; /* the executable to start, NUL-terminated */
+} reprieve_trial_job_t;
+
 typedef struct {
     uint16_t type; /* REPRIEVE_MSG_REPROVED */
     uint16_t pad;
@@ -200,7 +251,10 @@ static inline uint64_t reprieve_fnv64(const void *p, size_t n) {
  * supervisor cannot be reached or the table is not valid, every request is
  * admitted, which is the crash-and-restart behaviour a service has without
  * Reprieve; the subscription is retried later, so the service refuses again
- * once the supervisor is up. */
+ * once the supervisor is up. With the pre-admission check on (reprieved -A)
+ * and a case armed for this executable, a request the table does not refuse
+ * waits here for its trial copy's verdict (REPRIEVE_MSG_PRECHECK), except
+ * inside a rewind window, where a message would close the window. */
 long reprieve_door_check(const void *req, size_t len);
 
 /* Tell the supervisor this process is going away cleanly, so its service entry
@@ -303,7 +357,8 @@ typedef struct {
  * slot (registered, then claimed). budget is the number of faults this process
  * may rewind; when it is spent, faults crash as without rewind. flags is 0 or
  * REPRIEVE_REWIND_UCONTEXT. Returns 0, or -1 with errno: EINVAL (bad slot or
- * budget), ENOTSUP (more than one thread, or a writable shared mapping), EBUSY
+ * budget), ENOTSUP (more than one thread, a writable shared mapping, or a build
+ * for an architecture other than x86_64), EBUSY
  * (a fault signal already has a handler), or the errno of a failed set-up call. */
 int reprieve_rewind_enable(reprieve_slot_t *slot, unsigned budget, unsigned flags);
 

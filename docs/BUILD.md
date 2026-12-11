@@ -82,6 +82,44 @@ and copies the binaries and fixtures to the guest directory. Environment
 overrides: `REPRIEVE_WORK` (host build directory), `REPRIEVE_GUEST_DIR` (guest
 directory, default `/tmp`), `REPRIEVE_GUEST_PORT` (default 2222).
 
+### aarch64le
+
+`REPRIEVE_ARCH` selects the target: `x86_64` (the default, and the fleet run of
+record) or `aarch64le`. It applies to `build.sh`, the other `build_*.sh`
+scripts and `build_libid3tag.sh`; give the aarch64le build its own
+`REPRIEVE_WORK` and `REPRIEVE_ID3_DIR` (`build_libid3tag.sh` refuses an
+aarch64le build without one). `run_fleet_capture.sh` always builds x86_64.
+Rewind is x86_64 only: on aarch64le `libreprieve.a` keeps the rewind entry
+points, `reprieve_rewind_enable()` fails with `ENOTSUP`, and
+`run_rewind_trials.sh` refuses to run.
+
+To run the recovery, door and import trials on aarch64le, inside WSL with the
+QNX SDK and `qemu-system-aarch64` installed (or `REPRIEVE_QEMU_AARCH64` naming
+it, or a wrapper that runs it):
+
+```sh
+export REPRIEVE_ARCH=aarch64le REPRIEVE_GUEST_PORT=2222
+export REPRIEVE_WORK=$HOME/work/reprieve-a64 REPRIEVE_ID3_DIR=$HOME/work/id3-a64
+bash build/fetch_libid3tag.sh
+bash build/build_libid3tag.sh
+bash build/build_aarch64_image.sh build   # ~/vm-reprieve-a64 (REPRIEVE_A64_VM moves it)
+bash build/build_aarch64_image.sh boot    # TCG: allow several minutes
+bash build/run_trials.sh                  # ends "== regression: 0 failed"
+bash build/run_door_trials.sh door        # ends "== door: 0 failed", "== reject: 0 failed"
+bash build/build_aarch64_image.sh stop
+bash build/build_aarch64_image.sh boot    # a fresh boot for the import phase
+bash build/run_door_trials.sh import      # ends "== import: 0 failed"
+bash build/build_aarch64_image.sh stop
+```
+
+Open a new shell, or `unset REPRIEVE_ARCH REPRIEVE_WORK REPRIEVE_ID3_DIR`, before
+building for x86_64 again.
+
+On a plain aarch64le QEMU guest, with `REPRIEVE_ARCH=aarch64le` set,
+`build/run_trials.sh` passed 78 checks with 0 failed, `build/run_door_trials.sh
+door` 77 with 0 failed, and `build/run_door_trials.sh import` (after a reboot)
+26 with 0 failed.
+
 ## Enforcing security policy
 
 Run these commands inside WSL Ubuntu-24.04, from this repository.

@@ -14,6 +14,12 @@
  * request through the same code path the crash came from.
  *
  * Usage: reprieve-repro <exe> <request.bin> [-runs=N] [-timeout=MS] [-min] [-budget=B] [-report=case]
+ *        reprieve-repro -serve
+ *
+ * With -serve it is the pre-admission check's trial engine (reprieved -A): it
+ * asks the supervisor for one request at a time (REPRIEVE_MSG_TRIAL), runs it
+ * against one trial copy, and reports the outcome with its next ask. Its copies
+ * draw their uids from the trial range, not the re-proof's.
  */
 #include <errno.h>
 #include <fcntl.h>
@@ -59,6 +65,14 @@ static long trial_seq;
 static int sup_coid = -1;
 static bool check_copies;/* The next copy uid in the reserved range: each copy gets its own, cycling. */
 static long copy_seq;
+/* The copies' uid range: the re-proof's, or the trial engine's with -serve. */
+static uid_t copy_uid_base = REPRIEVE_REPRO_COPY_UID_BASE;
+static uid_t copy_uid_count = REPRIEVE_REPRO_COPY_UID_COUNT;
+/* The path a copy is started from, resolved from exe once per executable. */
+static char exe_path[320];
+/* The trial engine waits this long for a late death after a copy answered,
+ * instead of a second full timeout, so an answered request is not held. */
+#define SERVE_LATE_MS 50
 
 static long now_ms(void) {
     struct timespec ts;
@@ -76,11 +90,14 @@ static int usleep_ms(long ms) {
  *   -1  died by any other signal (killed before it parsed): not a crash and
  *       not a survive — the run was not driven to an outcome;
  *    0  exited cleanly: a survive. */
+static int fault_signo; /* the signal of the last copy classified a crash */
+
 static int classify_death(int st) {
     if (WIFSIGNALED(st)) {
         int sig = WTERMSIG(st);
         if (sig == SIGSEGV || sig == SIGBUS || sig == SIGILL || sig == SIGFPE ||
             sig == SIGABRT) {
+            fault_signo = sig;
             return 1;
         }
         return -1;
@@ -113,7 +130,6 @@ static pid_t spawn_copy(void) {
     /* execvp searches PATH (e.g. /proc/boot:/system/bin), where the demon
      * binary does not live. Resolve a relative name against the working
      * directory once, so the copy is the same file the caller named. */
-    static char exe_path[320];
     if (exe_path[0] == '\0') {
         if (strchr(exe, '/') != NULL) {
             snprintf(exe_path, sizeof(exe_path), "%s", exe);
@@ -143,8 +159,7 @@ static pid_t spawn_copy(void) {
         return -1;
     }
     if (policy_active()) {
-        uid_t copy_uid = REPRIEVE_REPRO_COPY_UID_BASE +
-                         (uid_t)(copy_seq++ % REPRIEVE_REPRO_COPY_UID_COUNT);
+        uid_t copy_uid = copy_uid_base + (uid_t)(copy_seq++ % copy_uid_count);
         serr = posix_spawnattr_setcred(&attr, copy_uid, REPRIEVE_REPRO_GID);
         if (serr == 0 && secpol_posix_spawnattr_settypeid(NULL, &attr, "reprieve_repro_copy_t", SECPOL_TYPE_NAME) == -1) {
             serr = errno != 0 ? errno : EINVAL;
@@ -252,15 +267,17 @@ static void *write_copy(void *arg) {
 
 /*
  * One clean-start trial: spawn a copy, wait for its device, write the request,
- * and wait up to timeout for the copy to die. Returns:
+ * wait up to timeout for the copy to answer, then up to late ms more for it to
+ * die. Returns:
  *   1  the copy died by a fault signal (crashed)
- *   0  it survived (alive at timeout, or exited cleanly)
+ *   0  it survived (alive at the end, or exited cleanly)
+ *   2  it hung: the request reached it and no answer came within timeout
  *  -1  it could not be driven to an outcome (spawn, device or open failure, a
- *      device name the copy does not serve, a write that timed out because the
- *      copy hung in its parse, or a copy killed by a non-fault signal): not a
- *      crash, and never a survive
+ *      device name the copy does not serve, or a copy killed by a non-fault
+ *      signal): not a crash, and never a survive
+ * The re-proof counts 2 as undriven, as it always has.
  */
-static int trial(const unsigned char *req, long len, long timeout) {
+static int trial(const unsigned char *req, long len, long timeout, long late) {
     /* a fresh name per run: a copy that crashed leaves its /dev node behind,
      * and re-attaching the same name (or writing a stale node without a live
      * server) can hang the re-proof forever */
@@ -320,11 +337,11 @@ static int trial(const unsigned char *req, long len, long timeout) {
     }
     if (!wt.done) {
         /* The deadline passed with no reply: the copy is hung in its parse.
-         * Kill it (which unblocks the helper's write) and count undriven. */
+         * Kill it (which unblocks the helper's write). */
         kill_copy(pid);
         pthread_join(wthr, NULL);
         close(fd);
-        return -1;
+        return 2;
     }
     pthread_join(wthr, NULL);
     close(fd);
@@ -346,10 +363,11 @@ static int trial(const unsigned char *req, long len, long timeout) {
         return -1;
     }
     /* The copy replied, so the request parsed without crashing. Give it a
-     * further full window to die a late death, then reap it as a survive. This
-     * is the same post-write window used before the write bound, and it keeps a
-     * surviving copy alive long enough for the trials' live identity check. */
-    end = now_ms() + timeout;
+     * further window to die a late death, then reap it as a survive. For the
+     * re-proof this is the full timeout, the same post-write window used before
+     * the write bound, and it keeps a surviving copy alive long enough for the
+     * trials' live identity check. */
+    end = now_ms() + late;
     while (now_ms() < end) {
         pid_t r = waitpid(pid, &st, WNOHANG);
         if (r == pid) {
@@ -371,7 +389,7 @@ static int predicate(const unsigned char *req, long len, int *budget) {
         return 0;
     }
     (*budget)--;
-    return trial(req, len, PRED_TIMEOUT_MS) == 1;
+    return trial(req, len, PRED_TIMEOUT_MS, PRED_TIMEOUT_MS) == 1;
 }
 
 /* Delta-debugge the request to the smallest still-crashing input the budget
@@ -419,7 +437,62 @@ static long minimise(unsigned char *req, long len, int *budget) {
 
 static void print_usage(void) {
     fprintf(stderr,
-            "usage: reprieve-repro <exe> <request.bin> [-runs=N] [-timeout=MS] [-min] [-budget=B] [-report=case]\n");
+            "usage: reprieve-repro <exe> <request.bin> [-runs=N] [-timeout=MS] [-min] [-budget=B] [-report=case]\n"
+            "       reprieve-repro -serve\n");
+}
+
+/* -serve: the pre-admission check's trial engine. It asks the supervisor for a
+ * job, runs the request against one trial copy of the executable the
+ * supervisor names (the supervisor checks the copy runs that executable before
+ * its outcome counts), and reports the outcome with its next ask. The copy's
+ * answer is bounded by the re-proof's timeout; a copy that answered is given
+ * only a short window to die late, so an answered request is not held. Runs
+ * until the supervisor stops answering. */
+static int serve(void) {
+    copy_uid_base = REPRIEVE_TRIAL_COPY_UID_BASE;
+    copy_uid_count = REPRIEVE_TRIAL_COPY_UID_COUNT;
+    check_copies = true;
+    sup_coid = name_open(REPRIEVE_SUP_NAME, 0);
+    if (sup_coid == -1) {
+        fprintf(stderr, "reprieve-repro: name_open(%s) failed: %s\n", REPRIEVE_SUP_NAME, strerror(errno));
+        return 1;
+    }
+    static reprieve_trial_job_t job;
+    static unsigned char req[MAX_REQ];
+    reprieve_trial_msg_t m = {.type = REPRIEVE_MSG_TRIAL, .job = 0, .outcome = REPRIEVE_TRIAL_NONE};
+    for (;;) {
+        iov_t siov, riov[2];
+        SETIOV(&siov, &m, sizeof(m));
+        SETIOV(&riov[0], &job, sizeof(job));
+        SETIOV(&riov[1], req, sizeof(req));
+        memset(&job, 0, sizeof(job));
+        if (MsgSendv(sup_coid, &siov, 1, riov, 2) == -1) {
+            fprintf(stderr, "reprieve-repro: -serve: %s\n", strerror(errno));
+            return 1;
+        }
+        m.job = job.job;
+        m.signo = 0;
+        if (job.len == 0 || job.len > MAX_REQ || memchr(job.exe, '\0', sizeof(job.exe)) == NULL) {
+            m.outcome = REPRIEVE_TRIAL_UNDRIVEN;
+        } else {
+            exe = job.exe;
+            exe_path[0] = '\0';
+            int r = trial(req, (long)job.len, timeout_ms, SERVE_LATE_MS);
+            m.outcome = r == 1   ? REPRIEVE_TRIAL_FAULTED
+                        : r == 0 ? REPRIEVE_TRIAL_ANSWERED
+                        : r == 2 ? REPRIEVE_TRIAL_HUNG
+                                 : REPRIEVE_TRIAL_UNDRIVEN;
+            if (r == 1) {
+                m.signo = fault_signo;
+            }
+        }
+        printf("job %u: %u bytes: %s\n", (unsigned)m.job, (unsigned)job.len,
+               m.outcome == REPRIEVE_TRIAL_FAULTED    ? "faulted"
+               : m.outcome == REPRIEVE_TRIAL_ANSWERED ? "answered"
+               : m.outcome == REPRIEVE_TRIAL_HUNG     ? "hung"
+                                                      : "undriven");
+        fflush(stdout);
+    }
 }
 
 int main(int argc, char **argv) {
@@ -428,6 +501,9 @@ int main(int argc, char **argv) {
      * spawned here are reaped automatically, so waitpid never observes their
      * fault signal. The re-proof must see each copy's death, so reset it. */
     signal(SIGCHLD, SIG_DFL);
+    if (argc == 2 && strcmp(argv[1], "-serve") == 0) {
+        return serve();
+    }
     int runs = DEFAULT_RUNS;
     int budget = DEFAULT_BUDGET;
     bool do_min = false;
@@ -498,10 +574,10 @@ int main(int argc, char **argv) {
 
     int crashes = 0, undriven = 0;
     for (int i = 0; i < runs; i++) {
-        int r = trial(req, len, timeout_ms);
+        int r = trial(req, len, timeout_ms, timeout_ms);
         if (r == 1) {
             crashes++;
-        } else if (r == -1) {
+        } else if (r != 0) {
             undriven++;
         }
     }

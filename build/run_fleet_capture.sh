@@ -79,6 +79,8 @@ COMMIT=$(tr -d '[:space:]' < "$SRC/build/COMMIT")
     { echo 'build/COMMIT is not a commit id (archive the commit with git archive)' >&2; exit 1; }
 [ -z "$WANT" ] || [ "$COMMIT" = "$WANT" ] ||
     { echo "build/COMMIT is not the expected commit: it holds $COMMIT, expected $WANT" >&2; exit 1; }
+# The run of record is x86_64, whatever the calling shell has set.
+export REPRIEVE_ARCH=x86_64
 export REPRIEVE_SECPOL_PORT=$REPRIEVE_GUEST_PORT
 export REPRIEVE_SECPOL_VM=${REPRIEVE_SECPOL_VM:-$HOME/vm-fleet-capture}
 export REPRIEVE_WORK=${REPRIEVE_WORK:-$HOME/work/reprieve-fleet}
@@ -164,7 +166,7 @@ unit() { # $1 order
             set -u
             cd "$REPRIEVE_WORK"
             cp "$SRC/tools/evidence_sign.c" .
-            qcc -Vgcc_ntox86_64 -Wall -O0 -g -I. -o evidence_sign evidence_sign.c herd.o -lsocket -lcrypto
+            qcc -Vgcc_nto${REPRIEVE_ARCH:-x86_64} -Wall -O0 -g -I. -o evidence_sign evidence_sign.c herd.o -lsocket -lcrypto
             # build_antidote.sh has built secpol_probe beside the other binaries
             [ "$MODE" != secure ] || [ -s secpol_probe ] || { echo 'secpol_probe was not built' >&2; exit 1; }
         )

@@ -36,7 +36,11 @@
  * The stock /system/bin/dumper holds the slot until it is stopped; registration
  * returns EBUSY until then, and a second registrant is refused.
  *
- * Usage: reprieved [-P] [-c uid:gid] [spool_dir]   (default /var/reprieve)
+ * With -A it runs the pre-admission check: a request that reaches a service
+ * running an executable with an armed case is first tried on a trial copy (see
+ * REPRIEVE_MSG_PRECHECK in reprieve.h).
+ *
+ * Usage: reprieved [-P] [-A] [-c uid:gid] [spool_dir]   (default /var/reprieve)
  */
 #include <dirent.h>
 #include <elfdefinitions.h>
@@ -65,6 +69,7 @@
 #include <sys/uio.h>
 #include <time.h>
 #include <unistd.h>
+#include "arch_regs.h"
 #include "case_id.h"
 #include "reprieve.h"
 #include "sha256.h"
@@ -139,6 +144,46 @@ static struct repro_pending {
 } repro[MAX_REPRO];
 static int nrepro;
 static bool repro_local; /* -P: re-prove and re-arm local cases in place */
+
+/* The pre-admission check (-A). A cautious service's door sends a request it
+ * does not refuse and waits; its rcvid is held here, never answered until the
+ * verdict, so this daemon never blocks on a check. One long-lived trial engine
+ * (reprieve-repro -serve, uid 1052, copies 1053-1084) runs one job at a time;
+ * up to PRECHECK_MAX more wait in order. The bytes stay in the waiting
+ * service's send buffer and are read at hand-off into trial_req, which keeps
+ * them for the verdict whatever reuses req meanwhile. Whenever the check cannot
+ * run, the request is admitted unchecked and logged. A copy that stops
+ * answering is tried once more on a second copy before the request is declined,
+ * so one slow start does not refuse a request for good. Declined cases may fill
+ * the refusal table only up to PRECHECK_TABLE_ROOM, so room is always left for
+ * the cases of live faults. */
+#define PRECHECK_MAX 8
+#define PRECHECK_TABLE_ROOM (REPRIEVE_DOOR_MAX - 64)
+#define TRIAL_PULSE_CODE (_PULSE_CODE_MINAVAIL + 3)
+#define TRIAL_BACKSTOP_S 8
+#define TRIAL_EARLY_MAX 3
+struct precheck_wait {
+    rcvid_t rcvid;      /* 0 once the waiting service has gone */
+    pid_t pid;
+    uint8_t binary[32]; /* the waiting service's own digest, from its entry */
+    uint32_t len;
+    bool hung_once;     /* a first trial copy stopped answering; this is the second */
+};
+static bool precheck_on;
+static struct precheck_wait precheck_q[PRECHECK_MAX];
+static int nprecheck;
+static pid_t trial_pid;           /* the trial engine, or 0 */
+static rcvid_t trial_rcvid;       /* the engine's ask, held while it waits for a job, or 0 */
+static uint32_t trial_job;        /* the job in flight, or 0 */
+static uint32_t trial_seq;
+static struct precheck_wait trial_cur; /* the request in flight when trial_job != 0 */
+static bool trial_stuck;          /* the backstop fired; the engine has not asked since */
+static bool trial_retry;          /* trial_cur waits for its second copy */
+static bool trial_asked;          /* the running engine has asked for work */
+static int trial_early;           /* engines in a row that ended before they asked */
+static int64_t trial_deadline;    /* the backstop's expiry, CLOCK_MONOTONIC ns, or 0 */
+static unsigned char trial_req[REPRIEVE_REQUEST_MAX];
+static timer_t trial_timer;
 
 /* Everything case-N.meta says about one case. */
 struct case_record {
@@ -282,8 +327,8 @@ static long read_from_client(pid64_t pid, unsigned tid, char *out, size_t outsz)
     if (gr < 0) {
         return -1000 + gr; /* -1000 - errno: registers unreadable */
     }
-    long sparts = (long)regs.x86_64.rdx;
-    uintptr_t smsg = regs.x86_64.rsi;
+    long sparts = (long)REG_SEND_PARTS(regs);
+    uintptr_t smsg = REG_SEND_MSG(regs);
     if (sparts < 0) {
         size_t len = (size_t)-sparts < outsz ? (size_t)-sparts : outsz;
         int n = read_mem_full(pid, smsg, out, len);
@@ -434,7 +479,7 @@ static void log_fault_site(pid64_t dead, unsigned ftid, int fd, struct case_reco
         dprintf(fd, "  fault rip: registers unreadable\n");
         return;
     }
-    resolve_fault_site(dead, regs.x86_64.rip, fd, rec);
+    resolve_fault_site(dead, REG_IP(regs), fd, rec);
 }
 
 static int save_case(int c, long n) {
@@ -1100,7 +1145,15 @@ static bool uid_in_reserved_range(uid_t u) {
             u < REPRIEVE_REPRO_COPY_UID_BASE + REPRIEVE_REPRO_COPY_UID_COUNT);
 }
 
-/* Is any process running under a re-proof uid? skip_pid, the 32-bit pid of a
+/* A uid of the pre-admission check: its engine (1052) or a trial copy
+ * (1053-1084). */
+static bool uid_in_trial_range(uid_t u) {
+    return u == REPRIEVE_TRIAL_UID ||
+           (u >= REPRIEVE_TRIAL_COPY_UID_BASE && u < REPRIEVE_TRIAL_COPY_UID_BASE + REPRIEVE_TRIAL_COPY_UID_COUNT);
+}
+
+/* Is any process running under a uid in_range accepts (the re-proof's or the
+ * trial engine's)? skip_pid, the 32-bit pid of a
  * process the caller has just seen die, is matched against the low 32 bits of
  * each 64-bit pid and ignored: procnto may still answer its introspection
  * query while it is terminating. A process whose flags say it is terminating
@@ -1108,7 +1161,7 @@ static bool uid_in_reserved_range(uid_t u) {
  * with EPERM/EACCES (outside the xprocess_query uid subrange, which gates on
  * the effective uid) or ESRCH (already gone) is not a re-proof process; any
  * other error fails closed. Enumeration failure also fails closed. */
-static bool repro_uid_live(pid_t skip_pid) {
+static bool repro_uid_live(pid_t skip_pid, bool (*in_range)(uid_t)) {
     pid64_t *pids = NULL;
     size_t npids = 0;
     if (introspection_allocate_and_get_all_pids(&pids, &npids) != 0) {
@@ -1130,8 +1183,7 @@ static bool repro_uid_live(pid_t skip_pid) {
         if (info.flags & (_NTO_PF_TERMING | _NTO_PF_ZOMBIE)) {
             continue;
         }
-        if (uid_in_reserved_range(info.uid) ||
-            uid_in_reserved_range(info.euid)) {
+        if (in_range(info.uid) || in_range(info.euid)) {
             live = true;
         }
     }
@@ -1173,7 +1225,7 @@ static void hold_retry_stop(void) {
  * re-proof cannot start is left unproven and the next one is tried. */
 static void start_repro(pid_t skip_pid) {
     while (nrepro > 0 && repro[0].pid == 0) {
-        if (policy_active() && repro_uid_live(skip_pid)) {
+        if (policy_active() && repro_uid_live(skip_pid, uid_in_reserved_range)) {
             if (!repro[0].held_logged) {
                 dprintf(log_fd, "  %s case-%d: re-proof held: a re-proof uid (1017, 1020-1051) is still alive; waiting for it to exit\n",
                         repro_kind(repro[0].local), repro[0].case_no);
@@ -1440,6 +1492,18 @@ static int reproved_local_case(rcvid_t rcvid, const struct _msg_info *info, cons
  * copy's own mapped code, so a file replaced on disk after the supervisor learnt
  * its path cannot pass for the binary the case names. */
 static int copy_matches_binary(const struct _msg_info *info, const reprieve_copy_msg_t *m) {
+    /* The trial engine asks about the copy of the request in flight, which is
+     * bound to the waiting service's own digest. */
+    if (trial_pid > 0 && info->pid == trial_pid) {
+        if (trial_job == 0 || m->pid <= 0) {
+            return EPERM;
+        }
+        uint8_t td[32];
+        if (exec_digest(m->pid, td) == -1) {
+            return errno != 0 ? errno : ENOEXEC;
+        }
+        return memcmp(td, trial_cur.binary, 32) == 0 ? EOK : EACCES;
+    }
     if (!is_repro_pid(info->pid) || m->pid <= 0) {
         return EPERM;
     }
@@ -1670,7 +1734,13 @@ static void record_case(int c, struct case_record *rec, const char *route, long 
         rec->arming = strcmp(rec->outcome, "rewound") == 0
                           ? "this machine saw this exact request fault this executable, rewound in place; "
                             "not re-proved"
-                          : "this machine saw this exact request kill this executable; not re-proved";
+                      : strcmp(rec->outcome, "declined") != 0
+                          ? "this machine saw this exact request kill this executable; not re-proved"
+                      : rec->signo != 0
+                          ? "a trial copy of this executable faulted on this exact request before the live "
+                            "service parsed it; not re-proved"
+                          : "a trial copy of this executable stopped answering this exact request before the "
+                            "live service parsed it; not re-proved";
     }
     if (write_meta(c, rec) == -1) {
         dprintf(fd, "  case record not written: %s; not armed\n", strerror(errno));
@@ -1679,8 +1749,10 @@ static void record_case(int c, struct case_record *rec, const char *route, long 
             door_arm(c, n, rec->binary, rec->request);
             /* -P: a local case that armed is re-proved in the background and
              * upgraded or disarmed by the verdict; the case stays armed on the
-             * exact bytes this machine saw until then. */
-            if (repro_local && strcmp(rec->origin, "local") == 0) {
+             * exact bytes this machine saw until then. A declined case (-A) is
+             * not: a trial copy already ran it, and a disarm would let every
+             * retry be tried and recorded again. */
+            if (repro_local && strcmp(rec->origin, "local") == 0 && strcmp(rec->outcome, "declined") != 0) {
                 queue_repro(c, rec->binary, n, rec->request, true);
             }
         }
@@ -1873,6 +1945,468 @@ static int rewound_case(rcvid_t rcvid, const struct _msg_info *info, const repri
     return EOK;
 }
 
+/* ---- the pre-admission check (-A) ---- */
+
+/* Is a case armed for this executable? A live entry bound to its digest makes
+ * a service running it cautious. */
+static bool cautious(const uint8_t binary[32]) {
+    for (unsigned i = 0; i < door->count; i++) {
+        if (door->entry[i].len != 0 && memcmp(door->entry[i].binary_sha256, binary, 32) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* The case whose live entry refuses exactly these n bytes for this executable,
+ * or -1: an earlier check may have armed them while this request waited. */
+static long door_refuses(const unsigned char *b, uint32_t n, const uint8_t binary[32]) {
+    uint64_t fnv = reprieve_fnv64(b, n);
+    uint8_t sha[32];
+    bool have_sha = false;
+    for (unsigned i = 0; i < door->count; i++) {
+        const reprieve_door_entry_t *e = &door->entry[i];
+        if (e->len != n || e->fnv != fnv || memcmp(e->binary_sha256, binary, 32) != 0) {
+            continue;
+        }
+        if (!have_sha) {
+            sha256(b, n, sha);
+            have_sha = true;
+        }
+        if (memcmp(e->request_sha256, sha, 32) == 0) {
+            return (long)e->case_no;
+        }
+    }
+    return -1;
+}
+
+/* Answer a waiting service: the number of the case that refuses its request,
+ * or -1 to admit it. A service that has gone (rcvid 0) is not answered: its
+ * rcvid may already name another sender. */
+static void precheck_answer(rcvid_t rcvid, int32_t verdict) {
+    if (rcvid != 0) {
+        MsgReply(rcvid, EOK, &verdict, sizeof(verdict));
+    }
+}
+
+/* Let a waiting request go without a check, logged; a request whose service
+ * has gone (rcvid 0) is only dropped, as nothing is admitted. */
+static void admit_unchecked(const struct precheck_wait *w, const char *why) {
+    if (w->rcvid == 0) {
+        dprintf(log_fd, "  precheck: pid %d, %u bytes: dropped (the service has gone): %s\n", w->pid, w->len, why);
+        return;
+    }
+    dprintf(log_fd, "  precheck: pid %d, %u bytes: admitted unchecked: %s\n", w->pid, w->len, why);
+    precheck_answer(w->rcvid, -1);
+}
+
+static void remove_precheck(int i) {
+    memmove(&precheck_q[i], &precheck_q[i + 1], (size_t)(nprecheck - i - 1) * sizeof(precheck_q[0]));
+    nprecheck--;
+}
+
+/* The next request to try: the one waiting for its second copy, else the
+ * oldest in the queue. take_next removes it. */
+static struct precheck_wait peek_next(void) {
+    return trial_retry ? trial_cur : precheck_q[0];
+}
+
+static struct precheck_wait take_next(void) {
+    struct precheck_wait w = peek_next();
+    if (trial_retry) {
+        trial_retry = false;
+    } else {
+        remove_precheck(0);
+    }
+    return w;
+}
+
+static int64_t monotonic_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
+}
+
+/* Arm (or stop) the backstop: a request still waiting TRIAL_BACKSTOP_S after
+ * it was queued or handed to the engine is answered without an outcome. The
+ * deadline is kept here, so a pulse from an earlier arming that arrives late
+ * is told apart and ignored. */
+static void trial_backstop(bool arm) {
+    struct itimerspec its;
+    memset(&its, 0, sizeof(its));
+    its.it_value.tv_sec = arm ? TRIAL_BACKSTOP_S : 0;
+    trial_deadline = arm ? monotonic_ns() + (int64_t)TRIAL_BACKSTOP_S * 1000000000 : 0;
+    if (timer_settime(trial_timer, 0, &its, NULL) == -1) {
+        dprintf(log_fd, "  precheck: backstop timer not %s: %s\n", arm ? "armed" : "stopped", strerror(errno));
+    }
+}
+
+/* Start the trial engine. On an enforcing image it runs in the re-proof's type
+ * under its own uid, set at spawn; if either cannot be set it is not started.
+ * Its output goes to precheck.log in the spool. Returns its pid, or -1. */
+static pid_t spawn_trial(void) {
+    char *argv[] = {repro_path, "-serve", NULL};
+    char logpath[320];
+    snprintf(logpath, sizeof(logpath), "%s/precheck.log", spool_dir);
+    int tlog = open(logpath, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+    if (tlog == -1) {
+        dprintf(log_fd, "  precheck: trial engine not started: %s: %s\n", logpath, strerror(errno));
+        return -1;
+    }
+    posix_spawn_file_actions_t fa;
+    posix_spawn_file_actions_init(&fa);
+    posix_spawn_file_actions_adddup2(&fa, tlog, 1);
+    posix_spawn_file_actions_adddup2(&fa, tlog, 2);
+    posix_spawnattr_t attr;
+    int err = posix_spawnattr_init(&attr);
+    bool have_attr = err == 0;
+    if (err == 0 && policy_active()) {
+        err = posix_spawnattr_setcred(&attr, REPRIEVE_TRIAL_UID, REPRIEVE_REPRO_GID);
+        if (err == 0 && secpol_posix_spawnattr_settypeid(NULL, &attr, "reprieve_repro_t", SECPOL_TYPE_NAME) == -1) {
+            err = errno != 0 ? errno : EINVAL;
+        }
+        uint32_t xf = 0;
+        if (err == 0) {
+            err = posix_spawnattr_getxflags(&attr, &xf);
+        }
+        if (err == 0) {
+            err = posix_spawnattr_setxflags(&attr, xf | POSIX_SPAWN_SETCRED);
+        }
+    }
+    pid_t pid = -1;
+    if (err == 0) {
+        err = posix_spawn(&pid, repro_path, &fa, &attr, argv, environ);
+    }
+    if (err != 0) {
+        pid = -1;
+        dprintf(log_fd, "  precheck: trial engine not started: %s\n", strerror(err));
+    }
+    if (have_attr) {
+        posix_spawnattr_destroy(&attr);
+    }
+    posix_spawn_file_actions_destroy(&fa);
+    close(tlog);
+    return pid;
+}
+
+/* Hand the next waiting request to the engine while it is idle. The engine
+ * is started on demand, but not after TRIAL_EARLY_MAX engines in a row ended
+ * before they asked for work. A request that cannot be tried is admitted
+ * unchecked and the next one is taken; one the table now refuses is answered
+ * with its case and never tried. The backstop runs while anything waits. */
+static void precheck_next(void) {
+    static reprieve_trial_job_t job;
+    while (trial_job == 0 && (nprecheck > 0 || trial_retry)) {
+        if (trial_stuck) {
+            struct precheck_wait w = take_next();
+            admit_unchecked(&w, "the trial engine has not answered within its bound");
+            continue;
+        }
+        if (trial_pid == 0) {
+            if (trial_early >= TRIAL_EARLY_MAX) {
+                struct precheck_wait w = take_next();
+                admit_unchecked(&w, "the trial engine ended before it asked for work 3 times in a row; not restarted");
+                continue;
+            }
+            if (policy_active() && repro_uid_live(0, uid_in_trial_range)) {
+                struct precheck_wait w = take_next();
+                admit_unchecked(&w, "a trial uid (1052-1084) is still alive");
+                continue;
+            }
+            pid_t pid = spawn_trial();
+            if (pid <= 0) {
+                struct precheck_wait w = take_next();
+                admit_unchecked(&w, "the trial engine could not start");
+                continue;
+            }
+            trial_pid = pid;
+            trial_asked = false;
+            dprintf(log_fd, "  precheck: trial engine started (pid %d)\n", pid);
+        }
+        if (trial_rcvid == 0) {
+            break; /* the engine's next ask takes this request */
+        }
+        struct precheck_wait w = take_next();
+        if (MsgRead(w.rcvid, trial_req, w.len, sizeof(reprieve_precheck_msg_t)) != (long)w.len) {
+            admit_unchecked(&w, "the request could not be read");
+            continue;
+        }
+        long refusing = door_refuses(trial_req, w.len, w.binary);
+        if (refusing >= 0) {
+            dprintf(log_fd, "  precheck: pid %d, %u bytes: refused by case-%ld with no trial\n", w.pid, w.len,
+                    refusing);
+            precheck_answer(w.rcvid, (int32_t)refusing);
+            continue;
+        }
+        memset(&job, 0, sizeof(job));
+        if (known_path(w.binary, job.exe, sizeof(job.exe)) == -1 || strlen(job.exe) + 1 >= sizeof(job.exe)) {
+            admit_unchecked(&w, "no usable path for the executable");
+            continue;
+        }
+        if (++trial_seq == 0) {
+            trial_seq = 1;
+        }
+        job.job = trial_seq;
+        job.len = w.len;
+        iov_t iov[2];
+        SETIOV(&iov[0], &job, sizeof(job));
+        SETIOV(&iov[1], trial_req, w.len);
+        rcvid_t engine = trial_rcvid;
+        trial_rcvid = 0;
+        if (MsgReplyv(engine, EOK, iov, 2) == -1) {
+            admit_unchecked(&w, "the trial engine could not be given the request");
+            continue;
+        }
+        trial_job = job.job;
+        trial_cur = w;
+        trial_backstop(true);
+    }
+    if (trial_job == 0 && nprecheck == 0 && !trial_retry) {
+        if (trial_deadline != 0) {
+            trial_backstop(false);
+        }
+    } else if (trial_deadline == 0) {
+        trial_backstop(true);
+    }
+}
+
+/* A cautious service's door asks for the check. Everything is decided here,
+ * not by the message: the service must have subscribed, its digest is the one
+ * this daemon read, and it must be cautious by this daemon's own table, so no
+ * process can have copies started for a build with no case. */
+static void precheck_ask(rcvid_t rcvid, const struct _msg_info *info, const reprieve_precheck_msg_t *m) {
+    if (!precheck_on) {
+        MsgError(rcvid, ENOSYS);
+        return;
+    }
+    if (info->msglen < (long)sizeof(*m) || m->len == 0 || m->len > REPRIEVE_REQUEST_MAX ||
+        info->srcmsglen != (long)(sizeof(*m) + m->len)) {
+        MsgError(rcvid, EINVAL);
+        return;
+    }
+    reprieve_service_t *s = service_of(info->pid);
+    if (s == NULL || !s->hashed || !cautious(s->binary)) {
+        precheck_answer(rcvid, -1);
+        return;
+    }
+    struct precheck_wait w = {.rcvid = rcvid, .pid = info->pid, .len = m->len};
+    memcpy(w.binary, s->binary, 32);
+    if (nprecheck == PRECHECK_MAX) {
+        admit_unchecked(&w, "the check queue is full");
+        fsync(log_fd);
+        return;
+    }
+    precheck_q[nprecheck++] = w;
+    precheck_next();
+    fsync(log_fd);
+}
+
+/* The verdict on the request in flight. A copy that faulted or stopped
+ * answering makes the request a case, recorded and armed before the waiting
+ * service is answered with its number. */
+static void trial_verdict(const reprieve_trial_msg_t *m, int *c) {
+    trial_backstop(false);
+    struct precheck_wait w = trial_cur;
+    trial_job = 0;
+    if (m->outcome == REPRIEVE_TRIAL_ANSWERED) {
+        dprintf(log_fd, "  precheck: pid %d, %u bytes: trial copy answered; admitted\n", w.pid, w.len);
+        precheck_answer(w.rcvid, -1);
+        return;
+    }
+    if (m->outcome != REPRIEVE_TRIAL_FAULTED && m->outcome != REPRIEVE_TRIAL_HUNG) {
+        admit_unchecked(&w, "the trial copy could not be driven");
+        return;
+    }
+    bool hung = m->outcome == REPRIEVE_TRIAL_HUNG;
+    if (hung && !w.hung_once && w.rcvid == 0) {
+        /* no second copy for a service that has gone, and one hang alone
+         * declines nothing */
+        dprintf(log_fd, "  precheck: pid %d, %u bytes: trial copy stopped answering; dropped (the service has gone)\n",
+                w.pid, w.len);
+        return;
+    }
+    if (hung && !w.hung_once) {
+        dprintf(log_fd, "  precheck: pid %d, %u bytes: trial copy stopped answering; trying a second copy\n", w.pid,
+                w.len);
+        trial_cur.hung_once = true;
+        trial_retry = true;
+        return;
+    }
+    if (*c > REPRIEVE_CASE_ID_MAX || door->count >= PRECHECK_TABLE_ROOM) {
+        dprintf(log_fd, "  precheck: pid %d, %u bytes: trial copy %s, but %s; admitted\n", w.pid, w.len,
+                hung ? "hung" : "faulted",
+                *c > REPRIEVE_CASE_ID_MAX ? "the case ID space is exhausted"
+                                          : "the room for declined cases in the refusal table is used");
+        precheck_answer(w.rcvid, -1);
+        return;
+    }
+    struct case_record rec;
+    memset(&rec, 0, sizeof(rec));
+    rec.origin = "local";
+    rec.status = hung ? "LOCAL, TRIAL HUNG" : "LOCAL, TRIAL FAULTED";
+    rec.outcome = "declined";
+    rec.pid = w.pid;
+    rec.signo = hung ? 0 : m->signo;
+    introspection_get_process_name(w.pid, rec.service, sizeof(rec.service));
+    snprintf(rec.fault_object, sizeof(rec.fault_object), "unknown (a trial copy)");
+    snprintf(rec.fault_offset, sizeof(rec.fault_offset), "unknown");
+    rec.io = "unknown";
+    rec.hashed = true;
+    memcpy(rec.binary, w.binary, 32);
+    int n = (*c)++;
+    if (hung) {
+        dprintf(log_fd, "case %d: pid %d (%s) request declined: a trial copy stopped answering within its bound\n", n,
+                w.pid, rec.service);
+    } else {
+        dprintf(log_fd, "case %d: pid %d (%s) request declined: a trial copy faulted (signal %d)\n", n, w.pid,
+                rec.service, rec.signo);
+    }
+    memcpy(req, trial_req, w.len);
+    record_case(n, &rec, "precheck", (long)w.len, log_fd);
+    /* Refuse only with a case that now refuses these bytes: a case that did not
+     * arm would be tried, and recorded, again on every retry. */
+    long refusing = door_refuses(trial_req, w.len, w.binary);
+    if (refusing < 0) {
+        dprintf(log_fd, "  precheck: pid %d, %u bytes: case %d did not arm; admitted\n", w.pid, w.len, n);
+    }
+    precheck_answer(w.rcvid, (int32_t)refusing);
+}
+
+/* The trial engine reports the outcome of its job and asks for the next. Only
+ * the engine this daemon started may ask. An outcome for a job the backstop
+ * already answered is logged and not used. */
+static void trial_ask(rcvid_t rcvid, const struct _msg_info *info, const reprieve_trial_msg_t *m, int *c) {
+    if (!precheck_on) {
+        MsgError(rcvid, ENOSYS);
+        return;
+    }
+    if (trial_pid == 0 || info->pid != trial_pid || info->msglen < (long)sizeof(*m)) {
+        MsgError(rcvid, EPERM);
+        return;
+    }
+    trial_stuck = false;
+    trial_asked = true;
+    trial_early = 0;
+    if (trial_job != 0 && m->job == trial_job) {
+        trial_verdict(m, c);
+    } else if (m->outcome != REPRIEVE_TRIAL_NONE) {
+        dprintf(log_fd, "  precheck: trial job %u reported after its bound; not used\n", m->job);
+    }
+    trial_rcvid = rcvid;
+    precheck_next();
+    fsync(log_fd);
+}
+
+/* The backstop fired. A pulse from an earlier arming (the deadline moved on,
+ * or was stopped, before it was received) is ignored; the timer is set again
+ * for the time left, so a pulse that came early never leaves a wait without
+ * its bound. The job in flight is
+ * admitted without an outcome; with none in flight, the engine has not asked
+ * for the waiting requests. Either way, while the engine stays silent every
+ * request is admitted unchecked. */
+static void trial_expired(void) {
+    if (trial_deadline == 0) {
+        return;
+    }
+    int64_t left = trial_deadline - monotonic_ns();
+    if (left > 0) {
+        struct itimerspec its;
+        memset(&its, 0, sizeof(its));
+        its.it_value.tv_sec = (time_t)(left / 1000000000);
+        its.it_value.tv_nsec = (long)(left % 1000000000);
+        if (timer_settime(trial_timer, 0, &its, NULL) == -1) {
+            dprintf(log_fd, "  precheck: backstop timer not armed: %s\n", strerror(errno));
+        }
+        return;
+    }
+    trial_deadline = 0;
+    if (trial_job != 0) {
+        admit_unchecked(&trial_cur, "no outcome within the bound");
+        trial_job = 0;
+        trial_stuck = trial_rcvid == 0;
+    } else {
+        dprintf(log_fd, "  precheck: the trial engine has not asked for work within its bound\n");
+        trial_stuck = true;
+    }
+    precheck_next();
+    fsync(log_fd);
+}
+
+/* The trial engine ended (exited, killed, or released after a fault): the job
+ * in flight is admitted unchecked, and the next check starts a new engine. An
+ * engine that ended before it ever asked leaves every waiting request admitted
+ * unchecked, and none restarts it until a new request comes; after
+ * TRIAL_EARLY_MAX such ends in a row none is started at all. */
+static void trial_died(pid_t pid) {
+    if (trial_pid == 0 || pid != trial_pid) {
+        return;
+    }
+    dprintf(log_fd, "  precheck: trial engine pid %d ended\n", pid);
+    bool asked = trial_asked;
+    trial_pid = 0;
+    trial_rcvid = 0;
+    trial_stuck = false;
+    trial_asked = false;
+    if (trial_job != 0) {
+        trial_backstop(false);
+        trial_job = 0;
+        admit_unchecked(&trial_cur, "the trial engine ended during the check");
+    } else if (!asked) {
+        trial_early++;
+        while (nprecheck > 0 || trial_retry) {
+            struct precheck_wait w = take_next();
+            admit_unchecked(&w, "the trial engine ended before it asked for work");
+        }
+    }
+    precheck_next();
+    fsync(log_fd);
+}
+
+/* A waiting sender asks to be let go (it was signalled or timed out): a queued
+ * service is answered EINTR, which its door takes as admit, logged here as an
+ * unchecked admission; the idle engine is let go the same way. The request in
+ * flight is answered at its verdict, which the engine's bounds and the
+ * backstop keep near. */
+static void precheck_unblock(rcvid_t rcvid) {
+    for (int i = 0; i < nprecheck; i++) {
+        if (precheck_q[i].rcvid == rcvid) {
+            dprintf(log_fd, "  precheck: pid %d, %u bytes: admitted unchecked: the service asked to be unblocked\n",
+                    precheck_q[i].pid, precheck_q[i].len);
+            MsgError(rcvid, EINTR);
+            remove_precheck(i);
+            precheck_next();
+            fsync(log_fd);
+            return;
+        }
+    }
+    if (trial_rcvid != 0 && trial_rcvid == rcvid) {
+        MsgError(rcvid, EINTR);
+        trial_rcvid = 0;
+    }
+}
+
+/* A process died: a waiting request of its is dropped unanswered (its rcvid is
+ * no longer its own), and so is one waiting for its second copy; its request
+ * in flight is still judged, and recorded if it faults a copy, but not
+ * answered. */
+static void precheck_forget(pid_t pid) {
+    for (int i = 0; i < nprecheck;) {
+        if (precheck_q[i].pid == pid) {
+            dprintf(log_fd, "  precheck: pid %d ended while its %u bytes waited; dropped\n", pid, precheck_q[i].len);
+            remove_precheck(i);
+        } else {
+            i++;
+        }
+    }
+    if (trial_retry && trial_cur.pid == pid) {
+        dprintf(log_fd, "  precheck: pid %d ended before its second trial copy; dropped\n", pid);
+        trial_retry = false;
+    } else if (trial_job != 0 && trial_cur.pid == pid) {
+        trial_cur.rcvid = 0;
+    }
+    precheck_next();
+}
+
 /* Resume case numbering past any cases already in the spool, so a restarted
  * daemon never overwrites earlier evidence. */
 static int next_case_number(const char *spool) {
@@ -1898,9 +2432,11 @@ static int next_case_number(const char *spool) {
 
 int main(int argc, char **argv) {
     int opt;
-    while ((opt = getopt(argc, argv, "c:P")) != -1) {
+    while ((opt = getopt(argc, argv, "c:PA")) != -1) {
         if (opt == 'P') {
             repro_local = true;
+        } else if (opt == 'A') {
+            precheck_on = true;
         } else if (opt == 'c' && !cases_credentials) {
             char *end;
             errno = 0;
@@ -1920,12 +2456,12 @@ int main(int argc, char **argv) {
             cases_gid = (gid_t)gid;
             cases_credentials = true;
         } else {
-            fprintf(stderr, "reprieved: usage: reprieved [-P] [-c uid:gid] [spool_dir]\n");
+            fprintf(stderr, "reprieved: usage: reprieved [-P] [-A] [-c uid:gid] [spool_dir]\n");
             return 2;
         }
     }
     if (argc - optind > 1) {
-        fprintf(stderr, "reprieved: usage: reprieved [-P] [-c uid:gid] [spool_dir]\n");
+        fprintf(stderr, "reprieved: usage: reprieved [-P] [-A] [-c uid:gid] [spool_dir]\n");
         return 2;
     }
     const char *spool = optind < argc ? argv[optind] : "/var/reprieve";
@@ -2003,6 +2539,22 @@ int main(int argc, char **argv) {
     if (register_death_event(coid) == -1) {
         dprintf(log_fd, "  process-death events not available: %s; a dead service's slot is freed on the next look-up, and a held re-proof is retried by the hold timer\n",
                 strerror(errno));
+        if (precheck_on) {
+            /* a trial engine's death would go unseen, and a waiting service with it */
+            dprintf(log_fd, "  pre-admission check off: it needs process-death events\n");
+            precheck_on = false;
+        }
+    }
+    if (precheck_on) {
+        struct sigevent tev;
+        SIGEV_PULSE_INIT(&tev, coid, -1, TRIAL_PULSE_CODE, 0);
+        if (timer_create(CLOCK_MONOTONIC, &tev, &trial_timer) == -1) {
+            dprintf(log_fd, "  pre-admission check off: no backstop timer: %s\n", strerror(errno));
+            precheck_on = false;
+        } else {
+            door->flags = REPRIEVE_DOOR_PRECHECK;
+            dprintf(log_fd, "  pre-admission check on: a request to a service with an armed case is tried on a trial copy first\n");
+        }
     }
     spawn_cases();
     printf("reprieved: holding the dumper slot; spool %s; next case %d\nREADY\n", spool_dir, c);
@@ -2018,6 +2570,8 @@ int main(int argc, char **argv) {
             reprieve_rewound_msg_t rew;
             reprieve_reproved_msg_t repro;
             reprieve_copy_msg_t copy;
+            reprieve_precheck_msg_t pre;
+            reprieve_trial_msg_t trial;
             char raw[64];
         } msg;
         struct _msg_info info;
@@ -2037,6 +2591,13 @@ int main(int argc, char **argv) {
                     release_cases(dead);
                 } else if (is_repro_pid((pid_t)(dead & 0xffffffff))) {
                     release_repro(dead);
+                } else if (trial_pid != 0 && (pid_t)(dead & 0xffffffff) == trial_pid) {
+                    /* the trial engine is never a case; its death pulse follows */
+                    dprintf(log_fd, "  precheck: trial engine pid %d faulted; released without a case\n", trial_pid);
+                    if (cont_term(dead) == -1) {
+                        dprintf(log_fd, "  cont_term failed: %s\n", strerror(errno));
+                    }
+                    fsync(log_fd);
                 } else if (c > REPRIEVE_CASE_ID_MAX) {
                     dprintf(log_fd, "  case ID space exhausted; releasing without capture\n");
                     if (cont_term(dead) == -1) {
@@ -2056,9 +2617,17 @@ int main(int argc, char **argv) {
                     cases_start_time = 0;
                 }
                 repro_died((pid_t)msg.pulse.value.sival_int);
+                trial_died((pid_t)msg.pulse.value.sival_int);
+                if (precheck_on) {
+                    precheck_forget((pid_t)msg.pulse.value.sival_int);
+                }
                 service_died((pid_t)msg.pulse.value.sival_int);
             } else if (msg.pulse.code == HOLD_RETRY_PULSE_CODE) {
                 start_repro(0);
+            } else if (msg.pulse.code == TRIAL_PULSE_CODE) {
+                trial_expired();
+            } else if (msg.pulse.code == _PULSE_CODE_UNBLOCK) {
+                precheck_unblock((rcvid_t)msg.pulse.value.sival_long);
             }
             continue;
         }
@@ -2164,7 +2733,12 @@ int main(int argc, char **argv) {
                 MsgError(rcvid, err);
             } else {
                 MsgReply(rcvid, EOK, NULL, 0);
-            }        } else {
+            }
+        } else if (msg.type == REPRIEVE_MSG_PRECHECK) {
+            precheck_ask(rcvid, &info, &msg.pre);
+        } else if (msg.type == REPRIEVE_MSG_TRIAL) {
+            trial_ask(rcvid, &info, &msg.trial, &c);
+        } else {
             MsgError(rcvid, ENOSYS);
         }
     }

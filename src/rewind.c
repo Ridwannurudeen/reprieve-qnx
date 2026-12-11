@@ -27,8 +27,30 @@
 #include <unistd.h>
 
 #if !defined(__x86_64__)
-#error "rewind.c resets FPU control state with x86_64 instructions"
-#endif
+/* Rewind resets FPU control state and rewrites the saved context with x86_64
+ * instructions and registers. On any other architecture libreprieve carries
+ * only this: rewind cannot be turned on, and dispatch is dispatch_handler(). */
+int reprieve_rewind_enable(reprieve_slot_t *slot, unsigned budget, unsigned flags) {
+    errno = ENOTSUP;
+    return -1;
+}
+
+int reprieve_rewind_dispatch(dispatch_context_t *ctp) {
+    return dispatch_handler(ctp);
+}
+
+int reprieve_rewind_window_open(void) {
+    return 0;
+}
+
+int reprieve_rewind_restart_due(void) {
+    return 0;
+}
+
+void reprieve_rewind_stats(reprieve_rewind_stats_t *out) {
+    memset(out, 0, sizeof(*out));
+}
+#else
 
 #define MAX_MAPS 128
 #define MAX_SPANS 192
@@ -568,3 +590,4 @@ void reprieve_rewind_stats(reprieve_rewind_stats_t *out) {
     rw->stats.budget_left = rw->budget;
     *out = rw->stats;
 }
+#endif

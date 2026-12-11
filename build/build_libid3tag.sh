@@ -29,7 +29,15 @@ command -v make >/dev/null || { echo 'make is required' >&2; exit 2; }
 set +u
 source "${QNX_SDP:-$HOME/qnx800}/qnxsdp-env.sh" >/dev/null
 set -u
-command -v ntox86_64-gcc >/dev/null || { echo 'ntox86_64-gcc not on PATH: is the QNX SDP environment sourced?' >&2; exit 2; }
+case ${REPRIEVE_ARCH:-x86_64} in
+    x86_64) ID3CC=ntox86_64-gcc ID3HOST=x86_64-pc-nto-qnx8.0.0 ;;
+    aarch64le)
+        # Its own directory, so the x86_64 build in the default one is never removed.
+        [ -n "${REPRIEVE_ID3_DIR:-}" ] || { echo "an aarch64le build needs its own REPRIEVE_ID3_DIR" >&2; exit 2; }
+        ID3CC=ntoaarch64-gcc ID3HOST=aarch64-unknown-nto-qnx8.0.0 ;;
+    *) echo "REPRIEVE_ARCH must be x86_64 or aarch64le" >&2; exit 2 ;;
+esac
+command -v $ID3CC >/dev/null || { echo "$ID3CC not on PATH: is the QNX SDP environment sourced?" >&2; exit 2; }
 
 build_copy() {
     local name=$1 dir="$ROOT/$1"
@@ -51,7 +59,7 @@ build_copy() {
         # gperf inputs so make never tries to regenerate them (no gperf needed).
         touch frametype.c compat.c genre.dat
         {
-            ./configure --host=x86_64-pc-nto-qnx8.0.0 CC=ntox86_64-gcc --enable-static --disable-shared &&
+            ./configure --host=$ID3HOST CC=$ID3CC --enable-static --disable-shared &&
             make
         } >build.log 2>&1 || { tail -n 20 build.log >&2; echo "libid3tag build failed in $dir" >&2; exit 1; }
     )
