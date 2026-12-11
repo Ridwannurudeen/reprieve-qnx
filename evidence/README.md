@@ -16,12 +16,12 @@ kinds:
 > **The run of record.** The packs in `evidence/packs/` are the run of record:
 > 12 units (`unit-a` to `unit-l`), each facing 100 poisons in its campaign, on
 > the enforcing `secure` image, captured from code commit F
-> `058c7b1ec0a7a937999055cbf126e36e1605bc84` by its full ID. Every pack says so
+> `929b867a89d164a496417170e3c54acaecb21ffe` by its full ID. Every pack says so
 > under its own seal (`record: yes` and `policy: secure` in `unit.meta`), and so
 > do the pins (`"record": true`, `"commit"` F). Verified against those pins:
 > **12 units, 1214 exposures to the poison, 1 crash of the running service.**
 > The SHA-256 of `evidence/fleet-pins.json` is
-> `79be8534b03b1fb9be567ad05979689f6c5a5774640e38911a2065f98e0f9f91`
+> `9f4c3ca81f955afda29e61ce1ca8b263a267dc75499177c70f745b482ccd811d`
 > (`evidence/fleet-pins.sha256`). `evidence/packs/fleet-report.json` and
 > `fleet-report.js` are the verifier's report of this run for
 > `evidence/replay.html`; they are not signed evidence.

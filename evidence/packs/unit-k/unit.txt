@@ -1,6 +1,6 @@
 role: receiver. reprieved and /dev/radio (radio_rm ledger) on a fresh boot
 send good.id3: ok: radio_rm_write: wrote 47 bytes
-take antidote.ad: stored: operator ops sequence 1 target 0140be67c440ff15, IMPORTED, UNPROVEN, not armed (exit 0)
+take antidote.ad: stored: operator ops sequence 1 target 5283c9b128de8128, IMPORTED, UNPROVEN, not armed (exit 0)
 case 0: IMPORTED, PROVEN, verdict FATAL ALONE 3/3, armed yes
 send poison.id3: refused: radio_rm_write: write failed: Bad message
 send good.id3: ok: radio_rm_write: wrote 47 bytes

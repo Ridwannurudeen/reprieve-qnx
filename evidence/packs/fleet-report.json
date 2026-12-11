@@ -23,10 +23,10 @@
   "units": 12,
   "exposures": 1214,
   "crashes": 1,
-  "commit": "058c7b1ec0a7a937999055cbf126e36e1605bc84",
-  "pins": "79be8534b03b1fb9be567ad05979689f6c5a5774640e38911a2065f98e0f9f91",
-  "roster": "e170c8efc1ebf1c7232f34670f27a11dde91fce7a3e36e140c2167732b3461f6",
-  "operators": "89f01c3b046ccef9609a29de1c7cf4fa3a50b07bde9ceeac841d5ea2280a9e3a",
+  "commit": "929b867a89d164a496417170e3c54acaecb21ffe",
+  "pins": "9f4c3ca81f955afda29e61ce1ca8b263a267dc75499177c70f745b482ccd811d",
+  "roster": "b8c5ad71d67a3dbbaaabe539550a21e38c52739dfa282db4d30cdf49cf311d2b",
+  "operators": "1484e1a361bceb70ac1440c52a9919425c6975a297e6f0d10d8516458bb34a17",
   "unit_reports": [
     {
       "unit": "unit-a",
