@@ -334,9 +334,7 @@ faults a trial copy is refused too, without anyone writing a rule.
 Alongside that research,
 [Crash Desk](https://github.com/Midknight56/crashdesk) turns a dumper-completion
 notification into durable capsules and parses QNX core notes into symbols and
-source lines, and
-[coredump-workbench](https://github.com/yesheng701/coredump-workbench) pairs shared
-symbols with QNX core analysis and GDB integration.
+source lines.
 
 [Faultline](https://github.com/zuhairhalawa/faultline) combines fault injection, recovery diagnosis and service supervision.
 [Phoenix](https://github.com/wongang2/qnx-phoenix-driver) restarts a camera driver after process death.
