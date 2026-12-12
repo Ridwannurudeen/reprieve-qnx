@@ -2,11 +2,12 @@
 
 **No QNX service should die twice on the same request.**
 
-No rules to write. The crash writes the refusal. When a service dies on a
-request, Reprieve recovers that exact request, writes it to a case file before
-the dead process is torn down, and refuses it at the door from then on. The case
-can travel to other units as a signed antidote, and each unit proves it on clean
-copies of its own executable before it arms.
+Reprieve is a crash supervisor for QNX 8.0 services. No rules to write. The
+crash writes the refusal. When a QNX service dies on a request, Reprieve
+recovers that exact request, writes it to a case file before the dead process
+is torn down, and refuses it at the door from then on. The case can travel to
+other units as a signed antidote, and each unit proves it on clean copies of its
+own executable before it arms.
 
 **Why QNX.** The sender is still blocked, holding the exact bytes. The kernel
 kept the evidence. Capture needs no change to the service when one client is
