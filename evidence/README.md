@@ -406,7 +406,7 @@ non-zero on any failed check or unexpected count. It also saves
 
 ### The film
 
-**Watch the film:** FILM_URL
+**Watch the film:** https://youtu.be/m0laARfMREs
 
 The address was added after E, in a documentation commit that the run of
 record's CI step allows
