@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'">
   <title>Reprieve: the crash writes the refusal</title>
-  <meta name="description" content="Reprieve is a crash-loop reliability supervisor for QNX 8.0. When a service dies on a request, it recovers that request from the still-blocked sender and refuses it at the door from then on.">
+  <meta name="description" content="Reprieve is a crash-loop reliability supervisor for QNX 8.0. When a service dies on a request, it can recover that request, with one supported REPLY-blocked sender and an unchanged, readable buffer, and refuse it at the door from then on.">
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Ccircle cx='8' cy='8' r='6.5' fill='none' stroke='%231b5a55' stroke-width='2'/%3E%3Ccircle cx='8' cy='8' r='2.5' fill='%23a3221a'/%3E%3C/svg%3E">
   <link rel="stylesheet" href="site.css">
 </head>
@@ -27,8 +27,8 @@
     <section class="hero" aria-labelledby="hero-title">
       <div class="hero-copy">
         <h1 id="hero-title">No rules to write. The crash writes the refusal.</h1>
-        <p class="insight">On QNX the sender waits for the reply. When a service dies on a request with one client waiting, that sender is still blocked, holding the exact bytes. <strong>The kernel kept the evidence.</strong></p>
-        <p>Reprieve, a crash-loop supervisor for QNX 8.0, writes those bytes to a case before the dead process is torn down, and the service refuses them at the door from then on. Capture needs no change to the service when one client is waiting; refusal is one call the service makes.</p>
+        <p class="insight">On QNX the sender waits for the reply. When a service dies on a request with one client waiting, that sender is still blocked. <strong>The kernel kept the evidence.</strong></p>
+        <p>Reprieve is a crash-loop supervisor for QNX 8.0. With one supported REPLY-blocked sender and an unchanged, readable buffer, it can recover the pending request and write it to a case before the dead process is torn down, and the service refuses it at the door from then on. Capture needs no change to the service when one client is waiting; refusal is one call the service makes.</p>
         <div class="actions">
           <a class="primary" href="#verify">Verify the fleet</a>
           <a class="secondary" href="#replay">Replay the run of record</a>
@@ -69,7 +69,7 @@
     <section class="sheet" id="replay" aria-labelledby="replay-title">
       <div class="sheet-head">
         <h2 id="replay-title">The run of record, replayed from its evidence</h2>
-        <p>unit-a faults once and writes the case. Each other unit takes the signed antidote, re-proves it on clean copies of its own service, and refuses the poison. Every figure below is read from the evidence files at the signed tag when this page loads.</p>
+        <p>unit-a faults once and writes the case. Each other unit takes the signed antidote, re-proves it on clean copies of its own service, and refuses the poison. This replay uses the verifier's unsigned fleet report, published at the signed tag. It groups results by unit rather than event order. The variant trial below is separate.</p>
       </div>
 
       <div class="seal" id="seal" data-state="pending">
@@ -134,7 +134,7 @@
     <section class="sheet" id="variant" aria-labelledby="variant-title">
       <div class="sheet-head">
         <h2 id="variant-title">Change one byte?</h2>
-        <p>The door matches exact bytes. A request one byte different that reaches the same bug would cost another crash. With the opt-in pre-admission check (<code>reprieved -A</code>), after the first fault each new request is tried on a fresh copy of the service first, so a variant faults the copy, not the live service, and becomes a case of its own.</p>
+        <p>The door matches exact bytes. A request one byte different that reaches the same bug would cost another crash. Once a case is armed, the opt-in pre-admission check (<code>reprieved -A</code>) tries unmatched requests on fresh copies, so a variant faults the copy, not the live service, and becomes a case of its own. A state-dependent fault can escape. If the check cannot run or a declined case cannot be armed, the request can be admitted.</p>
       </div>
       <div class="variant-grid">
         <figure class="trial" aria-labelledby="trial-caption">
@@ -180,9 +180,9 @@ python -m pip install --require-hashes -r evidence/requirements.txt
 python evidence/verify.py --fleet evidence/packs \
   --roster evidence/packs/roster --operators evidence/packs/operators \
   --pins evidence/fleet-pins.json --units 12 --n 100 \
-  --pins-sha256 "$(cat evidence/fleet-pins.sha256)"</code></pre>
+  --pins-sha256 9f4c3ca81f955afda29e61ce1ca8b263a267dc75499177c70f745b482ccd811d</code></pre>
       </div>
-      <p class="expect">It ends <code>FLEET VERIFIED: 12 units, 1214 exposures to the poison, 1 crash of the running service.</code></p>
+      <p class="expect">It prints <code>FLEET VERIFIED: 12 units, 1214 exposures to the poison, 1 crash of the running service.</code> Digests follow the fleet summary.</p>
       <p class="expect">The tag carries an SSH signature, which GitHub reports as verified on <a href="https://github.com/Ridwannurudeen/reprieve-qnx/tags">the repository's tags page</a>. To check it on your own machine, <code>git tag -v</code> first needs the signer's public key in your trusted-signers file (Git's <code>gpg.ssh.allowedSignersFile</code>).</p>
       <ul class="links">
         <li><a href="https://github.com/Ridwannurudeen/reprieve-qnx">Source repository</a></li>
@@ -196,7 +196,7 @@ python evidence/verify.py --fleet evidence/packs \
     <section class="sheet limits" aria-labelledby="limits-title">
       <h2 id="limits-title">Limits</h2>
       <ul>
-        <li>Same bytes, same executable code. A build whose executable code changes starts with no refusals; variants are caught only with the pre-admission check on, and only those a trial copy reproduces.</li>
+        <li>Same bytes, same executable code. A build whose executable code changes starts with no refusals; once a case is armed, the opt-in check tries unmatched requests on fresh copies. A state-dependent fault can escape. If the check cannot run or a declined case cannot be armed, the request can be admitted.</li>
         <li>Without a ledger slot, the request is recovered only when exactly one client is waiting; on a busy thread pool, one slot per worker names it.</li>
         <li>An imported case never arms on what the file claims, only on a FATAL ALONE re-proof on the receiving machine.</li>
         <li>Emulated targets. Quality-managed, not safety-certified.</li>
