@@ -288,8 +288,9 @@ Every check fails closed: a missing, extra, changed or swapped file fails.
 - **One crash, and every unit faced the poison.** In `unit.txt`, each unit's
   poison sends are exactly what its role calls for: unit-a's first kills the
   service and the restarted service refuses the second; unit-b's two (before
-  and after it declines the harmless case) and unit-c's one are refused. No
-  poison was ever admitted and every good tag was served. Each unit's
+  and after it declines the harmless case) and unit-c's one are refused. After
+  unit-a's first crash, every subsequent poison was refused and every good tag
+  was served. Each unit's
   supervisor log has exactly as many fault lines as lost sends, and ends on a
   whole line.
 - **No crash in any campaign, recounted from its sends.** Every unit's
@@ -321,7 +322,7 @@ Every check fails closed: a missing, extra, changed or swapped file fails.
 The fleet's counts are printed as "N units, M exposures to the poison, one
 crash". **An exposure** is one send of the poison to a unit's live service:
 the sends in each unit's own trial plus n per unit in its campaign. **A crash**
-is that service dying. Each re-proof also crashes three clean copies of the
+is that service dying. Each positive re-proof also crashes three clean copies of the
 executable, by design, on the unit that re-proves; those are the re-proof's
 runs, recorded as `crashes: 3/3`, and not counted as crashes of the service.
 
@@ -368,8 +369,15 @@ non-zero on any failed check or unexpected count. It also saves
 
 ### The film
 
-The published film's address is added to this section in the evidence commit E,
-which CI does not compare with the run's code commit.
+The published film's address is added to this section in an evidence-only commit
+after E, which CI does not compare with the run's code commit.
+
+Fleet crashes count running-service deaths only. The 1,000-send campaign and the
+variant demonstrations are trials separate from the fleet. Refusals bind to executable-code digests, so
+a rebuild retaining that digest can retain refusals. Sender identity and request
+recovery depend on available evidence. We make no claim about the operating
+system in the incidents the project README cites. The signed tag remains on
+evidence commit 5097e87.
 
 ## One demonstration run
 
