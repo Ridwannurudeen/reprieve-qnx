@@ -897,9 +897,10 @@ and the parse.
 
 - **What is refused:** the exact bytes of a recovered request (compared by length,
   then FNV-1a, then SHA-256), and only while the service's own executable has the
-  digest of the executable that died. A rebuilt or fixed executable digests
-  differently and is not bound by old cases, so a fixed build retires them without
-  anyone acting. Saying a refusal was retired *because a fixed build survives the
+  digest of the executable that died. A rebuilt or fixed executable whose code
+  changed digests differently and is not bound by old cases, so a fixed build
+  retires them without anyone acting; a rebuild that changes only read-only data
+  digests the same (see the next item). Saying a refusal was retired *because a fixed build survives the
   request* needs the re-proof, which is wired (see the re-proof section).
 - **What the executable digest is.** `reprieved` reads the ELF header at the
   process's load base (`debug_process_t.base_address`) and each read-only,

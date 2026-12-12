@@ -12,7 +12,9 @@ own executable before it arms.
 **Why QNX.** The sender is still blocked, holding the exact bytes. The kernel
 kept the evidence. Capture needs no change to the service when one client is
 waiting; refusal is one call the service makes
-([`victim/radio_rm.c:152`](victim/radio_rm.c#L152)).
+([`victim/radio_rm.c:152`](victim/radio_rm.c#L152)). The trade-off: capture
+holds the system's single dumper slot, so while Reprieve runs the stock core
+dump is not kept beside the case ([Limits](#limits)).
 
 | One poison tag, sent 1,000 times (plain image) | Crashes | Refused at the door |
 |---|---|---|
@@ -25,8 +27,11 @@ copy, not the live service. Opt-in (`reprieved -A`): in its trial, after one
 live fault, 9 of 9 one-byte variants are refused and 10 of 10 good tags answered,
 on the plain and the enforcing images ([claim 16a](docs/CLAIMS.md)).
 
-**The fleet:** 12 units, recorded one at a time on an enforcing security policy:
-1,214 exposures to the poison, 1 crash. Signed, pinned and verified in CI.
+**The fleet:** 12 units, recorded one at a time on an enforcing security policy.
+One live service crashed once. The eleven other units each proved the fault on
+clean copies of their own executable, then refused the request at the door
+before parsing: 1,214 exposures to the poison, 1 crash. Signed, pinned and
+verified in CI.
 
 The bug is real: CVE-2017-11550 in libid3tag 0.15.1b, the public ID3 parser our
 demonstration radio service links. Built for QNX 8.0 (SDP 8.0.6, with the 8.0.5
@@ -44,8 +49,13 @@ python -m pip install --require-hashes -r evidence/requirements.txt
 python evidence/verify.py --fleet evidence/packs \
   --roster evidence/packs/roster --operators evidence/packs/operators \
   --pins evidence/fleet-pins.json --units 12 --n 100 \
-  --pins-sha256 "$(cat evidence/fleet-pins.sha256)"
+  --pins-sha256 9f4c3ca81f955afda29e61ce1ca8b263a267dc75499177c70f745b482ccd811d
 ```
+
+The digest is written out so the check does not trust this checkout: compare it
+with the one published in the Devpost entry and on the film's end card. The
+signed tag `reprieve-run-of-record-2026-12-11` holds the same value in
+`evidence/fleet-pins.sha256`.
 
 It ends `FLEET VERIFIED: 12 units, 1214 exposures to the poison, 1 crash of the
 running service.` CI runs the same check on every push. It needs no QNX SDP and
@@ -75,7 +85,7 @@ read `REPRIEVE_SECPOL_PORT` instead.
 | Claim | Where it is shown | How to check it |
 |---|---|---|
 | The supervisor writes the case to disk before the dead process is torn down | `src/reprieved.c`; `build/run_trials.sh` | `REPRIEVE_GUEST_PORT=<port> bash build/run_trials.sh`; it ends `0 failed` |
-| The door refuses the exact request bytes with `EBADMSG`; a rebuilt or fixed executable is never bound | `build/door_trials.sh` | `REPRIEVE_GUEST_PORT=<port> bash build/run_door_trials.sh door` |
+| The door refuses the exact request bytes with `EBADMSG`; a changed executable digest starts with no inherited refusals | `build/door_trials.sh` | `REPRIEVE_GUEST_PORT=<port> bash build/run_door_trials.sh door` |
 | 1,000 sends: 1,000 crashes alone vs 1 crash + 999 refused behind the door | `build/run_campaign.sh` | `REPRIEVE_GUEST_PORT=<port> bash build/run_campaign.sh 1000 1` |
 | An imported case arms only after a FATAL ALONE re-proof on the same machine | `build/run_antidote_trials.sh` | `REPRIEVE_SECPOL_PORT=<port> bash build/run_antidote_trials.sh plain 3` |
 | A recovered case becomes a passing or failing regression test | `tools/case_to_test.py` | `REPRIEVE_GUEST_PORT=<port> bash build/run_case_test_trials.sh` |
@@ -279,8 +289,9 @@ digest.
   same bug costs one more crash and makes its own case, unless the opt-in
   pre-admission check (`reprieved -A`) is on and the request faults a trial
   copy first. A bug that needs the live service's state can pass a fresh copy
-  ([docs/HAZARDS.md](docs/HAZARDS.md)). A fixed or rebuilt executable starts
-  with no refusals.
+  ([docs/HAZARDS.md](docs/HAZARDS.md)). A changed executable digest starts with
+  no inherited refusals; a rebuild that changes only read-only data keeps the
+  same digest and its refusals ([docs/HAZARDS.md](docs/HAZARDS.md)).
 - **Which request is captured.** Without a ledger slot, the request is recovered
   only when exactly one client is waiting; on a busy thread pool only a slot per
   worker names the faulting request. A server that replies before it parses can

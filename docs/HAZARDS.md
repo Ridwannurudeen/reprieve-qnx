@@ -98,7 +98,7 @@ case of its own and the request is refused (`src/reprieved.c` `precheck_ask`,
   the door does not refuse waits for a trial copy to start and answer, one check
   at a time (up to 8 waiting), and the service thread waits with it. A service
   stays cautious while any case is armed for its executable; a rebuilt or fixed
-  executable has a different digest and is not cautious.
+  executable whose code changed has a different digest and is not cautious.
 - **A bug that needs the live service's state can pass a fresh copy.** The copy
   starts clean, so a request that faults only after earlier requests, or only
   with the live service's data, is answered by the copy and admitted. Then the
