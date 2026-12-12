@@ -224,13 +224,45 @@ a feature branch or `HEAD` of a working tree:
 
 `evidence/ci_commit_check.sh` runs in CI after a checkout with full history.
 When the pins say `"record": true` it requires F to exist in the history, to be
-an ancestor of the checked-out commit, and the tree to be unchanged since F
-apart from `evidence/packs/`, `evidence/fleet-pins.json`,
-`evidence/fleet-pins.sha256` and `evidence/README.md`. Nothing else may differ:
-a later change to the workflow, to the verifier or to any other file, prose
-included, fails CI. When the pins say `"record": false`, as for a
-development run, it checks nothing and passes. So the code that ran is the code at
-E.
+an ancestor of the checked-out commit, and every file that ran or verifies to be
+unchanged since F: the source, the build scripts, the verifier and its
+dependency list, the workflow and every other file in F's tree. Only these paths
+may differ from F:
+
+- the evidence the run wrote: `evidence/packs/`, `evidence/fleet-pins.json` and
+  `evidence/fleet-pins.sha256`. This step does not guard them; the published
+  pins digest and the verifier do (see [The pins](#the-pins) and
+  [What verifying the fleet proves](#what-verifying-the-fleet-proves));
+- the documentation: `README.md`, `docs/**/*.md` and `evidence/README.md`;
+- this step, `evidence/ci_commit_check.sh`, and its test,
+  `evidence/test_ci_commit_check.sh`.
+
+A file added or deleted anywhere else fails like a changed one, so new code
+cannot be added beside the code that ran. When the pins say `"record": false`,
+as for a development run, it checks nothing and passes. So the code that ran is
+the code at E, and at every later commit that passes.
+
+**This step changed after the signed tag.** At E it let only the evidence and
+`evidence/README.md` differ from F, so any later commit, a fix to the project
+README included, failed CI. It was then changed to the rule above, so the
+project README could be corrected (its opening, a dead link, the film's
+address) while the code stays as it ran. Since E, only documentation and these
+two files have changed: the code, the verifier, the workflow, the pins and the
+packs are byte for byte as at E. A step that may itself change is not its own
+anchor, so check the rule by hand from any clone:
+
+```sh
+git merge-base --is-ancestor 929b867a89d164a496417170e3c54acaecb21ffe HEAD && echo "F is an ancestor"
+git diff --name-only 929b867a89d164a496417170e3c54acaecb21ffe HEAD   # F to now: only the paths above
+git diff --name-only 5097e87fc87e511f0272cbf29079ab45eedad327 HEAD   # E to now: only documentation and the two files
+```
+
+`bash evidence/test_ci_commit_check.sh` (Linux, no QNX) shows the rule on this
+history: one throwaway commit per case in a scratch clone, where a change to the
+documentation passes, and a change to `src/`, to the verifier or to the
+workflow, a new file outside the documentation, or a deleted file fails. CI does
+not run this test, because adding it to the workflow would change the workflow
+that ran.
 
 ### What verifying the fleet proves
 
@@ -369,8 +401,11 @@ non-zero on any failed check or unexpected count. It also saves
 
 ### The film
 
-The published film's address is added to this section in an evidence-only commit
-after E, which CI does not compare with the run's code commit.
+**Watch the film:** FILM_URL
+
+The address was added after E, in a documentation commit that the run of
+record's CI step allows
+([The run of record and the code it ran](#the-run-of-record-and-the-code-it-ran)).
 
 Fleet crashes count running-service deaths only. The 1,000-send campaign and the
 variant demonstrations are trials separate from the fleet. Refusals bind to executable-code digests, so
