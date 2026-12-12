@@ -15,7 +15,6 @@
   }
 
   /* Copy buttons */
-  const heroNote = document.querySelector(".copy-note");
   async function copyText(text) {
     if (navigator.clipboard && window.isSecureContext) {
       await navigator.clipboard.writeText(text);
@@ -43,17 +42,10 @@
       } catch (error) {
         message = "Copy failed: select the text below";
       }
-      if (button.classList.contains("primary")) {
-        heroNote.textContent =
-          message === "Copied"
-            ? "Copied. Run it in a clone of the repository at the tag."
-            : message;
-      } else {
-        button.textContent = message === "Copied" ? "Copied" : "Select it";
-        setTimeout(() => {
-          button.textContent = label;
-        }, 1600);
-      }
+      button.textContent = message === "Copied" ? "Copied" : "Select it";
+      setTimeout(() => {
+        button.textContent = label;
+      }, 1600);
     });
   }
 
@@ -312,6 +304,18 @@
     return v.verdict + " " + v.crashes + ", " + armedWord;
   }
 
+  /* The replay stop: one receiver, two signed cases, two opposite decisions */
+  const decision = $("decision");
+  function showDecision(u, origin) {
+    $("decision-unit").textContent = u.unit;
+    $("decision-origin").textContent = origin.unit;
+    $("decision-armed").textContent =
+      verdictText(u.verdict, u.verdict.armed ? "armed" : "not armed");
+    $("decision-declined").textContent =
+      verdictText(u.harmless_decline, u.harmless_decline.armed ? "armed" : "declined, not armed");
+    decision.hidden = false;
+  }
+
   function buildActions(r) {
     const actions = [];
     const origin = r.unit_reports[0];
@@ -355,6 +359,14 @@
             return className === "armed" ? 650 : 750;
           }),
         );
+      }
+      if (u.verdict && u.harmless_decline) {
+        actions.push(() => {
+          showDecision(u, origin);
+          now.textContent =
+            "Stop: " + u.unit + " armed one signed case and declined the other. Resume to continue.";
+          return -1;
+        });
       }
       const batch = Math.max(1, Math.ceil(row.n / 14));
       if (row.crashes > 0) {
@@ -453,6 +465,7 @@
       timer = null;
       for (const key of Object.keys(counts)) counts[key] = 0;
       setTally();
+      decision.hidden = true;
       buildPlate(r);
       actions = buildActions(r);
       index = 0;
@@ -464,6 +477,11 @@
         return;
       }
       const wait = actions[index++]();
+      if (wait < 0) {
+        timer = null;
+        toggle.textContent = "Resume";
+        return;
+      }
       timer = setTimeout(step, wait);
     }
     function play() {

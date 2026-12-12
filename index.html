@@ -27,12 +27,12 @@
     <section class="hero" aria-labelledby="hero-title">
       <div class="hero-copy">
         <h1 id="hero-title">No rules to write. The crash writes the refusal.</h1>
-        <p class="insight">On QNX the sender waits for the reply. When a service dies on a request, the sender is still blocked, holding the exact bytes. <strong>The kernel kept the evidence.</strong></p>
+        <p class="insight">On QNX the sender waits for the reply. When a service dies on a request with one client waiting, that sender is still blocked, holding the exact bytes. <strong>The kernel kept the evidence.</strong></p>
         <p>Reprieve, a crash-loop supervisor for QNX 8.0, writes those bytes to a case before the dead process is torn down, and the service refuses them at the door from then on. Capture needs no change to the service when one client is waiting; refusal is one call the service makes.</p>
         <div class="actions">
-          <button type="button" class="primary" data-copy="cmd-verify">Copy the verify command</button>
+          <a class="primary" href="#verify">Verify the fleet</a>
           <a class="secondary" href="#replay">Replay the run of record</a>
-          <span class="copy-note" role="status" aria-live="polite"></span>
+          <a class="secondary" href="FILM_URL">Watch the demo film</a>
         </div>
       </div>
 
@@ -82,6 +82,7 @@
           <p class="digest"><code id="digest-published"></code></p>
         </div>
         <p class="seal-verdict" id="seal-verdict" role="status" aria-live="polite">Computing the digest of the pins file.</p>
+        <p class="seal-scope">This page hashes the pins file and shows the verifier's report; it does not check signatures. The <a href="#verify">verify command</a> does.</p>
         <div class="seal-fallback" id="seal-fallback" hidden>
           <label for="pins-file">Choose <code>evidence/fleet-pins.json</code> to hash it here</label>
           <input id="pins-file" type="file" accept=".json,application/json">
@@ -109,6 +110,16 @@
         <p class="now" id="replay-now" role="status" aria-live="polite">Loading the fleet report.</p>
       </div>
 
+      <div class="decision" id="decision" hidden>
+        <p class="field-label">Replay stop: one receiver, two signed cases</p>
+        <p class="decision-lede"><span id="decision-unit"></span> is offered two cases signed by the same trusted operator. It re-proves each on clean copies of its own service and decides for itself.</p>
+        <dl class="decision-grid">
+          <div class="decision-armed"><dt>The antidote from <span id="decision-origin"></span>'s case</dt><dd id="decision-armed"></dd></div>
+          <div class="decision-declined"><dt>A case claiming the harmless tag is fatal</dt><dd id="decision-declined"></dd></div>
+        </dl>
+        <p class="decision-note">The signature only permits the offer; the local re-proof decides. The declined harmless tag is still served. Verdicts read from the fleet report.</p>
+      </div>
+
       <ol class="plate" id="plate" aria-label="Units in the order they were recorded"></ol>
 
       <div class="legend" aria-label="Key">
@@ -117,7 +128,7 @@
         <p><span class="mark copy-fault" aria-hidden="true"></span>Clean copy faulted in a re-proof</p>
         <p><span class="mark copy-clear" aria-hidden="true"></span>Clean copy survived: harmless case, not armed</p>
       </div>
-      <p class="caption">Units recorded one at a time: each is a fresh emulated x86_64 image, booted alone and stopped before the next. The order comes from unit records, not a clock. Clean copies in a re-proof are sandbox processes and are not counted as crashes. This page shows the verifier's report and hashes the pins; it does not check signatures. The command below does.</p>
+      <p class="caption">Units recorded one at a time: each is a fresh emulated x86_64 image, booted alone and stopped before the next. The order comes from unit records, not a clock. Clean copies in a re-proof are sandbox processes and are not counted as crashes.</p>
     </section>
 
     <section class="sheet" id="variant" aria-labelledby="variant-title">
@@ -171,11 +182,12 @@ python evidence/verify.py --fleet evidence/packs \
   --pins evidence/fleet-pins.json --units 12 --n 100 \
   --pins-sha256 "$(cat evidence/fleet-pins.sha256)"</code></pre>
       </div>
-      <p class="expect">It ends <code>FLEET VERIFIED: 12 units, 1214 exposures to the poison, 1 crash of the running service.</code> Check the tag's signature with <code>git tag -v reprieve-run-of-record-2026-12-11</code>.</p>
+      <p class="expect">It ends <code>FLEET VERIFIED: 12 units, 1214 exposures to the poison, 1 crash of the running service.</code></p>
+      <p class="expect">The tag carries an SSH signature, which GitHub reports as verified on <a href="https://github.com/Ridwannurudeen/reprieve-qnx/tags">the repository's tags page</a>. To check it on your own machine, <code>git tag -v</code> first needs the signer's public key in your trusted-signers file (Git's <code>gpg.ssh.allowedSignersFile</code>).</p>
       <ul class="links">
         <li><a href="https://github.com/Ridwannurudeen/reprieve-qnx">Source repository</a></li>
         <li><a href="https://github.com/Ridwannurudeen/reprieve-qnx/tree/reprieve-run-of-record-2026-12-11">The signed tag</a></li>
-        <li><a href="https://github.com/Ridwannurudeen/reprieve-qnx/blob/master/evidence/README.md#the-film">The film</a></li>
+        <li><a href="FILM_URL">The film</a></li>
         <li><a href="https://github.com/Ridwannurudeen/reprieve-qnx/blob/master/docs/CLAIMS.md">Every claim, with its trial</a></li>
         <li><a href="https://github.com/Ridwannurudeen/reprieve-qnx/blob/master/evidence/README.md">What the evidence does not prove</a></li>
       </ul>
@@ -184,7 +196,7 @@ python evidence/verify.py --fleet evidence/packs \
     <section class="sheet limits" aria-labelledby="limits-title">
       <h2 id="limits-title">Limits</h2>
       <ul>
-        <li>Same bytes, same build. A fixed or rebuilt executable starts with no refusals; variants are caught only with the pre-admission check on.</li>
+        <li>Same bytes, same executable code. A build whose executable code changes starts with no refusals; variants are caught only with the pre-admission check on, and only those a trial copy reproduces.</li>
         <li>Without a ledger slot, the request is recovered only when exactly one client is waiting; on a busy thread pool, one slot per worker names it.</li>
         <li>An imported case never arms on what the file claims, only on a FATAL ALONE re-proof on the receiving machine.</li>
         <li>Emulated targets. Quality-managed, not safety-certified.</li>
@@ -193,7 +205,7 @@ python evidence/verify.py --fleet evidence/packs \
   </main>
 
   <footer class="colophon">
-    <p><strong>Reprieve</strong>. MIT licence. Built for QNX 8.0.</p>
+    <p><strong>Reprieve</strong>. MIT licence, except the demonstration victim in <code>victim/</code>, which links libid3tag and is GPL-2.0-or-later. Built for QNX 8.0.</p>
     <p>Code commit <code>929b867</code> · evidence commit <code>5097e87</code> · tag <code>reprieve-run-of-record-2026-12-11</code></p>
     <p><a href="fonts/OFL.txt">Font licence</a>. No trackers, no external requests.</p>
   </footer>

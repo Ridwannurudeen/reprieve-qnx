@@ -98,9 +98,10 @@ button { font: inherit; cursor: pointer; }
   transition: transform 120ms ease-out, background 150ms ease-out;
 }
 .primary:hover { background: var(--form); border-color: var(--form); }
+a.primary { display: inline-flex; align-items: center; text-decoration: none; }
+a.primary:hover { color: var(--paper); }
 .primary:active, .control:active { transform: scale(.97); }
 .secondary { font-family: var(--face-form); font-weight: 500; font-size: 1.2rem; letter-spacing: .02em; }
-.copy-note { font-size: .95rem; color: var(--pass); min-height: 1.5em; }
 .control {
   font-family: var(--face-form); font-weight: 500; font-size: 1.05rem; letter-spacing: .03em;
   background: transparent; color: var(--ink); border: 1px solid var(--ink);
@@ -156,6 +157,7 @@ button { font: inherit; cursor: pointer; }
 .seal[data-state="mismatch"] { border: 2px solid var(--crash); }
 .seal[data-state="mismatch"] .seal-verdict, .seal[data-state="mismatch"] #digest-computed { color: var(--crash); }
 .seal-checks { color: var(--muted); font-size: .95rem; max-width: 90ch; }
+.seal-scope { color: var(--ink); font-size: .95rem; max-width: 90ch; }
 .seal-fallback { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; }
 .seal-fallback input { font: inherit; font-size: .95rem; max-width: 100%; }
 .seal-fallback input::file-selector-button { font-family: var(--face-form); font-size: 1rem; border: 1px solid var(--ink); background: var(--paper); color: var(--ink); padding: 6px 12px; margin-right: 10px; cursor: pointer; }
@@ -197,6 +199,16 @@ button { font: inherit; cursor: pointer; }
 .unit-verdict .armed { color: var(--pass); font-weight: 600; }
 .unit-verdict .declined { color: var(--ink); }
 
+.decision { border: 2px solid var(--ink); background: var(--panel); padding: 16px 20px 18px; margin: 0 0 16px; display: grid; gap: 12px; }
+.decision-lede { max-width: var(--measure); }
+.decision-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); margin: 0; border-top: 1px solid var(--ink); }
+.decision-grid div { padding: 10px 16px 4px 0; }
+.decision-grid div + div { padding-left: 16px; border-left: 1px solid var(--hair); }
+.decision-grid dt { font-family: var(--face-form); font-weight: 500; font-size: 1rem; letter-spacing: .03em; text-transform: uppercase; color: var(--muted); line-height: 1.2; }
+.decision-grid dd { margin: 4px 0 0; font-family: var(--face-data); font-weight: 600; font-size: 1.05rem; overflow-wrap: anywhere; }
+.decision-armed dd { color: var(--pass); }
+.decision-declined dd { color: var(--ink); }
+.decision-note { font-size: .92rem; color: var(--muted); max-width: 92ch; }
 .legend { display: flex; flex-wrap: wrap; gap: 8px 26px; margin-top: 18px; font-size: .92rem; color: var(--muted); }
 .legend p { display: flex; align-items: center; gap: 8px; }
 .caption { margin-top: 16px; max-width: 92ch; font-size: .92rem; color: var(--muted); }
@@ -237,6 +249,8 @@ button { font: inherit; cursor: pointer; }
   .tally div:nth-child(3) { padding-left: 0; border-left: 0; }
   .tally div:nth-child(n+3) { border-top: 1px solid var(--hair); }
   .form-fields { grid-template-columns: minmax(0, 1fr); }
+  .decision-grid { grid-template-columns: minmax(0, 1fr); }
+  .decision-grid div + div { padding-left: 0; border-left: 0; border-top: 1px solid var(--hair); }
   .form-fields div + div { padding-left: 0; border-left: 0; border-top: 1px solid var(--hair); }
 }
 @media (max-width: 620px) {
