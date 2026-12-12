@@ -4,7 +4,8 @@
 # The only paths that may differ from F are the evidence the run wrote (the
 # packs, the pins and the pins' digest, guarded by the published digest and the
 # verifier, not by this step), the documentation (README.md, docs/**/*.md and
-# evidence/README.md), this step and its test. Every other path is compared,
+# evidence/README.md), this step and its test, and build/host_tests.sh, a host-side
+# test that never ran on the fleet. Every other path is compared,
 # so a file added or deleted anywhere else fails too, the workflow included.
 # Run in the repository, after a checkout with its full history
 # (actions/checkout, fetch-depth: 0). When the pins say "record": false, the
@@ -23,7 +24,7 @@ git cat-file -e "$COMMIT^{commit}"
 git merge-base --is-ancestor "$COMMIT" HEAD
 # Every path that differs, each matched whole against the paths that may.
 NAMES=$(git diff --name-only --no-renames "$COMMIT" HEAD)
-MAY_DIFFER='evidence/packs/.*|evidence/fleet-pins\.(json|sha256)|README\.md|docs/(.*/)?[^/]*\.md|evidence/README\.md|evidence/(test_)?ci_commit_check\.sh'
+MAY_DIFFER='build/host_tests\.sh|evidence/packs/.*|evidence/fleet-pins\.(json|sha256)|README\.md|docs/(.*/)?[^/]*\.md|evidence/README\.md|evidence/(test_)?ci_commit_check\.sh'
 CHANGED=$(printf '%s\n' "$NAMES" | grep -vxE "$MAY_DIFFER" || true)
 if [ -n "$CHANGED" ]; then
     echo "the code differs from the run of record's commit $COMMIT:" >&2

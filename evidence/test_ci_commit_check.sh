@@ -50,7 +50,10 @@ check "  and names the file" 1 "$(echo "$OUT" | grep -c 'src/reprieved.c')"
 case_ "a change to evidence/verify.py fails" 1 edit evidence/verify.py
 case_ "a change to evidence/requirements.txt fails" 1 edit evidence/requirements.txt
 case_ "a change to the workflow fails" 1 edit .github/workflows/verify.yml
-case_ "a change to build/ fails" 1 edit build/build.sh
+case_ "a change to build/host_tests.sh passes" 0 edit build/host_tests.sh
+case_ "a change to any other build/ file fails" 1 edit build/build.sh
+case_ "a change to build/test_run_campaign.sh fails" 1 edit build/test_run_campaign.sh
+case_ "a new build/host_tests.sh.d/x.sh fails" 1 add build/host_tests.sh.d/x.sh
 case_ "a new non-doc file fails" 1 add tools/new_tool.py
 case_ "a new workflow fails" 1 add .github/workflows/other.yml
 case_ "a new .md outside the documentation paths fails" 1 add src/notes.md

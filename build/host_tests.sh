@@ -874,8 +874,12 @@ check "  and says the code differs" 1 "$(echo "$CIOUT" | grep -c 'the code diffe
 cigit revert --no-edit HEAD > /dev/null
 echo prose > README.md; cigit add -A; cigit commit -q -m "prose outside evidence"
 cirun
-check "the run of record: a later change outside evidence/ fails, prose included" 1 "$RC"
+check "the run of record: a later README prose change passes" 0 "$RC"
+echo three > src/code.c; cigit add -A; cigit commit -q -m "code beside the prose"
+cirun
+check "  but a change under src/ after it still fails" 1 "$RC"
 cigit revert --no-edit HEAD > /dev/null
+cigit revert --no-edit HEAD~1 > /dev/null
 cipins true 1111111111111111111111111111111111111111
 cirun
 check "the run of record: a commit this history does not hold fails" 1 "$([ "$RC" -ne 0 ] && echo 1 || echo 0)"
