@@ -262,7 +262,10 @@ history: one throwaway commit per case in a scratch clone, where a change to the
 documentation passes, and a change to `src/`, to the verifier or to the
 workflow, a new file outside the documentation, or a deleted file fails. CI does
 not run this test, because adding it to the workflow would change the workflow
-that ran.
+that ran. For the same reason `build/host_tests.sh` stays as at F, and one of its
+checks still states the old rule: "a later change outside evidence/ fails, prose
+included" now reports FAIL, the only failure in that suite.
+`evidence/test_ci_commit_check.sh` replaces that check.
 
 ### What verifying the fleet proves
 
