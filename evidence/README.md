@@ -235,7 +235,10 @@ may differ from F:
   [What verifying the fleet proves](#what-verifying-the-fleet-proves));
 - the documentation: `README.md`, `docs/**/*.md` and `evidence/README.md`;
 - this step, `evidence/ci_commit_check.sh`, and its test,
-  `evidence/test_ci_commit_check.sh`.
+  `evidence/test_ci_commit_check.sh`;
+- `build/host_tests.sh`, a host-side test of the runners and of this step. It
+  runs on a Linux host with no guest and never ran on the fleet; every other
+  file under `build/` is compared.
 
 A file added or deleted anywhere else fails like a changed one, so new code
 cannot be added beside the code that ran. When the pins say `"record": false`,
@@ -246,15 +249,15 @@ the code at E, and at every later commit that passes.
 `evidence/README.md` differ from F, so any later commit, a fix to the project
 README included, failed CI. It was then changed to the rule above, so the
 project README could be corrected (its opening, a dead link, the film's
-address) while the code stays as it ran. Since E, only documentation and these
-two files have changed: the code, the verifier, the workflow, the pins and the
+address) while the code stays as it ran. Since E, only documentation, these
+two files and `build/host_tests.sh` have changed: the code, the verifier, the workflow, the pins and the
 packs are byte for byte as at E. A step that may itself change is not its own
 anchor, so check the rule by hand from any clone:
 
 ```sh
 git merge-base --is-ancestor 929b867a89d164a496417170e3c54acaecb21ffe HEAD && echo "F is an ancestor"
 git diff --name-only 929b867a89d164a496417170e3c54acaecb21ffe HEAD   # F to now: only the paths above
-git diff --name-only 5097e87fc87e511f0272cbf29079ab45eedad327 HEAD   # E to now: only documentation and the two files
+git diff --name-only 5097e87fc87e511f0272cbf29079ab45eedad327 HEAD   # E to now: only documentation, the two files and build/host_tests.sh
 ```
 
 `bash evidence/test_ci_commit_check.sh` (Linux, no QNX) shows the rule on this
@@ -262,10 +265,9 @@ history: one throwaway commit per case in a scratch clone, where a change to the
 documentation passes, and a change to `src/`, to the verifier or to the
 workflow, a new file outside the documentation, or a deleted file fails. CI does
 not run this test, because adding it to the workflow would change the workflow
-that ran. For the same reason `build/host_tests.sh` stays as at F, and one of its
-checks still states the old rule: "a later change outside evidence/ fails, prose
-included" now reports FAIL, the only failure in that suite.
-`evidence/test_ci_commit_check.sh` replaces that check.
+that ran. `build/host_tests.sh` checked the old rule ("a later change outside
+evidence/ fails, prose included"); that check now states the new one: a later
+README prose change passes, and a change under `src/` after it still fails.
 
 ### What verifying the fleet proves
 
