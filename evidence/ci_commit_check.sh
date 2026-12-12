@@ -21,12 +21,13 @@ if [ "$REC" != true ]; then
 fi
 git cat-file -e "$COMMIT^{commit}"
 git merge-base --is-ancestor "$COMMIT" HEAD
-MAY_DIFFER=(':(exclude)evidence/packs' ':(exclude)evidence/fleet-pins.json' ':(exclude)evidence/fleet-pins.sha256'
-    ':(exclude)README.md' ':(exclude,glob)docs/**/*.md' ':(exclude)evidence/README.md'
-    ':(exclude)evidence/ci_commit_check.sh' ':(exclude)evidence/test_ci_commit_check.sh')
-if ! git diff --quiet "$COMMIT" HEAD -- . "${MAY_DIFFER[@]}"; then
+# Every path that differs, each matched whole against the paths that may.
+NAMES=$(git diff --name-only --no-renames "$COMMIT" HEAD)
+MAY_DIFFER='evidence/packs/.*|evidence/fleet-pins\.(json|sha256)|README\.md|docs/(.*/)?[^/]*\.md|evidence/README\.md|evidence/(test_)?ci_commit_check\.sh'
+CHANGED=$(printf '%s\n' "$NAMES" | grep -vxE "$MAY_DIFFER" || true)
+if [ -n "$CHANGED" ]; then
     echo "the code differs from the run of record's commit $COMMIT:" >&2
-    git diff --name-status "$COMMIT" HEAD -- . "${MAY_DIFFER[@]}" >&2
+    printf '%s\n' "$CHANGED" >&2
     exit 1
 fi
 echo "run of record: code unchanged since $COMMIT"

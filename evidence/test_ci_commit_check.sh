@@ -54,6 +54,10 @@ case_ "a change to build/ fails" 1 edit build/build.sh
 case_ "a new non-doc file fails" 1 add tools/new_tool.py
 case_ "a new workflow fails" 1 add .github/workflows/other.yml
 case_ "a new .md outside the documentation paths fails" 1 add src/notes.md
+case_ "a new .py named like a doc path fails" 1 add docs/BUILD.md.py
+case_ "a file under a directory named README.md fails" 1 eval 'git rm -q README.md; add README.md/run.sh'
+case_ "a file under a directory named evidence/README.md fails" 1 \
+    eval 'git rm -q evidence/README.md; add evidence/README.md/x.py'
 case_ "a deleted file fails" 1 git rm -q victim/radio_rm.c
 case_ "a doc change with a code change fails" 1 eval 'edit README.md; edit src/reprieved.c'
 
