@@ -406,7 +406,11 @@ non-zero on any failed check or unexpected count. It also saves
 
 ### The film
 
-**Watch the film:** https://youtu.be/m0laARfMREs
+**Watch the film:** https://youtu.be/XsTiynEt1-g
+
+From 1:15 to 1:29 the film shows a real-time screen recording of a separate
+live run: executables built from 5097e87 on one plain x86_64 guest. That build
+is not the run of record's binary; its executable digest differs.
 
 The address was added after E, in a documentation commit that the run of
 record's CI step allows

@@ -39,7 +39,7 @@ Introspection API) and run in QEMU; no hardware is needed. Runs on both
 architectures QNX ships on: x86_64 and aarch64; rewind is x86_64 only; the fleet
 run of record is x86_64.
 
-**Watch the film:** https://youtu.be/m0laARfMREs (notes in
+**Watch the film:** https://youtu.be/XsTiynEt1-g (notes in
 [evidence/README.md, "The film"](evidence/README.md#the-film)).
 
 ### Verify in one minute, without QNX
