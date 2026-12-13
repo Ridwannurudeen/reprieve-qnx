@@ -72,7 +72,11 @@ This is the honesty boundary that matters most. Without a ledger slot per worker
   service; with several in flight, only a ledger slot per worker gives the
   faulting worker's own request;
 - a server that answers a client **before** it finishes parsing can have the
-  wrong request armed.
+  wrong request armed;
+- on the client route, the supervisor reads the request from the sender's own
+  send buffer when the service faults, and trusts that buffer to be readable
+  and unchanged since the send. A ledger slot does not depend on the sender's
+  buffer: each worker receives its request into its own slot in the service.
 
 `docs/PROTECT-YOURS.md` sets out what each level of adoption gives and what it
 does not.

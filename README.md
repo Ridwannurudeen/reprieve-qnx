@@ -21,7 +21,7 @@ dump is not kept beside the case ([Limits](#limits)).
 | Restart only, under our own relaunch loop | 1,000 | 0 |
 | Reprieve | 1 | 999 |
 
-**Change one byte?** After the first fault, a request can be tried on a fresh
+**One-byte variants: 9 of 9 refused.** After the first fault, a request can be tried on a fresh
 copy of the service first, so a variant that reaches the same bug faults the
 copy, not the live service. Opt-in (`reprieved -A`): in its trial, after one
 live fault, 9 of 9 one-byte variants are refused and 10 of 10 good tags answered,
